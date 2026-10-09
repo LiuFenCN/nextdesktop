@@ -986,14 +986,13 @@ fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
     raise_taskbar();
 }
 
-/// Work-area height (bottom edge above the taskbar) for dock placement.
+/// (full-display width, work-area bottom edge) for dock placement.
 pub fn physical_display_and_work_height() -> (i32, i32) {
     let (pw, _) = physical_display();
     let (_, _, _, wh) = work_area_rect();
     (pw, wh)
 }
 
-/// Position + raise a window (physical coords, topmost band).
 /// Strip the Win11 DWM accent border + keep the window out of Alt+Tab.
 /// Without this every topmost window shows a white theme-colored outline.
 pub fn strip_window_chrome(hwnd: isize) {

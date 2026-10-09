@@ -1517,17 +1517,15 @@ fn dock_thread(on: bool) {
                     args: *const std::ffi::c_void,
                 ) -> u32;
             }
-            unsafe {
-                FormatMessageW(
-                    0x1000,
-                    std::ptr::null(),
-                    err,
-                    0,
-                    msg.as_mut_ptr(),
-                    256,
-                    std::ptr::null(),
-                );
-            }
+            FormatMessageW(
+                0x1000,
+                std::ptr::null(),
+                err,
+                0,
+                msg.as_mut_ptr(),
+                256,
+                std::ptr::null(),
+            );
             crate::blog(&format!(
                 "native dock: CreateWindowExW FAILED err={err} {} w={width} h={height} x={x} y={y}",
                 String::from_utf16_lossy(&msg).trim_end()
@@ -1560,11 +1558,9 @@ fn dock_thread(on: bool) {
                 time: 0,
                 pt: Point { x: 0, y: 0 },
             };
-            unsafe {
-                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
             if CLOSE_REQUESTED.load(Ordering::SeqCst) {
                 break;
@@ -1609,7 +1605,7 @@ fn dock_thread(on: bool) {
                             Segment::Running => Some(i),
                             _ => None,
                         });
-                    sh.fg_hwnd = unsafe { GetForegroundWindow() };
+                    sh.fg_hwnd = GetForegroundWindow();
                     // Ease the swell toward its target (hover position and
                     // in/out strength) — frame-rate independent smoothing.
                     let target_x = sh.hover_x.unwrap_or(0) as f32;
@@ -1638,7 +1634,7 @@ fn dock_thread(on: bool) {
                                     crate::blog("dock preview: dwell fired");
                                     if let Some(run) = sh.running.get(i).cloned() {
                                         let mut rc = Rect::default();
-                                        if unsafe { GetWindowRect(sh.hwnd, &mut rc) } != 0 {
+                                        if GetWindowRect(sh.hwnd, &mut rc) != 0 {
                                             dock_preview_show(
                                                 &run,
                                                 rc.left + run_icon_center(sh, i),

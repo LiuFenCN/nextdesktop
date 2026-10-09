@@ -22,8 +22,7 @@ pub use windows::weather_occluders_debug;
 #[cfg(windows)]
 pub use windows::{
     current_wallpaper_path, physical_display_and_work_height, raise_taskbar,
-    set_wallpaper_viewport, taskbar_accent_set, taskbar_autohide_set,
-    wallpaper_rect_debug,
+    set_wallpaper_viewport, taskbar_accent_set, taskbar_autohide_set, wallpaper_rect_debug,
 };
 pub use boxes_layer::{is_enabled, set_enabled, set_override, set_rects, start, HitRect};
 
@@ -335,10 +334,7 @@ pub fn ensure_window(
     }
     let title = match label {
         "wallpaper" => "NexDesk Wallpaper",
-        "dock" => "NexDesk Dock",
         "panel" => "NexDesk Panel",
-        "fx" => "NexDesk FX",
-        "boxes" => "NexDesk Boxes",
         "start" => "NexDesk Start",
         _ => "NexDesk",
     };
@@ -360,10 +356,7 @@ pub fn ensure_window(
     if always_on_bottom {
         b = b.always_on_bottom(true);
     }
-    let w = b.build().map_err(|e| e.to_string())?;
-    if label == "fx" {
-        let _ = w.set_ignore_cursor_events(true);
-    }
+    b.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -714,75 +707,7 @@ pub fn open_settings_panel() {
     }
 }
 
-/// Bottom-center dock strip: topmost (always reachable), skip-taskbar, and
-/// sized to the work area so it never triggers fullscreen-taskbar hiding.
-pub fn ensure_dock(app: &AppHandle) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let (pw, work_h) = windows::physical_display_and_work_height();
-        let (w, h) = ((pw as f64 * 0.7).max(560.0), 108.0);
-        let x = ((pw as f64 - w) / 2.0) as i32;
-        let y = work_h - h as i32 - 4;
-        if app.get_webview_window("dock").is_none() {
-            let win = tauri::webview::WebviewWindowBuilder::new(
-                app,
-                "dock",
-                tauri::WebviewUrl::App("dock.html".into()),
-            )
-            .inner_size(w, h)
-            .decorations(false)
-            .resizable(false)
-            .skip_taskbar(true)
-            .visible(false)
-            .build()
-            .map_err(|e| e.to_string())?;
-            if let Some(hwnd) = win.hwnd().ok().map(|h| h.0 as isize) {
-                windows::set_window_pos_topmost(hwnd, x, y, w as i32, h as i32);
-                windows::strip_window_chrome(hwnd);
-            }
-        } else if let Some(win) = app.get_webview_window("dock") {
-            if let Some(hwnd) = win.hwnd().ok().map(|h| h.0 as isize) {
-                windows::set_window_pos_topmost(hwnd, x, y, w as i32, h as i32);
-                windows::strip_window_chrome(hwnd);
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        ensure_window(app, "dock", "dock.html", 900.0, 76.0, false, true, false)?;
-        Ok(())
-    }
-}
-
-/// Show/hide helper used by dock commands.
-pub fn show_window_by_label(app: &AppHandle, label: &str) {
-    if let Some(w) = app.get_webview_window(label) {
-        let _ = w.unminimize();
-        let _ = w.show();
-    }
-}
-
-pub fn hide_window_by_label(app: &AppHandle, label: &str) {
-    if let Some(w) = app.get_webview_window(label) {
-        let _ = w.hide();
-    }
-}
-
-pub fn ensure_boxes(app: &AppHandle) -> Result<(), String> {
-    // WebView2 transparent windows paint as OPAQUE WHITE on Windows —
-    // that was the "blank box window". Use a solid dark surface instead.
-    ensure_window(app, "boxes", "boxes.html", 1100.0, 720.0, false, true, false)
-}
-
-pub fn ensure_fx(app: &AppHandle) -> Result<(), String> {
-    // WebView fx on Windows = opaque white block. Never create/show it.
-    if let Some(w) = app.get_webview_window("fx") {
-        let _ = w.hide();
-    }
-    Ok(())
-}
-
+/// Bottom-most engine surface: wallpaper + FX canvas + the interactive boxes.
 pub fn ensure_wallpaper(app: &AppHandle) -> Result<(), String> {
     ensure_window(app, "wallpaper", "wallpaper.html", 1280.0, 720.0, true, false, true)
 }

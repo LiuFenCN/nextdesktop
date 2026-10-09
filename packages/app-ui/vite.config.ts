@@ -18,10 +18,7 @@ export default defineConfig({
       input: {
         main: resolve(root, "index.html"),
         wallpaper: resolve(root, "wallpaper.html"),
-        fx: resolve(root, "fx.html"),
         panel: resolve(root, "panel.html"),
-        boxes: resolve(root, "boxes.html"),
-        dock: resolve(root, "dock.html"),
         start: resolve(root, "start.html"),
       },
     },

@@ -149,10 +149,6 @@ async fn weather_layer_start(
     _state: State<'_, AppState>,
     res: String,
 ) -> Result<String, String> {
-    // Do NOT create WebView fx — it paints a white window on Windows.
-    if let Some(w) = app.get_webview_window("fx") {
-        let _ = w.hide();
-    }
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         platform::weather_layer_start(&app, &state, &res)
@@ -704,37 +700,6 @@ fn close_window(hwnd: i64) -> Result<(), String> {
 #[tauri::command]
 fn battery_status() -> serde_json::Value {
     dock::battery_status()
-}
-
-#[tauri::command]
-fn show_window_previews(
-    app: AppHandle,
-    slots: Vec<(i64, i32, i32, i32, i32)>,
-) -> Result<(), String> {
-    use tauri::Manager;
-    let hwnd = app
-        .get_webview_window("dock")
-        .ok_or("dock 窗口不存在")?
-        .hwnd()
-        .map_err(|e| e.to_string())?
-        .0 as isize;
-    let parsed: Vec<(isize, i32, i32, i32, i32)> = slots
-        .into_iter()
-        .map(|(h, x, y, w, h2)| (h as isize, x, y, w, h2))
-        .collect();
-    dock::show_window_previews(hwnd, &parsed);
-    Ok(())
-}
-
-#[tauri::command]
-fn hide_window_previews() {
-    dock::hide_window_previews();
-}
-
-#[tauri::command]
-fn dock_set_size(app: AppHandle, width: i32, height: i32) -> Result<(), String> {
-    dock::set_dock_size(&app, width, height);
-    Ok(())
 }
 
 /// Seam detection: flood the engine wallpaper with a solid color for a few
@@ -1470,9 +1435,6 @@ pub fn run() {
             focus_window,
             close_window,
             battery_status,
-            show_window_previews,
-            hide_window_previews,
-            dock_set_size,
             thumbs_generate_batch,
             show_panel_window,
             hide_panel_window,
