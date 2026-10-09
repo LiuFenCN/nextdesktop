@@ -7,6 +7,10 @@
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::AppState;
+use crate::win32::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, DwmSetWindowAttribute, GetDC, RegSetValueExW,
+    ReleaseDC, SelectObject, SetWindowRgn,
+};
 
 #[allow(non_camel_case_types)]
 type HWND = isize;
@@ -52,7 +56,6 @@ extern "system" {
         lp_enum_func: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
         l_param: LPARAM,
     ) -> BOOL;
-    fn SetWindowRgn(hwnd: HWND, hrgn: *mut std::ffi::c_void, redraw: i32) -> i32;
     fn GetWindow(hwnd: HWND, ucmd: u32) -> HWND;
     fn GetShellWindow() -> HWND;
     fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
@@ -268,16 +271,6 @@ fn work_area() -> Option<(i32, i32, u32, u32)> {
 
 // Win11 rounds top-level window corners by default — the wallpaper layer
 // must reach the screen corners.
-#[link(name = "dwmapi")]
-extern "system" {
-    fn DwmSetWindowAttribute(
-        hwnd: HWND,
-        attr: u32,
-        value: *const u32,
-        size: u32,
-    ) -> i32;
-}
-
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_DONOTROUND: u32 = 1;
 
@@ -286,7 +279,7 @@ fn disable_round_corners(hwnd: HWND) {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            &DWMWCP_DONOTROUND,
+            &DWMWCP_DONOTROUND as *const u32 as *const std::ffi::c_void,
             4,
         );
     }
@@ -447,15 +440,9 @@ pub fn set_wallpaper_viewport(w: u32, h: u32, dpr: f64) {
 fn xaml_background_color(xaml: HWND) -> Option<u32> {
     extern "system" {
         fn PrintWindow(hwnd: HWND, hdc: *mut std::ffi::c_void, flags: u32) -> i32;
-        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
         fn CreateCompatibleBitmap(hdc: *mut std::ffi::c_void, w: i32, h: i32) -> HWND;
-        fn DeleteObject(obj: HWND) -> i32;
-        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
         fn GetPixel(hdc: *mut std::ffi::c_void, x: i32, y: i32) -> u32;
         fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> i32;
-        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
-        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
     }
     const PW_RENDERFULLCONTENT: u32 = 2;
     let mut rc = Rect {
@@ -705,7 +692,6 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HWND;
     fn GetProcAddress(module: HWND, name: *const u8) -> isize;
     fn GetLastError() -> u32;
-    fn InvalidateRect(hwnd: HWND, rect: *const std::ffi::c_void, erase: i32) -> i32;
     fn UpdateWindow(hwnd: HWND) -> i32;
 }
 
@@ -870,10 +856,10 @@ pub fn taskbar_xaml_set_visible(visible: bool) -> bool {
     };
     unsafe {
         if visible {
-            SetWindowRgn(xaml, std::ptr::null_mut(), 1);
+            SetWindowRgn(xaml, 0, 1);
         } else {
             let rgn = CreateRectRgn(0, 0, 0, 0);
-            SetWindowRgn(xaml, rgn, 1);
+            SetWindowRgn(xaml, rgn as isize, 1);
         }
     }
     true
@@ -1050,14 +1036,6 @@ pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
 /// Strip the Win11 DWM accent border + keep the window out of Alt+Tab.
 /// Without this every topmost window shows a white theme-colored outline.
 pub fn strip_window_chrome(hwnd: isize) {
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            attr: u32,
-            value: *const u32,
-            size: u32,
-        ) -> i32;
-    }
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
     const GWL_EXSTYLE: i32 = -20;
@@ -1067,7 +1045,7 @@ pub fn strip_window_chrome(hwnd: isize) {
         DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
-            &no_border as *const u32,
+            &no_border as *const u32 as *const std::ffi::c_void,
             4,
         );
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1836,14 +1814,6 @@ pub fn set_wallpaper_style_registry(style: &str, tile: &str) {
                 ul_options: u32,
                 sam_desired: u32,
                 phk_result: *mut isize,
-            ) -> i32;
-            fn RegSetValueExW(
-                hkey: isize,
-                lp_value_name: *const u16,
-                reserved: u32,
-                dw_type: u32,
-                lp_data: *const u8,
-                cb_data: u32,
             ) -> i32;
             fn RegCloseKey(hkey: isize) -> i32;
         }

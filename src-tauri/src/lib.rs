@@ -12,6 +12,7 @@ mod thumb;
 mod wallpaper;
 mod weather;
 mod weather_geo;
+mod win32;
 
 use std::sync::Mutex;
 
@@ -1384,11 +1385,11 @@ fn backup_delete(id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn autostart_set(enabled: bool) -> Result<bool, String> {
+    use crate::win32::RegSetValueExW;
     #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(h: isize, sub: *const u16, o: u32, sam: u32, res: *mut isize) -> i32;
         fn RegQueryValueExW(h: isize, name: *const u16, r: *mut u32, t: *mut u32, d: *mut u8, cb: *mut u32) -> i32;
-        fn RegSetValueExW(h: isize, name: *const u16, r: u32, t: u32, d: *const u16, cb: u32) -> i32;
         fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
         fn RegCloseKey(h: isize) -> i32;
     }
@@ -1417,7 +1418,7 @@ fn autostart_set(enabled: bool) -> Result<bool, String> {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            let r = RegSetValueExW(hk, name.as_ptr(), 0, REG_SZ, val.as_ptr(), (val.len() * 2) as u32);
+            let r = RegSetValueExW(hk, name.as_ptr(), 0, REG_SZ, val.as_ptr() as *const u8, (val.len() * 2) as u32);
             RegCloseKey(hk);
             if r != 0 {
                 return Err("写入失败".into());

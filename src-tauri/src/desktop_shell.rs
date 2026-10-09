@@ -511,17 +511,10 @@ pub fn spawn_hotkey_thread() {
 /// Write Explorer's HideIcons value directly — spawning powershell per
 /// toggle cost a cold ~1-2s burst on every startup/toggle.
 fn reg_write_hideicons(val: &str) {
+    use crate::win32::RegSetValueExW;
     #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(hkey: isize, sub: *const u16, opts: u32, sam: u32, res: *mut isize) -> i32;
-        fn RegSetValueExW(
-            hkey: isize,
-            name: *const u16,
-            reserved: u32,
-            typ: u32,
-            data: *const u16,
-            cb: u32,
-        ) -> i32;
         fn RegCloseKey(hkey: isize) -> i32;
     }
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
@@ -540,7 +533,7 @@ fn reg_write_hideicons(val: &str) {
                 name.as_ptr(),
                 0,
                 REG_SZ,
-                data.as_ptr(),
+                data.as_ptr() as *const u8,
                 (data.len() * 2) as u32,
             );
             RegCloseKey(hk);

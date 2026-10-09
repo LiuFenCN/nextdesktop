@@ -77,12 +77,11 @@ const SWELL_AMP: f32 = 0.40;
 /// Dwell time on a running icon before the preview popup appears.
 const PREVIEW_DWELL_MS: u64 = 300;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Point {
-    x: i32,
-    y: i32,
-}
+use crate::win32::{
+    BlendFunction, Bmi, BmiHeader, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    DrawTextW, DwmSetWindowAttribute, GetDC, InvalidateRect, Point, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, UpdateLayeredWindow,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -93,37 +92,6 @@ struct Msg {
     lparam: LPARAM,
     time: u32,
     pt: Point,
-}
-
-#[repr(C)]
-struct BlendFunction {
-    blend_op: u8,
-    blend_flags: u8,
-    source_constant_alpha: u8,
-    alpha_format: u8,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BmiHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Bmi {
-    bmi_header: BmiHeader,
-    bmi_colors: [u32; 1],
 }
 
 #[repr(C)]
@@ -787,20 +755,6 @@ fn text_mask(text: &str, font_px: i32) -> Option<(Vec<u8>, i32, i32)> {
         cy: i32,
     }
     extern "system" {
-        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
-        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut std::ffi::c_void,
-            bmi: *const Bmi,
-            usage: u32,
-            bits: *mut *mut u8,
-            section: isize,
-            offset: u32,
-        ) -> HWND;
-        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
-        fn DeleteObject(obj: HWND) -> i32;
         fn CreateFontW(
             height: i32,
             width: i32,
@@ -823,15 +777,6 @@ fn text_mask(text: &str, font_px: i32) -> Option<(Vec<u8>, i32, i32)> {
             len: i32,
             size: *mut Size,
         ) -> i32;
-        fn DrawTextW(
-            hdc: *mut std::ffi::c_void,
-            text: *const u16,
-            len: i32,
-            rect: *mut Rect,
-            flags: u32,
-        ) -> i32;
-        fn SetBkMode(hdc: *mut std::ffi::c_void, mode: i32) -> i32;
-        fn SetTextColor(hdc: *mut std::ffi::c_void, color: u32) -> u32;
     }
     const DT_SINGLELINE: u32 = 0x20;
     const DT_LEFT: u32 = 0;
@@ -921,7 +866,7 @@ fn text_mask(text: &str, font_px: i32) -> Option<(Vec<u8>, i32, i32)> {
                     mem,
                     wtext.as_ptr(),
                     wtext.len() as i32,
-                    &mut rc,
+                    &mut rc as *mut Rect as *mut std::ffi::c_void,
                     DT_SINGLELINE | DT_LEFT | DT_TOP,
                 );
             }
@@ -1200,33 +1145,6 @@ fn paint_dock(shared: &SharedDock) {
     let (w, h) = (w0 * SS, h0 * SS);
     if w <= 0 || h <= 0 {
         return;
-    }
-    extern "system" {
-        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
-        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut std::ffi::c_void,
-            bmi: *const Bmi,
-            usage: u32,
-            bits: *mut *mut u8,
-            section: isize,
-            offset: u32,
-        ) -> HWND;
-        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
-        fn DeleteObject(obj: HWND) -> i32;
-        fn UpdateLayeredWindow(
-            hwnd: HWND,
-            hdc_dst: *mut std::ffi::c_void,
-            ppt_dst: *const Point,
-            psize: *const Point,
-            hdc_src: *mut std::ffi::c_void,
-            pt_src: *const Point,
-            color: u32,
-            blend: *const BlendFunction,
-            flags: u32,
-        ) -> BOOL;
     }
     let screen_dc = unsafe { GetDC(0) };
     let mem = unsafe { CreateCompatibleDC(screen_dc) };
@@ -1880,32 +1798,6 @@ extern "system" {
         y: i32,
         w: i32,
         h: i32,
-        flags: u32,
-    ) -> BOOL;
-    fn InvalidateRect(hwnd: HWND, rect: *mut std::ffi::c_void, erase: BOOL) -> BOOL;
-    fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
-    fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
-    fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-    fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-    fn CreateDIBSection(
-        hdc: *mut std::ffi::c_void,
-        bmi: *const Bmi,
-        usage: u32,
-        bits: *mut *mut u8,
-        section: isize,
-        offset: u32,
-    ) -> HWND;
-    fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
-    fn DeleteObject(obj: HWND) -> i32;
-    fn UpdateLayeredWindow(
-        hwnd: HWND,
-        hdc_dst: *mut std::ffi::c_void,
-        ppt_dst: *const Point,
-        psize: *const Point,
-        hdc_src: *mut std::ffi::c_void,
-        pt_src: *const Point,
-        color: u32,
-        blend: *const BlendFunction,
         flags: u32,
     ) -> BOOL;
     fn LoadCursorW(instance: isize, name: u16) -> isize;
@@ -2760,17 +2652,7 @@ unsafe extern "system" fn preview_wnd_proc(
                 fn EndPaint(hwnd: isize, ps: *const std::ffi::c_void) -> i32;
                 fn FillRect(hdc: isize, rc: *mut std::ffi::c_void, brush: isize) -> i32;
                 fn CreateSolidBrush(color: u32) -> isize;
-                fn DeleteObject(obj: isize) -> i32;
-                fn SetTextColor(hdc: isize, color: u32) -> u32;
-                fn SetBkMode(hdc: isize, mode: i32) -> i32;
                 fn GetStockObject(obj: i32) -> isize;
-                fn DrawTextW(
-                    hdc: isize,
-                    text: *const u16,
-                    len: i32,
-                    rc: *mut std::ffi::c_void,
-                    flags: u32,
-                ) -> i32;
             }
             const DT_SINGLELINE: u32 = 0x20;
             const DT_CENTER: u32 = 0x1;
@@ -2809,8 +2691,8 @@ unsafe extern "system" fn preview_wnd_proc(
                     let text = wide(title);
                     let font = GetStockObject(DEFAULT_GUI_FONT);
                     let old_font = SelectObject(hdc as *mut std::ffi::c_void, font);
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, 0x00F0F4EE);
+                    SetBkMode(hdc as *mut std::ffi::c_void, TRANSPARENT);
+                    SetTextColor(hdc as *mut std::ffi::c_void, 0x00F0F4EE);
                     let tr = Rect {
                         left: 8,
                         top: THUMB_H,
@@ -2818,7 +2700,7 @@ unsafe extern "system" fn preview_wnd_proc(
                         bottom: THUMB_H + THUMB_STRIP,
                     };
                     DrawTextW(
-                        hdc,
+                        hdc as *mut std::ffi::c_void,
                         text.as_ptr(),
                         text.len() as i32,
                         &tr as *const Rect as *mut std::ffi::c_void,
@@ -2927,12 +2809,6 @@ extern "system" {
     fn DwmRegisterThumbnail(dst: HWND, src: HWND, thumb: *mut isize) -> i32;
     fn DwmUnregisterThumbnail(thumb: isize) -> i32;
     fn DwmUpdateThumbnailProperties(thumb: isize, props: *const DwmThumbnailProps) -> i32;
-    fn DwmSetWindowAttribute(
-        hwnd: HWND,
-        attr: u32,
-        value: *const std::ffi::c_void,
-        size: u32,
-    ) -> i32;
     fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> i32;
     fn GetForegroundWindow() -> HWND;
     fn CreateRoundRectRgn(
@@ -2943,7 +2819,6 @@ extern "system" {
         rw: i32,
         rh: i32,
     ) -> isize;
-    fn SetWindowRgn(hwnd: HWND, rgn: isize, redraw: BOOL) -> i32;
 }
 
 /// Frosted-glass backdrop attempt on the layered frame: where the card's
@@ -3043,30 +2918,7 @@ fn render_title_dib(title: &str) -> (Vec<u8>, i32, i32) {
     let (tw, th) = (THUMB_W, 24i32);
     let mut out = vec![0u8; (tw * th * 4) as usize];
     extern "system" {
-        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
-        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut std::ffi::c_void,
-            bmi: *const Bmi,
-            usage: u32,
-            bits: *mut *mut u8,
-            section: isize,
-            offset: u32,
-        ) -> HWND;
-        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
-        fn DeleteObject(obj: HWND) -> i32;
-        fn SetTextColor(hdc: isize, color: u32) -> u32;
-        fn SetBkMode(hdc: isize, mode: i32) -> i32;
         fn GetStockObject(obj: i32) -> isize;
-        fn DrawTextW(
-            hdc: isize,
-            text: *const u16,
-            len: i32,
-            rc: *mut std::ffi::c_void,
-            flags: u32,
-        ) -> i32;
     }
     const DT_SINGLELINE: u32 = 0x20;
     const DT_CENTER: u32 = 0x1;
@@ -3112,12 +2964,12 @@ fn render_title_dib(title: &str) -> (Vec<u8>, i32, i32) {
         std::ptr::write_bytes(bits, 0, (tw * th * 4) as usize);
         let font = GetStockObject(DEFAULT_GUI_FONT);
         let old_font = SelectObject(mem, font);
-        SetBkMode(mem as isize, BKMODE_TRANSPARENT);
-        SetTextColor(mem as isize, 0x00FFFFFF);
+        SetBkMode(mem, BKMODE_TRANSPARENT);
+        SetTextColor(mem, 0x00FFFFFF);
         let text = wide(title);
         let tr = Rect { left: 0, top: 0, right: tw, bottom: th };
         DrawTextW(
-            mem as isize,
+            mem,
             text.as_ptr(),
             text.len() as i32,
             &tr as *const Rect as *mut std::ffi::c_void,
@@ -3378,7 +3230,7 @@ fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32, wa: &Rect) {
     }
     unsafe {
         // Title may have changed — repaint the strip.
-        InvalidateRect(thumb_win, std::ptr::null_mut(), 1);
+        InvalidateRect(thumb_win, std::ptr::null(), 1);
     }
     unregister_thumbnail();
     register_thumbnail(thumb_win, run.hwnd);
@@ -3572,33 +3424,6 @@ fn box_filter_2x(src: &[u8], w2: i32, h2: i32) -> Vec<u8> {
 fn ulw_composite(hwnd: isize, src: &[u8], w: i32, h: i32) -> bool {
     if w <= 0 || h <= 0 || src.len() < (w * h * 4) as usize {
         return false;
-    }
-    extern "system" {
-        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
-        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut std::ffi::c_void,
-            bmi: *const Bmi,
-            usage: u32,
-            bits: *mut *mut u8,
-            section: isize,
-            offset: u32,
-        ) -> HWND;
-        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
-        fn DeleteObject(obj: HWND) -> i32;
-        fn UpdateLayeredWindow(
-            hwnd: HWND,
-            hdc_dst: *mut std::ffi::c_void,
-            ppt_dst: *const Point,
-            psize: *const Point,
-            hdc_src: *mut std::ffi::c_void,
-            pt_src: *const Point,
-            color: u32,
-            blend: *const BlendFunction,
-            flags: u32,
-        ) -> BOOL;
     }
     let screen_dc = unsafe { GetDC(0) };
     let mem = unsafe { CreateCompatibleDC(screen_dc) };

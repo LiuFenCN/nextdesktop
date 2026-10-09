@@ -20,8 +20,6 @@ type LRESULT = isize;
 #[allow(non_camel_case_types)]
 type BOOL = i32;
 #[allow(non_camel_case_types)]
-type HDC = isize;
-#[allow(non_camel_case_types)]
 type HINSTANCE = isize;
 #[allow(non_camel_case_types)]
 type HICON = isize;
@@ -33,8 +31,6 @@ type HCURSOR = isize;
 type HMENU = isize;
 #[allow(non_camel_case_types)]
 type HBITMAP = isize;
-#[allow(non_camel_case_types)]
-type HGDIOBJ = isize;
 
 const GWL_EXSTYLE: i32 = -20;
 const WS_POPUP: u32 = 0x8000_0000;
@@ -59,44 +55,10 @@ const DIB_RGB_COLORS: u32 = 0;
 // taskbar — normal-band top keeps the taskbar visible above the rain.
 const HWND_TOP: HWND = 0;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Size {
-    cx: i32,
-    cy: i32,
-}
-#[repr(C)]
-struct BlendFunction {
-    blend_op: u8,
-    blend_flags: u8,
-    source_constant_alpha: u8,
-    alpha_format: u8,
-}
-#[repr(C)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-#[repr(C)]
-struct BitmapInfo {
-    bmi_header: BitmapInfoHeader,
-    bmi_colors: [u32; 1],
-}
+use crate::win32::{
+    BlendFunction, Bmi, BmiHeader, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+    GetDC, Point, ReleaseDC, SelectObject, UpdateLayeredWindow,
+};
 
 #[link(name = "user32")]
 extern "system" {
@@ -139,19 +101,6 @@ extern "system" {
         param: *mut std::ffi::c_void,
     ) -> HWND;
     fn DestroyWindow(hwnd: HWND) -> BOOL;
-    fn UpdateLayeredWindow(
-        hwnd: HWND,
-        dst_dc: HDC,
-        dst_pt: *const Point,
-        size: *const Size,
-        src_dc: HDC,
-        src_pt: *const Point,
-        key: u32,
-        blend: *const BlendFunction,
-        flags: u32,
-    ) -> BOOL;
-    fn GetDC(hwnd: HWND) -> HDC;
-    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> BOOL;
     fn TranslateMessage(msg: *const Msg) -> BOOL;
@@ -169,22 +118,6 @@ struct Msg {
     lparam: isize,
     time: u32,
     pt: Point,
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateCompatibleDC(hdc: HDC) -> HDC;
-    fn DeleteDC(hdc: HDC) -> BOOL;
-    fn CreateDIBSection(
-        hdc: HDC,
-        bmi: *const BitmapInfo,
-        usage: u32,
-        bits: *mut *mut u8,
-        section: isize,
-        offset: u32,
-    ) -> HBITMAP;
-    fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
-    fn DeleteObject(obj: HGDIOBJ) -> BOOL;
 }
 
 #[repr(C)]
@@ -508,9 +441,9 @@ fn rain_loop(
     let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
 
     let make_dib = |w: usize, h: usize, bits: *mut *mut u8| -> HBITMAP {
-        let bmi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+        let bmi = Bmi {
+            bmi_header: BmiHeader {
+                bi_size: std::mem::size_of::<BmiHeader>() as u32,
                 bi_width: w as i32,
                 bi_height: -(h as i32),
                 bi_planes: 1,
@@ -743,9 +676,9 @@ fn rain_loop(
 
         let dst = Point { x: ox, y: oy };
         let src = Point { x: 0, y: 0 };
-        let size = Size {
-            cx: dst_w as i32,
-            cy: dst_h as i32,
+        let size = Point {
+            x: dst_w as i32,
+            y: dst_h as i32,
         };
         let blend = BlendFunction {
             blend_op: AC_SRC_OVER,

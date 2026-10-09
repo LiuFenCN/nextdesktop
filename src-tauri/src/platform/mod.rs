@@ -656,15 +656,7 @@ fn apply_window_acrylic(w: &tauri::WebviewWindow) {
     let Some(hwnd) = w.hwnd().ok().map(|h| h.0 as isize) else {
         return;
     };
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            attr: u32,
-            value: *const std::ffi::c_void,
-            size: u32,
-        ) -> i32;
-    }
+    use crate::win32::DwmSetWindowAttribute;
     const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
     const DWMSBT_TRANSIENTWINDOW: u32 = 3; // acrylic
     let backdrop: u32 = DWMSBT_TRANSIENTWINDOW;

@@ -262,28 +262,10 @@ mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct BmiHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels_per_meter: i32,
-        bi_y_pels_per_meter: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Bmi {
-        bmi_header: BmiHeader,
-        bmi_colors: [u32; 1],
-    }
+    use crate::win32::{
+        Bmi, BmiHeader, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+        ReleaseDC, SelectObject,
+    };
 
     #[repr(C)]
     struct ShFileInfoW {
@@ -319,28 +301,6 @@ mod imp {
             flicker_free_draw: *mut std::ffi::c_void,
             flags: u32,
         ) -> i32;
-    }
-
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut std::ffi::c_void,
-            bmi: *mut Bmi,
-            usage: u32,
-            bits: *mut *mut std::ffi::c_void,
-            section: isize,
-            offset: u32,
-        ) -> isize;
-        fn DeleteObject(obj: isize) -> i32;
-        fn SelectObject(hdc: *mut std::ffi::c_void, obj: isize) -> isize;
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDC(hwnd: isize) -> *mut std::ffi::c_void;
-        fn ReleaseDC(hwnd: isize, hdc: *mut std::ffi::c_void) -> i32;
     }
 
     const SHGFI_ICON: u32 = 0x100;
@@ -393,7 +353,7 @@ mod imp {
         if mem.is_null() {
             return None;
         }
-        let mut bmi = Bmi {
+        let bmi = Bmi {
             bmi_header: BmiHeader {
                 bi_size: std::mem::size_of::<BmiHeader>() as u32,
                 bi_width: SZ,
@@ -409,11 +369,11 @@ mod imp {
             },
             bmi_colors: [0],
         };
-        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut bits_ptr: *mut u8 = std::ptr::null_mut();
         let bmp = unsafe {
             CreateDIBSection(
                 mem,
-                &mut bmi,
+                &bmi,
                 DIB_RGB_COLORS,
                 &mut bits_ptr,
                 0,
