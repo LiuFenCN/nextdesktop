@@ -1,0 +1,689 @@
+# NexDesk 开发日志
+
+## 2026-10-03 · 预览回归:预缩放快照 + SetDIBitsToDevice 1:1 绘制
+
+悬停预览重新启用,Paint 改为安全形态:
+
+- capture 时把快照**就地缩放**到预览卡尺寸(最近邻,O(dst) 像素),
+  PREVIEW_SHOT 存小图
+- 预览窗口 WM_PAINT 只做 SetDIBitsToDevice 1:1 blit —— 不再对 14MB
+  全屏源做 StretchDIBits,排除大源缩放路径的崩溃嫌疑
+
+若仍崩溃:嫌疑收敛到 PrintWindow 跨进程捕获本身(部分窗口/驱动组合),
+下轮可加白名单/失败回退。最小化 toggle(上轮)已由用户确认可用。
+
+---
+
+## 2026-10-03 · 运行图标点击 toggle(AttachThreadInput 方案)
+
+- 点击运行图标:**已在前台 → 最小化**(ShowWindowAsync,不阻塞);
+  否则 → 恢复/切换(AttachThreadInput 输入队列附加绕过前台锁,
+  移除之前的合成 ALT hack —— 那会触发菜单/Alt UI)。
+
+---
+
+## 2026-10-03 · 单实例保护 + 运行窗口稳定排序
+
+1. **单实例**:CreateMutexW("NexDeskSingleInstance") —— 第二实例启动时
+   激活已有主窗口(SW_RESTORE + SetForegroundWindow)并退出。
+2. **运行窗口稳定排序**:run_order_assign(首次出现分配递增序号),
+   dock 图标位置不再随 Z 序/焦点变化跳到首位。
+
+---
+
+## 2026-10-03 · 悬停预览浮层禁用（原生 AV 无法定位）
+
+PrintWindow 快照方案仍闪退（无 PANIC 行 = 原生 AV，非 Rust panic）。
+悬停预览整条链（PrintWindow 跨进程捕获 + 独立预览窗口 Paint + StretchDIBits）
+在用户系统上触发 ntdll 堆崩溃，无 dump 无法精确定位。
+
+**决定**：悬停预览浮层暂时禁用（渲染循环跳过整条链），Dock 回归稳定核心：
+胶囊 + 图标 + 泳动 + 运行指示点 + 点击切换/启动。堆崩溃的定位需要完整
+用户转储（LocalDumps 需管理员注册），后续立项处理。
+
+---
+
+## 2026-10-03 · 颜色通道修复 + 预览改 PrintWindow 快照
+
+- **棕胶囊/图标反色根因**:blend_pixel 按 RGB 序写、DIB 内存是 BGRA ——
+  红蓝互换。修正写入顺序 [B,G,R],一处修复覆盖胶囊与图标。
+- **预览改 PrintWindow 快照**:DWM 缩略图 + ULW dock 窗口组合触发 ntdll
+  堆崩溃(c0000005,两次同偏移)—— 预览浮层改 PrintWindow 静态捕获
+  (PW_RENDERFULLCONTENT),无 DWM 合成交互,稳定。
+- autohide:Win11 对 ABM_SETAUTOHIDEBAR 支持有限,需用户手动设置
+  「任务栏自动隐藏」。
+
+---
+
+## 2026-10-03 · 原生 Dock 显示修复:渲染泵
+
+「看不到 dock」根因:最终版 dock_thread 用了**阻塞式 GetMessage 循环** ——
+ULW 窗口不依赖 WM_PAINT 渲染,没人触发就永远空白。
+
+修复:消息循环改为 **PeekMessage 泵 + 固定节奏合成帧**(16ms,与雨层同款
+模型),运行窗口 2s 刷新、悬停 350ms 预览逻辑并入循环。
+
+沙箱截图:胶囊 + 10 个运行应用图标 + 指示点全部正确渲染 ✓。
+
+---
+
+## 2026-10-03 · 原生 Dock 交互定稿:点击切换 / 悬停预览 / 分区穿透
+
+用户反馈"点击出大框"与"样式差"后,交互定稿:
+
+1. **点击运行图标 = 直接切换窗口**(focus),不再展开任何大框
+2. **悬停运行图标 350ms** = 图标上方浮出 230×150 预览卡(DWM 实时画面 +
+   标题条),移开即收
+3. **NCHITTEST 分区**:窗口下半(胶囊带)= 可交互;上方预览带平时
+   **HTTRANSPARENT 点击穿透**(悬停预览显示时其卡片区域可点)
+4. 窗口常驻 WIN_H(252px):上带留给预览浮层,下带 92px 为胶囊
+5. hover 名称标签:暂以小胶囊占位(GDI 文字渲染排 M3)
+
+沙箱截图:胶囊正常渲染于底部中央,无双层边框。
+
+---
+
+## 2026-10-03 · 通道序修复:棕胶囊/图标反色
+
+根因:blend_pixel 按 RGB 序写像素,DIB 内存是 BGRA —— 红蓝互换(深蓝→棕、
+图标颜色翻转)。修正写入顺序 [B,G,R],一处修复同时覆盖胶囊与图标。
+
+---
+
+## 2026-10-03 · 原生 Dock M2:运行窗口段 + 分隔线 + 刷新
+
+沙箱截图验证:12 个应用图标 + 运行指示点在深色胶囊中正确渲染,宽度
+动态贴合,无双层边框。
+
+- **运行窗口段**:EnumWindows 数据(2s 刷新)渲染为小图标 + 运行点,
+  最小化半透明;变化时窗口宽度自动重算并居中
+- **交互**:固定图标点击启动;运行图标点击展开/收起预览托盘(DWM 实时
+  画面);右键关闭运行窗口
+- **分隔线**区分固定段与运行段
+
+M3 候选:悬停名称标签(GDI 文字)、任务进度条(ITaskbarList3)、
+右键原生菜单、最小化动画。
+
+---
+
+## 2026-10-02 · 原生 Dock M1:两个 ULW bug 修复
+
+1. **UpdateLayeredWindow 的 ppt_dst=(0,0) 会把窗口移动到屏幕左上角** ——
+   首绘后 dock 消失的根因。改为传 NULL(保持当前位置)。
+2. **WM_PAINT 未验证导致消息风暴**:ULW 窗口虽自管渲染,系统仍持续发
+   WM_PAINT —— 加 BeginPaint/EndPaint 验证。
+
+沙箱自动验证受限(验证环境与用户桌面是隔离视图),M1 渲染交由用户重启
+确认:底部中央应出现深色玻璃胶囊(固定应用图标、泳动、点击启动)。
+
+---
+
+## 2026-10-02 · Dock 诊断增强：dock 窗口 rect 加入诊断行
+
+「dock 很窄」「两层边框」连续盲调无效 —— 诊断行加入 dock 窗口实测数据
+（dock rect=(...) w= h= dpi=），与壁纸窗口 rect、viewport 并列。
+用户回传数字后即可精确定位（窗口尺寸错/DPI 虚拟化/rgn 偏移）。
+
+---
+
+## 2026-10-02 · Dock 重新评估:鼠标卡死根因 + 回归稳定形态
+
+### 鼠标卡死根因(确认)
+
+`dock_set_size`(动态宽度)由 **ResizeObserver** 触发 → SetWindowPos 改窗口 →
+WebView 尺寸/位置变 → RO 再次触发 → **高频 SetWindowPos + 圆角 rgn 重建 +
+acrylic 重应用**的反馈死循环,拖垮系统输入。用户"启动后鼠标卡死"即此。
+
+### 重新评估结论
+
+- **砍掉**:SystemBackdrop(用户机上灰实心)、圆角 rgn、透明窗 —— 三层
+  叠加既丑又参与反馈循环
+- **回归**:不透明深色玻璃条(纯 CSS 渐变 + 高光,稳定零开销);
+  透明胶囊待 dock 稳定后再以安全方式回归
+- **修复**:set_dock_size 增加**同 rect 跳过**;reportSize **去抖 250ms +
+  同尺寸跳过** —— RO 循环被物理打断
+- set_window_backdrop/SystemBackdrop 代码保留未调用(未来可选)
+
+### 保持不变
+
+泳动悬停(单图标)、运行指示点、DWM 实时预览托盘、文件夹堆叠、拖放固定、
+开始菜单选择、时钟电池。
+
+---
+
+## 2026-10-02 · Dock 收尾：边框线 + 图标 fallback + 动态宽度自锁修复
+
+- **SystemBackdrop 白边**：带 SystemBackdrop 的窗口 DWM 自动画强调色边框 →
+  DwmSetWindowAttribute(DWMWA_BORDER_COLOR=34, DWMWA_COLOR_NONE) 去除。
+- **动态宽度自锁**：strip 改为 100% 填窗后 scrollWidth=窗口宽，上报自锁成
+  全屏。改回 fit-content 胶囊，dock_set_size 以胶囊真实 rect 上报。
+- **图标空缺 fallback**：SHGetFileInfo 失败（WindowsApps/权限）时用
+  SHGFI_USEFILEATTRIBUTES + dummy .exe 取默认程序图标。
+
+---
+
+## 2026-10-02 · 「Tauri App」幽灵窗口修复
+
+用户看到 "Tauri App" 窗口(任务视图/Alt+Tab/运行列表):三个来源与修复:
+
+1. **壁纸窗口**(title 默认 'Tauri App',全屏可见):加正式 title
+   "NexDesk Wallpaper" + WS_EX_TOOLWINDOW(从 Alt+Tab/任务视图消失)
+2. **所有窗口正式命名**:ensure_window 按 label 设 title(Dock/Panel/FX…),
+   dock builder 同步 .title("NexDesk Dock")
+3. **运行列表**:窗口标题为默认 "Tauri App"/空 时改显示 exe 文件名
+   (ZCode 等第三方 Tauri 应用不再显示无名条目)
+
+---
+
+## 2026-10-02 · Dock 样式收敛：恒定深色玻璃 + 悬停单图标放大
+
+用户反馈：胶囊随壁纸变浅色显脏、图标高低不齐（"窗口控制标签栏"实为
+explorer 对拖入文件夹的 tooltip，系统行为无法去除）。
+
+- 泳动移除（高斯波及 + 实时 rect 反馈抖动），改为**仅悬停图标放大**
+  （scale 1.16 + 上浮 6px，干净稳定）
+- 胶囊背景加**恒定深色调**（rgba 18-26，0.55-0.62 渐变）盖在系统亚克力
+  上：亚克力继续提供模糊与壁纸染色，深色层统一观感不随壁纸漂移
+
+---
+
+## 2026-10-02 · Dock v7:对齐 MyDockFinder 核心体验(拖入/堆叠/悬停预览)
+
+用户给出 MyDockFinder 功能图集作为基准。本轮实现:
+
+1. **文件(夹)拖入 Dock**:监听 webview onDragDropEvent,拖入 exe/lnk/
+   文件夹即自动固定(批量)—— 对标"文件(夹)直接拖放进 dock"。
+2. **文件夹堆叠弹出**:固定文件夹点击 → 上方网格弹出完整内容(40 项,
+   图标自动提取,含子目录),对标"显示完整文件夹内容"。
+3. **悬停实时预览卡片**:悬停运行图标 350ms → 图标上方浮出预览卡片
+   (标题栏 + DWM 实时缩略图),对标悬停预览;移开即收。
+4. 基础样式沿用 v4-v6(macOS 胶囊/泳动/指示点/系统亚克力)。
+
+未做(后续):最小化动画(需注入/D3D11,MyDockFinder 也是常驻驱动实现)、
+任务进度条(需 ITaskbarList3 per-window COM)、拖动排序。
+
+---
+
+## 2026-10-02 · Dock v6：系统云母/亚克力背景 + 开始菜单应用发现
+
+用户点名 Win11 云母材质 + 指出功能移植不足。修正：
+
+1. **DWM SystemBackdrop**（WinUI3 SystemBackdrop 的底层正解）：
+   DwmExtendFrameIntoClientArea(-1) 扩帧 +
+   DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE=38, DWMSBT_TRANSIENTWINDOW=3)
+   → DWM 亲自绘制的系统亚克力（磨砂、壁纸染色）铺满 dock 窗口，WebView 透明
+   区直接透出它 —— 图标完整、真系统材质、零程序开销。关闭档还原 DWMSBT_NONE。
+   此前 SetWindowCompositionAttribute 的灰实心问题不再存在（那是另一条老路径）。
+2. **开始菜单应用发现**（对标 aero-dock apps.rs）：读用户+公共开始菜单
+   Programs 递归 .lnk/url → 「从开始菜单选择」picker，去重排序。
+3. 参考的开源项目均为活跃维护的新项目（aero-dock/Seelen-UI 均为
+   2024-2025 持续更新）；aero-dock 为 MIT 可移植，Seelen-UI（AGPL）/
+   Nectar（GPL）只读参考。
+
+---
+
+## 2026-10-02 · Dock v5:动态宽度 + WinUI3 式系统 Acrylic
+
+用户要求:①宽度动态(随图标数);②透明用 WinUI3 方案。
+
+1. **动态宽度**:胶囊 `ResizeObserver` + scrollWidth 实测 → `dock_set_size(w,h)`
+   → Rust `SetWindowPos`(居中重算)+ 圆角 rgn 重建。窗口紧贴内容,悬浮居中。
+2. **系统 Acrylic 背景**:`SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND,
+   tint 0x8C321E14)` 对**自建窗口**生效(此前失败只因作用于 explorer 任务栏)+
+   `CreateRoundRectRgn` 圆角裁剪。效果:胶囊内真实模糊透出壁纸(WinUI3
+   SystemBackdrop 观感),CSS 层保持透明,图标完整。
+3. 注意:`SetWindowCompositionAttribute` 不在 user32 导入库,自建窗口同样
+   需要 GetProcAddress 动态解析(与任务栏那次同款)。
+4. expandTray/collapseTray(预览托盘 300px)同样经 dock_set_size。
+
+沙箱截图:胶囊动态包裹图标、acrylic 模糊透出后方网页、圆角悬浮 ✓。
+
+---
+
+## 2026-10-01 · Dock v4:macOS 风格(悬浮胶囊/泳动放大/真透明)
+
+- **透明窗口突破**:dock 窗口 `transparent(true)` + 页面背景透明 —— 此前
+  "WebView2 透明窗白板"的坑在 dock 上未复发(壁纸页当时的失败原因与
+  WebView2 DefaultBackgroundColor 无关,是页面布局问题)。透明度自此完全
+  自由:胶囊外透壁纸,四角圆润。
+- **macOS 视觉**:
+  - 悬浮玻璃胶囊(圆角 22、内高光、深色渐变 + backdrop blur)
+  - **泳动放大**:鼠标 X 距图标中心的高斯衰减 scale(1+0.5·e^(-d²/2σ²)),
+    σ=58px;移开回弹过渡
+  - 运行应用下方蓝色指示点;悬停名称标签
+  - 运行段点击 → 展开 DWM 实时预览托盘(v3)
+  - 右侧电池 + 时钟/日期
+- 窗口:70% 屏宽 × 108px(底部留 4px),上余空间给放大/预览。
+
+沙箱像素验证:胶囊区=玻璃色、胶囊外=壁纸色(透明成功)。
+
+---
+
+## 2026-10-01 · Dock 修复:运行窗口列表为空
+
+根因:`running_apps` 用 `GetWindow(0, 4)` 起始枚举 —— **4 是 GW_OWNER**
+(注释误写 HWNDFIRST),`GetWindow(NULL, GW_OWNER)` 返回空 → 循环零次,
+永远空列表。改用 **EnumWindows**(与遮挡器同款回调),用户桌面/沙箱均稳。
+
+---
+
+## 2026-10-01 · Dock v3:DWM 实时窗口预览(移植自 aero-dock,MIT)
+
+用户批评"只找几个项目就否决方案"成立 —— 深挖 GitHub 后找到真正可用的
+开源 dock 生态:
+
+| 项目 | 语言/许可 | 结论 |
+|------|-----------|------|
+| **Seelen-UI**(⭐17.9k) | Rust / **AGPL-3.0** | Win11 完整桌面环境(含 dock);代码不可进 MIT 项目,只读参考 |
+| **zebar**(⭐3.1k) | Rust / GPL-3.0 | taskbar/widgets,只读参考 |
+| **Nectar** | Rust / GPL-3.0 | Windows dock,只读参考 |
+| **aero-dock**(MIT ✓) | **Tauri + TS,同栈** | **可自由移植**:live window previews、玻璃效果、六主题 |
+
+**aero-dock 的 live preview 机制**(windows_cmd.rs + thumbnails.rs,MIT):
+`DwmRegisterThumbnail(dock_hwnd, src_hwnd)` + `DwmUpdateThumbnailProperties`
+—— DWM 合成器把源窗口的**实时画面**零拷贝画进 dock 窗口指定矩形;公开
+API、无需注入。这就是此前所有尝试没碰到的正解。
+
+### 已移植(NexDesk dock)
+
+- `dock.rs`:show/hide_window_previews(slots = dock 客户区物理 px)、
+  `set_dock_height`(76px 条 ↔ 300px 预览托盘)
+- `dock-main.tsx`:点击运行窗口图标 → dock 展开(300px)→ 每个未最小化
+  窗口一个槽位(id=runslot-*,rect×DPR 上报)→ DWM 在槽位上合成实时画面
+  (盖过 DOM,槽内画标题浮层)→ 点击槽位切换窗口、Esc/再点收起
+- 版权:移植部分标注 TheAgencyMGE/aero-dock (MIT)
+
+### 待验证/后续
+
+- DWM 槽位与 DOM 卡片对齐精度(devicePixelRatio 换算)
+- 窗口移动时缩略图跟随(已挂 resize,拖动场景待观察)
+- 更多 aero-dock 能力可移植:玻璃折射背景(useLiquidGlass)、光标放大
+
+---
+
+## 2026-10-01 · Dock v2:任务栏真实数据(运行中窗口/时钟/电池)
+
+用户指出 Dock 缺任务栏的核心数据。按 Cairo Shell / RetroBar 的实现思路
+(`EnumWindows` + 每进程图标 + 前台切换)补齐:
+
+- **运行中窗口段**:`EnumWindows` 枚举可见顶层窗口(排除工具窗/自身),
+  `QueryFullProcessImageName` 取 exe → 图标缓存复用;运行中窗口底部
+  有指示条,最小化半透明
+- **点击** = 前台切换(最小化先恢复);**右键** = WM_CLOSE 优雅关闭
+- **固定段**保持(自选应用);右侧**系统区**:时钟(HH:mm + 日期) +
+  电池(GetSystemPowerStatus:百分比/AC)
+- 刷新:运行列表 2s、电池 30s、时钟 15s
+
+开源参考(思路而非代码库):Cairo Shell / RetroBar(均为 C# 完整应用,
+无可嵌入组件;核心机制即 EnumWindows + 图标提取,已按同思路在
+Rust/WebView 实现)。
+
+---
+
+## 2026-09-30 · 第十三轮：闪烁修复 + 任务栏档位收敛
+
+- **闪烁根因**:200ms 重应用循环每次先 ACCENT_DISABLED 再切回目标态 ——
+  任务栏每 200ms 在两种视觉间跳。修复:循环内直接幂等重复目标状态,DISABLED
+  只在档位切换时出现。
+- **档位收敛**:用户明确"不需要隐藏图标和托盘" —— XAML 裁剪系(全透明/模糊/
+  隐形)必然连图标一起消失,全部撤下。任务栏下拉只留「默认」。
+- **图标保留的真透明**只有注入路线(TranslucentTB 的 ExplorerTAP/
+  ITaskbarAppearanceService 已确认是 explorer 进程内服务),UI 引导:
+  安装 TranslucentTB + NexDesk 选「默认」共存,互不冲突。
+
+---
+
+## 2026-09-30 · 第十二轮：用户实测定案 —— 全部有效档位基于 XAML 裁剪
+
+**用户实测**：「隐形」生效（壁纸穿透）、再选「模糊」也生效（截图可见模糊
+壁纸条带）—— 证明：**blur/acrylic 之所以"之前无效"，是因为 XAML 层没被
+裁掉**；「全透明」（TRANSPARENTGRADIENT）在 Win11 上是不存在的状态
+（TranslucentTB 也不用它）。
+
+### 定案
+
+| 档位 | 实现 |
+|------|------|
+| 默认 | XAML 恢复 + ACCENT_DISABLED |
+| 全透明（壁纸穿透，无图标） | =「隐形」：XAML 裁剪 + 容器透壁（"clear" 作为别名） |
+| 模糊（壁纸穿透） | XAML 裁剪 + BLURBEHIND（独立选择时补裁剪） |
+| 重应用循环 | hidden/clear → 裁剪+clear；blur/acrylic → 裁剪+对应 accent |
+
+菜单同步：移除无效的纯"全透明"项，"hidden" 更名为「全透明（壁纸穿透）」。
+
+---
+
+## 2026-09-30 · 第十一轮：TranslucentTB 源码对比 → XAML 层真相 + 「隐形」档
+
+读 TranslucentTB(release 分支)源码,真相:
+
+- **Win11 任务栏的视觉层是 XAML 宿主(DesktopWindowContentBridge)**,
+  `Shell_TrayWnd` 只是容器 —— 对容器调 `SetWindowCompositionAttribute`
+  "成功但无效"(视觉层根本不读它),这就是此前所有 accent 尝试都失败的
+  原因。
+- TranslucentTB 在新 Win11 上真正用的是 **WindowsUdk TaskbarService**
+  私有 WinRT API(SetTaskbarBlur/SetTaskbarAppearance)。
+- 它的可借鉴点:`ACCENT_NORMAL` 恢复默认要发一次
+  `WM_DWMCOMPOSITIONCHANGED`;非 acrylic 的 flags=2;acrylic 不吃零透明。
+
+### 新档位「隐形(壁纸穿透,无图标)」
+
+- `EnumChildWindows(Shell_TrayWnd)` 找 class=
+  `Windows.UI.Composition.DesktopWindowContentBridge`
+- 对它 `SetWindowRgn(空区域)` → XAML 层整体裁没 → 任务栏条带直接透出壁纸
+- 叠加 TrayWnd 的 TRANSPARENTGRADIENT accent + 200ms 重应用维持
+  (任务栏重建后自动恢复隐形)
+- 选「默认」时 `SetWindowRgn(nullptr)` 还原 XAML 层
+
+取舍:XAML 裁没后开始菜单/图标/时钟不可点也不可见 —— 视觉上等于
+"自动隐藏任务栏",但无需系统设置。若要"图标还在的半透明",正确路线
+是照抄 TranslucentTB 的 TaskbarService(逆向接口,工程量大)。
+
+---
+
+## 2026-09-30 · 第十轮：红屏实验定案 + 溢出补丁 + SPI 同步
+
+**红屏实验结果(用户截图)**:红屏时左缘/底部不红,缝隙里是**第一张壁纸
+(= 启动时设置的 SPI 系统壁纸)**。结论:引擎窗口的 WebView2 内容区域
+比窗口 rect 小一圈,缝隙露出的是 SPI 桌面 —— 且 SPI 只在启动时设置过
+一次,所以缝隙永远"残留第一张"。
+
+| 修复 | 内容 |
+|------|------|
+| 溢出补丁 | 壁纸窗口 SetWindowPos(-48,-48, pw+96, ph+96) 四周外溢 48px —— 无论 WebView2 视口滞后多少,缝隙都被窗口内容盖住(溢出部分在屏幕外) |
+| 缝隙残留根治 | `wallpaper::apply` 对 kind=image 同步 `set_system_wallpaper` —— 切换壁纸时 SPI 同步更新,即使有泄漏,露出的也是同一张当前图 |
+| 视口诊断 | 壁纸页上报 innerWidth/Height/dpr → 诊断行追加 `viewport=…` —— 若溢出后仍见缝,数字直接暴露 WebView2 bounds 缺口 |
+| 任务栏透明强化 | re-apply 间隔 400→200ms + apply 后 InvalidateRect/UpdateWindow 强制重绘 |
+
+注:红屏后恢复逻辑用 `wallpaper::apply`,恰好同步 SPI → 恢复后 SPI=当前图 ✓。
+
+---
+
+## 2026-09-30 · 第九轮：诊断数据定案 / 任务栏常驻重应用 / 红屏检测
+
+**诊断行结论**:`rect=(0,0)-(2560,1440) dpi=96 | screen=2560x1440` —— 窗口
+物理上精确铺满整屏、无 DPI 缩放。窗口级缝隙不存在 → 用户所见"缝"极可能是
+壁纸图片自身边缘的像素列(待红屏实验确认)。
+
+| 问题 | 修复 |
+|------|------|
+| 任务栏透明"无报错但一直有主题色" | **API 成功但被 explorer 回置** —— Win11 任务栏会重建并重置合成属性。新增 `taskbar_reapply_loop`:400ms 常驻重应用(TranslucentTB 同款行为),flags 改回 DRAW_ALL(0x1F0),模式存 static,off 时空闲 |
+| 空隙定性 | `wallpaper_apply_solid`:引擎壁纸灌纯色 6 秒自动恢复 + 主窗口「红屏检测 6s」按钮 —— 边缘变红=已铺满(缝=图片边缘),不变红=回传诊断行 |
+
+---
+
+## 2026-09-30 · 第八轮：空隙真因 / 假雨 / 任务栏透明
+
+| 反馈 | 根因 | 修复 |
+|------|------|------|
+| 空隙依旧 | 引擎窗口(工作区 cover)与 SPI 壁纸(整屏 cover)**缩放基准不同** → 接缝处图像错位条 | 壁纸窗口恢复**全屏**(单一整屏 cover,与 SPI 完全一致);雨层从 TOPMOST 降为 **HWND_TOP**(普通组顶)—— topmost 组的任务栏永远压在雨层上,任务栏不再被埋,壁纸得以全屏 |
+| 无降水却下雨 | `toggleWeather` 兜底:非雨天 fx(intensity=0)被强改成 `"rain"` + 0.7 | **尊重真实天气**:preset=w.fx、intensity=真实降水(晴天=0 无效果);网络失败才回落多云,不再假雨 |
+| 任务栏透明失败 | TranslucentTB 差异:border flags、未先重置 | flags=0、先 ACCENT_DISABLED 再设置、失败回落 blur、错误带 GetLastError |
+
+关键认知:**全屏窗口埋任务栏的元凶是 TOPMOST 全屏雨层**,不是 BOTTOM 壁纸窗口
+—— 雨层降组后,壁纸可以放心全屏,空隙与任务栏同时解决。
+
+---
+
+## 2026-09-30 · 第七轮：壁纸每次启动随机 / 预览 toggle / 空隙真因 / 任务栏
+
+| 反馈 | 根因 | 修复 |
+|------|------|------|
+| 启动后仍没壁纸 | 旧逻辑首启即置 `defaultWallpaperDone=true`,挡住了目录随机版 | 改为**每次启动**从 `image_dir` 随机选一张:SPI 设系统壁纸 + 更新引擎 `wallpaper_current` 并广播(盒子层开着也显示同图);目录未设置则跳过 |
+| 预览按钮与天气层冲突 | 语义混乱(直接改配置) | 改为 **toggle**:`disabled={!天气层开启}`;开=应用所选预设特效,关=`weather_fetch` 回到定位真实天气;关天气层时预览态一并复位 |
+| 覆盖空隙仍在 | **wallpaper 页 body 默认 8px margin**(boxes 页设过,壁纸页漏了)——四周 8px 露底 | `body margin:0 + overflow hidden`;同时壁纸窗口高度改用**工作区**(顶→任务栏上沿) |
+| 天气层导致任务栏消失 | 覆盖整屏的窗口触发 Win11「全屏⇒隐藏任务栏」 | 窗口只到任务栏上沿(其下由系统壁纸同一张图补齐,视觉无缝)+ `raise_taskbar` 双保险 |
+| 任务栏透明失败 | 部分 Win11 XAML 任务栏拒绝 TRANSPARENTGRADIENT | 失败自动回落 BLURBEHIND;仍失败报「系统不支持」并回传日志 |
+
+验证截图:启动即出目录随机壁纸、任务栏可见、四边无缝、`拉取ok:1+3`(系统窗口+盒子遮挡)。
+
+---
+
+## 2026-09-30 · 第六轮：默认壁纸目录化 / 任务栏 / 天气质感 / 特效分类
+
+| 反馈 | 修复 |
+|------|------|
+| 默认壁纸不该是生成图 | `ensure_default_wallpaper` 改为从 `image_dir` **随机选一张**应用；目录未设置则跳过并在主界面提示（生成图代码已删除） |
+| 点预览后任务栏消失 | 全屏雨层（TOPMOST）后创建，压住同组的任务栏。新增 `raise_taskbar()`：壁纸窗口/雨层每次显示后把 `Shell_TrayWnd` 重新插回 TOPMOST 顶 |
+| 覆盖仍有空隙 | Tauri `set_size/set_position` 走 DPI 转换留缝 → `place_wallpaper_bottom` 改为**原生 SetWindowPos(0,0,物理宽,物理高)** 一步到位（与雨层同款，无缝已证） |
+| 天气效果烂 | 雨：三层深度（长度/宽度/透明度/亮点头）；雪：大小速度层次+近景软光晕+侧摆；雷：全屏闪电衰减+概率双闪；云：径向渐变软边；雾：漂移分带 |
+| 2/3 要做 | 已做：预设分组「天气/特效」optgroup；特效类显示**出现时间窗**（起止 time 输入，localStorage 共享，跨午夜支持），窗外渲染层直接空帧 |
+| 任务栏透明 | `taskbar_accent_set("clear"/"blur"/"off")`：动态解析 `SetWindowCompositionAttribute`（不在 user32.lib，GetProcAddress），ACCENT_TRANSPARENTGRADIENT/BLURBEHIND；天气卡新下拉（默认/全透明/模糊），实验性标注 |
+
+---
+
+## 2026-09-30 · 第五轮：跟随速度 / 壁纸消失 / 图标开关 / UI 整理
+
+| 反馈 | 根因 | 修复 |
+|------|------|------|
+| 窗口移动后飞溅跟随慢 | occluders 轮询 2s | 500ms 轮询；且仅在沉浸模式+特效运行时拉取（壁纸层/无特效时零开销）。Rust 端 400ms 缓存兜底 |
+| 开天气后壁纸经常消失 | 图片壁纸走 SPI 时 kind=`system_image`，壁纸窗口前端不识别 → 回落渐变背景；盒子层开启时引擎窗口用渐变盖住系统壁纸 | 前端支持 `system_image` 渲染同一张图 → 引擎窗口显示与系统壁纸一致的图 |
+| 桌面图标必须隐藏？ | 自动隐藏是 DeskBox 工作流，但应可关 | `BoxesFile.hideIcons` 配置（默认 true）+ 盒子管理卡复选框；关闭后开启盒子层不动图标 |
+| 预览按钮语义 | 「应用特效/重载天气层」实际就是预览+自动开启 | 文案改「预览天气效果」（自动开启天气层的行为原本就有） |
+| DeskMakeover 分区没用 | 与盒子功能重叠（静态画在壁纸 vs 活的盒子） | 主界面撤下分区卡（zone-editor 代码保留） |
+
+---
+
+## 2026-09-30 · 第四轮：窗沿飞溅增强 + 雨打盒子
+
+雨已通（n=675），但窗沿飞溅太弱：slot 间距 70px、概率 `dt*intensity*2`、
+弧半径 2-5px、alpha 0.75 —— 在雨幕里几乎不可见。
+
+### 增强（drawImmersiveEdges 重写）
+
+| 项 | 旧 | 新 |
+|----|----|----|
+| slot 间距 | 70px | 42px |
+| 溅射概率 | ×2 | ×7 |
+| 弧 | r2-5, α0.75, 线宽1.2 | r2.5-7, α0.85, 线宽1.4 |
+| 水膜亮线 | 无 | 沿顶沿随机闪烁短亮线（×3 概率） |
+| 溅射水珠 | 无 | 每次溅射弹起 2-4 颗水珠（抛物线，FxDrip 增加 vx） |
+| 滴水线 | 竖直短线 | 按速度方向倾斜 |
+
+### 雨打盒子
+
+盒子是壁纸上的实体面板，雨理应打在它上面：BoxesLayer 把盒子矩形
+（含折叠胶囊）暴露到 `window.__nexdeskBoxRects`，壁纸窗口轮询时以
+`kind:"box"` 合并进 occluders —— 雨在盒子处挖空、顶沿飞溅、底部滴水。
+渲染器过滤放宽为 `window | box`。
+
+---
+
+## 2026-09-30 · 第三轮：沉浸模式无雨 —— 枚举器根因
+
+### 症状
+
+沉浸模式：任务栏积水+鱼正常，但全屏雨、窗沿飞溅、滴水全无。调试条
+`n=0 · 窗9`（raw 有值但 n=0）。
+
+### 根因（selftest 实证）
+
+`weather_occluders` 用 **GetTopWindow(0) → GW_HWNDNEXT 走链枚举**，
+在部分环境下第一链节就是一个 IME 辅助窗口（MSCTFIME UI），GW_HWNDNEXT
+立刻返回 0 —— `walked 1 windows in 1 iterations`，枚举器只看到自己。
+窗口矩形列表为空 → 渲染器 `hasWindows=false` → 免费落雨被挖空策略
+提前 return（n=0），只剩积水。
+
+### 修复
+
+| 项 | 内容 |
+|----|------|
+| 枚举器 | 换 **EnumWindows**（front→back 自带 Z 序，topmost 组在前），与 desktop_shell 的 WorkerW 枚举同一模式 |
+| 幽灵过滤 | `read_rect` 旧启发式 `w≥2000 && h≥1000 && 原点在屏` 会吞掉 2560×1352 的**最大化窗口**；改为仅吞 ≥95% 物理屏幕面积的窗口 |
+| 任务栏积水高度 | `scaleOccludersToCss` 用 Rust 返回的真实物理 taskbar 高度 ×scale，不再硬编码 48×scale |
+| 仪表化 | 渲染循环 try/catch（异常显示 `FX异常: …`）；调试条显示 `窗raw/fil/首kind · 拉取ok:N`，一次运行即可定位数据链 |
+
+### 验证
+
+- selftest 输出 occluder walk 逐窗口诊断（类名/可见/矩形/exstyle/跳过原因）
+- 沙箱实例调试条：`窗1/1/window · 拉取ok:1`（沙箱桌面仅 1 窗，管道通）
+- 用户桌面验证点：调试条应显示 `窗N/N/window · 拉取ok:N` 且 n>0
+
+### 教训
+
+GetTopWindow→GW_HWNDNEXT 链式枚举在 job/沙箱/IME 场景不可靠；
+EnumWindows 是唯一稳定的顶层窗口枚举 API。
+
+---
+
+## 2026-09-30 · 第二轮：沉浸模式 / 切换抖动 / 天气开关 / 桌面文件
+
+| 问题 | 根因 | 修复 |
+|------|------|------|
+| 沉浸模式无效果 | 壁纸窗口从不调用 `weather_occluders`，渲染器 `occluders` 恒空 → 沉浸分支画不出窗沿/滴水 | wallpaper-main 每 2s 拉取 occluders 并用 `scaleOccludersToCss` 换算合入 fxConfig；调试条「窗N」>0 即生效 |
+| 切壁纸抖动+抢前台 | `show/hide_surface_windows` 每次都 `focus_main_window`；`place_wallpaper_bottom` 每次无条件 SetWindowPos 移动缩放 | 移除三处抢焦点（仅显式路径保留）；rect 未变化时只重申 Z 序（SWP_NOMOVE\|NOSIZE），不再触碰位置尺寸 |
+| 下雨但天气开关是关的 | Rust/前端默认 FX=preset rain → 启动即雨；关开关只停了原生 GDI 雨层，壁纸窗口 canvas 雨还在下 | 双侧默认改 `clear`；关闭天气层时同步 `fx_set_config(clear)` 清掉 canvas 特效。开关=视觉，所见即所控 |
+| 看不到桌面文件 | 盒子层开启后引擎壁纸窗口盖住桌面图标（引擎壁纸模式固有） | 采用 DeskBox 工作流：开启盒子层 → `ensure_desktop_box()` 自动建「桌面」盒子（绑定真实桌面目录）+ 隐藏桌面图标；关闭 → 恢复图标；壁纸若为纯渐变则连引擎窗口一起隐藏，桌面完全还原 |
+
+验证：cargo build / vite build 通过；真机截图确认启动 `clear · 0% · n=0`（不再自动下雨）、
+桌面图标隐藏、盒子正常渲染（调试条在壁纸窗口左上角）。
+
+---
+
+## 2026-09-30 · 桌面盒子（对标 DeskBox）落地
+
+### 结论
+
+盒子做成**壁纸窗口内的交互层**,而不是独立透明 WebView 窗口(透明窗在 Windows
+上渲染成白板的坑之前就踩过)。光标命中测试由 Rust 轮询完成。
+
+### 架构
+
+| 层 | 文件 | 职责 |
+|----|------|------|
+| 数据 | `desktop_boxes.rs` | BoxesFile{layerEnabled,boxes} → `%APPDATA%\com.nexdesk.app\nexdesk-boxes.json`,兼容 UTF-8 BOM;旧仓库路径一次性迁移 |
+| 命中 | `platform/boxes_layer.rs` | 40ms 轮询 GetCursorPos,光标在盒子矩形内↔外切换壁纸窗口 `set_ignore_cursor_events`;前端每 120ms 防抖上报 rects;拖动时 override 强制交互 |
+| Shell | `shell_ops.rs` | ShellExecuteW 打开、SHFileOperationW 回收站删除、explorer /select、重命名/移动(跨卷回退 copy+del)、SHGetKnownFolderPath 真实桌面目录 |
+| UI | `boxes-layer.tsx` | 图标/列表布局、四种排序、↑ 导航、右键菜单、F2/右键重命名、回收站删除、盒间拖拽(同 WebView 内 window 变量传 paths)、胶囊折叠(双击标题栏)、移动/缩放 |
+| 管理 | `boxes-manager.tsx` | 主窗口/面板卡片:开关层、增删盒子、整理桌面(预览→执行,按类型分桶) |
+
+### 关键坑
+
+1. **`WS_EX_NOACTIVATE` 不能加在壁纸窗口上**——`apply_click_through` 会把盒子
+   里的重命名输入框锁死拿不到焦点。点击穿透只用 wry 的
+   `set_ignore_cursor_events`。
+2. **serde_json 拒绝 UTF-8 BOM**——PowerShell 5.1 `Set-Content -Encoding UTF8`
+   带 BOM,解析失败静默回退成空配置,盒子层看起来"没启动"。`load_boxes`
+   现在 `trim_start_matches('\u{feff}')`;测试脚本用
+   `[IO.File]::WriteAllText` 无 BOM 写入。
+3. **盒子层开启时图片壁纸不能走系统 SPI**——否则引擎壁纸窗口被隐藏,盒子
+   一起消失。`wallpaper::apply` 与 `wallpaper_apply_baked`/`zones_restore`
+   均按 `platform::is_enabled()` 分流。
+4. 命中测试用 `outer_position + rects × scale_factor` 换算物理像素,多 DPI
+   下正确。
+
+### 验证
+
+- `tsc --noEmit` + `vite build` + `cargo build` 通过
+- 真机截图:渐变壁纸+雨铺满,三个盒子(Documents 图标/Pictures 列表/Downloads)
+  标题栏、导航栏、强调色、项数正确;42fps
+- 调试日志 `%TEMP%\nexdesk-boxes-debug.log`(`blog()`)
+
+### 已知限制
+
+- 光标移出盒子后有 ≤40ms 的轮询间隙,期间点击会被 WebView 吞掉(不落桌面)
+- Explorer→盒子拖放依赖 Shell 写盘后的定时刷新(2~5s 内出现)
+- 盒子标题中文经 PowerShell ANSI 误读会乱码(仅测试脚本问题;UI 内重命名正常)
+
+---
+
+## 2026-09-18 · 卡死与不可见修复
+
+### 现象
+
+- 用户截图：`parentKind=progman_child`、HWND 有值、雨 70%
+- 桌面看不到壁纸/雨，软件卡死
+
+### 根因
+
+1. **WebView2 `SetParent` 到 Progman** 后经常不绘制，并可能与 `SendMessageW`/主线程 invoke 死锁
+2. `fx_set_config` 每次都调用桌面层挂载 → 拖动强度时连环 `SetParent` → 卡死
+3. 机器上有其它 cargo（`dada-tsf`）占用包缓存/编译资源，构建极慢
+
+### 修复
+
+| 项 | 做法 |
+|----|------|
+| 默认模式 | **普通置底/置顶窗口**，不挂 Progman |
+| 桌面层 | 仅 `NEXDESK_EXPERIMENTAL_DESKTOP=1` 时尝试 |
+| 配置更新 | 只 `emit` + 必要时 `show`，**绝不 SetParent** |
+| 可见性 | 控制面板内嵌 **实时 FX 预览** |
+| 启动 | 自动渐变壁纸 + 大雨演示 |
+| 构建 | `scripts/build-nexdesk.cmd`（`target2`，关 incremental/debug） |
+
+### 运行
+
+```powershell
+.\src-tauri\target2\debug\nexdesk.exe
+```
+
+**验证顺序：** 面板上方预览是否有雨 → 「显示壁纸窗口」→ 桌面上是否有置底渐变窗口。
+
+---
+
+## 2026-09-18 · 修复「看不到天气效果」
+
+### 根因
+
+1. FX 窗口默认 `visible: false`，改配置/拉天气时**没有强制显示**
+2. 北京若晴天，Open-Meteo `intensity=0`，粒子直接不画
+3. 独立透明 WebView2 在 Windows 上背景/合成不稳定，效果可能整层不可见
+4. 控制面板在最前，用户容易只盯着面板看
+
+### 修复
+
+- 天气粒子改为画在 **wallpaper 窗口内**（渐变/图片/视频之上 canvas 叠加）
+- 启动即应用「渐变壁纸 + rain 85%」演示
+- `fx_set_config` / 应用壁纸 / 一键演示都会 `windows_show` + `attach`
+- 演示预设强制最低可见强度；晴天真实天气会在日志中提示
+- 壁纸窗口左上角有调试条：`preset · intensity · fps`
+- 控制台增加「一键演示：壁纸 + 大雨」
+
+### 运行
+
+```powershell
+npm run build
+$env:CARGO_TARGET_DIR="<repo>\src-tauri\target2"
+cargo build   # 或运行 target2\debug\nexdesk.exe
+```
+
+看**桌面壁纸窗口**，不是控制面板。
+
+---
+
+## 2026-09-18 · Phase 0 启动
+
+### 已完成
+
+- 开发计划：`docs/wallpaper-engine-dev-plan.md`
+- 开源策略 ADR：`docs/adr/001-open-source-policy.md`（MIT 主仓；GPL 只读参考）
+- 仓库骨架：Tauri 2 + React 19 monorepo
+- 共享层：WMO → FX 映射、天气/FX/壁纸类型
+- 控制台 UI：桌面层挂载、天气演示、壁纸应用、日志
+- 渲染页：`wallpaper.html`（图/视频/渐变）、`fx.html`（雨/雪/雾/雷粒子）
+- Rust：Progman/WorkerW 桌面层（raw user32 FFI）、Open-Meteo、IPC
+- 构建：`cargo build` 通过，前端 `vite build` + `tsc` 通过
+
+### 运行
+
+```powershell
+npm install
+npm run build
+npm run tauri:dev
+# 或直接运行
+.\src-tauri\target\debug\nexdesk.exe
+```
+
+### Phase 0 退出标准（待真机验证）
+
+- [ ] Windows 上壁纸窗口位于桌面图标之下
+- [ ] FX 覆盖层透明且不拦截鼠标
+- [ ] Open-Meteo 拉取后自动切换降雨演示
+- [ ] 可应用本地图片/视频壁纸
+- [ ] 挂载状态 HWND 在 UI 中可见
+
+### 开源使用说明
+
+- 可直接用 MIT/Apache 组件
+- GPL（Lively 等）只读架构，不拷贝源码
+- 桌面层为公开 Win32 技术自研实现（raw FFI），避免依赖版本冲突

@@ -1,0 +1,378 @@
+// Dock management card — pin apps, toggle the strip, remove entries.
+import { useCallback, useEffect, useState } from "react";
+import type React from "react";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+
+type DockItem = { name: string; path: string; icon: string };
+
+const btn: React.CSSProperties = {
+  border: "1px solid rgba(255,255,255,0.14)",
+  background: "rgba(255,255,255,0.06)",
+  color: "#e8eef7",
+  borderRadius: 8,
+  padding: "5px 10px",
+  cursor: "pointer",
+  fontSize: 12,
+};
+
+const btnPrimary: React.CSSProperties = {
+  ...btn,
+  background: "rgba(59,130,246,0.35)",
+  borderColor: "rgba(59,130,246,0.8)",
+};
+
+type DockSettings = {
+  align: string;
+  iconSize: number;
+  iconSpacing: number;
+  cornerRadius: number;
+  yOffset: number;
+  customX?: number;
+  autohideTaskbar?: boolean;
+};
+
+export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
+  const [enabled, setEnabled] = useState(false);
+  const [items, setItems] = useState<DockItem[]>([]);
+  const [blocked, setBlocked] = useState<string[]>([]);
+  const [settings, setSettings] = useState<DockSettings>({
+    align: "center",
+    iconSize: 48,
+    iconSpacing: 12,
+    autohideTaskbar: false,
+    cornerRadius: 22,
+    yOffset: 0,
+  });
+
+  const reload = useCallback(async () => {
+    try {
+      const r = await invoke<{ enabled: boolean; items: DockItem[] }>("dock_get");
+      setItems(r.items || []);
+      setEnabled(r.enabled === true);
+      setBlocked((await invoke<string[]>("dock_blocked")) || []);
+      const s = await invoke<DockSettings>("dock_get_settings");
+      if (s && s.iconSize) setSettings(s);
+    } catch {
+      /* first run */
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  const toggle = useCallback(async () => {
+    try {
+      const msg = await invoke<string>("dock_set_enabled", { enabled: !enabled });
+      setEnabled(!enabled);
+      onLog(msg);
+      await reload();
+    } catch (e) {
+      onLog(String(e));
+    }
+  }, [enabled, onLog, reload]);
+
+  const saveSettings = useCallback(
+    async (next: DockSettings) => {
+      setSettings(next);
+      try {
+        await invoke("dock_set_settings", {
+          align: next.align,
+          iconSize: next.iconSize,
+          iconSpacing: next.iconSpacing,
+          cornerRadius: next.cornerRadius,
+          yOffset: next.yOffset,
+        });
+        onLog("Dock 外观已更新");
+      } catch (e) {
+        onLog(String(e));
+      }
+    },
+    [onLog],
+  );
+
+  const unblock = useCallback(
+    async (exe: string) => {
+      try {
+        await invoke("dock_unblock", { exe });
+        setBlocked((await invoke<string[]>("dock_blocked")) || []);
+        onLog(`已解除屏蔽:${exe}`);
+      } catch (e) {
+        onLog(String(e));
+      }
+    },
+    [onLog],
+  );
+
+  const addApps = useCallback(async () => {
+    try {
+      const picked = await open({
+        multiple: true,
+        filters: [{ name: "应用", extensions: ["exe", "lnk", "bat", "cmd", "url"] }],
+      });
+      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+      if (!paths.length) return;
+      const r = await invoke<{ added: number }>("dock_add", { paths });
+      onLog(`Dock 已添加 ${r.added} 个应用`);
+      await reload();
+    } catch (e) {
+      onLog(String(e));
+    }
+  }, [onLog, reload]);
+
+  const [menuApps, setMenuApps] = useState<{ name: string; path: string }[]>([]);
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const openStartMenuPicker = useCallback(async () => {
+    try {
+      const r = await invoke<{ name: string; path: string }[]>("start_menu_apps");
+      setMenuApps(r || []);
+      setMenuOpen(true);
+    } catch (e) {
+      onLog(String(e));
+    }
+  }, [onLog]);
+
+  const addFromMenu = useCallback(
+    async (path: string) => {
+      try {
+        await invoke("dock_add", { paths: [path] });
+        setMenuOpen(false);
+        onLog("已从开始菜单添加");
+        await reload();
+      } catch (e) {
+        onLog(String(e));
+      }
+    },
+    [onLog, reload],
+  );
+
+  const remove = useCallback(
+    async (index: number) => {
+      try {
+        await invoke("dock_remove", { index });
+        await reload();
+      } catch (e) {
+        onLog(String(e));
+      }
+    },
+    [onLog, reload],
+  );
+
+  return (
+    <div>
+      <p style={{ fontSize: 12.5, opacity: 0.85, margin: "0 0 10px" }}>
+        自建 Dock:底部条带,固定常用应用,点击启动。透明度由我们自己渲染,不受
+        Win11 任务栏限制 —— 想替代任务栏时,把系统任务栏设为「自动隐藏」即可。
+      </p>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 }}>
+        <button style={enabled ? btnPrimary : btn} onClick={() => void toggle()}>
+          {enabled ? "● Dock 已显示(点击隐藏)" : "○ Dock 已关闭(点击开启)"}
+        </button>
+        <button style={btn} onClick={() => void addApps()}>
+          + 添加应用(exe/lnk)
+        </button>
+        <button style={btn} onClick={() => void openStartMenuPicker()}>
+          + 从开始菜单选择
+        </button>
+      </div>
+      {menuOpen && (
+        <div
+          style={{
+            border: "1px solid rgba(255,255,255,0.14)",
+            borderRadius: 10,
+            marginBottom: 12,
+            maxHeight: 260,
+            overflowY: "auto",
+            background: "rgba(10,14,22,0.9)",
+          }}
+        >
+          {menuApps.length === 0 && (
+            <div style={{ padding: 10, fontSize: 12, opacity: 0.6 }}>
+              开始菜单未发现应用
+            </div>
+          )}
+          {menuApps.map((a) => (
+            <button
+              key={a.path}
+              onClick={() => void addFromMenu(a.path)}
+              style={{
+                display: "block",
+                width: "100%",
+                textAlign: "left",
+                border: "none",
+                background: "transparent",
+                color: "#e8eef7",
+                padding: "6px 12px",
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              {a.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <div style={{ display: "grid", gap: 8 }}>
+        {items.length === 0 && (
+          <div style={{ fontSize: 12, opacity: 0.6 }}>
+            还没有应用 — 点「添加应用」或直接在 Dock 条上按 +
+          </div>
+        )}
+        {items.map((it, i) => (
+          <div
+            key={it.path}
+            style={{
+              border: "1px solid rgba(255,255,255,0.1)",
+              borderRadius: 10,
+              padding: 8,
+              background: "rgba(255,255,255,0.04)",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+            }}
+          >
+            {it.icon ? (
+              <img src={convertFileSrc(it.icon)} width={28} height={28} alt="" />
+            ) : (
+              <span style={{ fontSize: 20 }}>▪</span>
+            )}
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 600 }}>{it.name}</div>
+              <div
+                style={{
+                  fontSize: 11,
+                  opacity: 0.7,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+                title={it.path}
+              >
+                {it.path}
+              </div>
+            </div>
+            <button
+              style={btn}
+              onClick={() => {
+                void invoke("shell_open", { path: it.path }).catch(() => undefined);
+              }}
+            >
+              启动
+            </button>
+            <button style={btn} onClick={() => void remove(i)}>
+              移除
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {/* Dock 外观设置 */}
+      <div style={{ marginTop: 14 }}>
+        <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 8 }}>Dock 外观</div>
+
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12,
+            margin: "6px 0",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={settings.autohideTaskbar === true}
+            onChange={(e) =>
+              void saveSettings({ ...settings, autohideTaskbar: e.target.checked })
+            }
+          />
+          自动隐藏 Windows 任务栏(默认关闭)
+        </label>
+
+        <label style={{ display: "block", fontSize: 12, margin: "6px 0" }}>
+          对齐方式:
+          <select
+            value={settings.align}
+            onChange={(e) => void saveSettings({ ...settings, align: e.target.value })}
+            style={{ ...btn, marginLeft: 8 }}
+          >
+            <option value="center">居中</option>
+            <option value="left">左侧</option>
+            <option value="right">右侧</option>
+          </select>
+        </label>
+
+        {[
+          { key: "iconSize" as const, label: "图标大小", min: 32, max: 72, step: 2 },
+          { key: "iconSpacing" as const, label: "图标间距", min: 2, max: 32, step: 1 },
+          { key: "cornerRadius" as const, label: "圆角", min: 0, max: 44, step: 1 },
+          { key: "yOffset" as const, label: "垂直位置偏移", min: -40, max: 40, step: 2 },
+        ].map((s) => (
+          <label
+            key={s.key}
+            style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, margin: "6px 0" }}
+          >
+            <span style={{ width: 90, opacity: 0.8 }}>{s.label}</span>
+            <input
+              type="range"
+              min={s.min}
+              max={s.max}
+              step={s.step}
+              value={settings[s.key]}
+              onChange={(e) =>
+                void saveSettings({ ...settings, [s.key]: Number(e.target.value) })
+              }
+              style={{ flex: 1 }}
+            />
+            <span style={{ width: 34, textAlign: "right", opacity: 0.8 }}>
+              {settings[s.key]}
+            </span>
+          </label>
+        ))}
+      </div>
+
+      {/* 屏蔽管理 */}
+      <div style={{ marginTop: 14 }}>
+        <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 8 }}>
+          屏蔽的应用(右键 Dock 运行图标可屏蔽)
+        </div>
+        {blocked.length === 0 ? (
+          <div style={{ fontSize: 12, opacity: 0.5 }}>暂无屏蔽项</div>
+        ) : (
+          blocked.map((exe) => (
+            <div
+              key={exe}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                padding: "5px 0",
+                fontSize: 12,
+              }}
+            >
+              <span
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  opacity: 0.85,
+                }}
+                title={exe}
+              >
+                {exe}
+              </span>
+              <button style={btn} onClick={() => void unblock(exe)}>
+                解除屏蔽
+              </button>
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

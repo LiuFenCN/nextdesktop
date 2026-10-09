@@ -1,0 +1,195 @@
+use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WallpaperPayloadDto {
+    pub kind: String,
+    pub path: String,
+}
+
+impl Default for WallpaperPayloadDto {
+    fn default() -> Self {
+        Self {
+            kind: "gradient".into(),
+            path: String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct WallpaperState {
+    pub current: WallpaperPayloadDto,
+}
+
+fn normalize_fs_path(raw: &str) -> Result<String, String> {
+    let p = raw.trim();
+    if p.is_empty() {
+        return Err("壁纸路径为空".into());
+    }
+    if p.starts_with("http://") || p.starts_with("https://") {
+        return Ok(p.to_string());
+    }
+    let mut s = p.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("file:///") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        s = rest.to_string();
+    }
+    s = s.replace('/', "\\");
+    Ok(s)
+}
+
+/// Wallpaper layer only — never composites weather into the image.
+pub fn apply(
+    app: &tauri::AppHandle,
+    state: &tauri::State<'_, AppState>,
+    request: crate::ApplyWallpaperRequest,
+) -> Result<serde_json::Value, String> {
+    let kind = match request.kind.as_str() {
+        "video" => "video",
+        "image" => "image",
+        "web" => "web",
+        "gradient" => "gradient",
+        other => return Err(format!("不支持的壁纸类型: {other}")),
+    };
+
+    let path = if kind == "gradient" {
+        String::new()
+    } else {
+        normalize_fs_path(&request.path)?
+    };
+
+    if kind == "image" || kind == "video" {
+        if !path.starts_with("http") && !std::path::Path::new(&path).exists() {
+            return Err(format!("文件不存在: {path}"));
+        }
+    }
+
+    // Image → system wallpaper layer (icons stay visible; resolution = image, OS Fill).
+    // Exception: while the interactive boxes layer is on, the engine window is
+    // the boxes' surface — render the image there instead of hiding it.
+    if kind == "image" && !crate::platform::is_enabled() {
+        let msg = crate::platform::apply_image_as_system_wallpaper(app, state, &path)?;
+        let payload = WallpaperPayloadDto {
+            kind: "system_image".into(),
+            path: path.clone(),
+        };
+        {
+            let mut wp = state.wallpaper.lock().unwrap();
+            wp.current = payload.clone();
+        }
+        let mut value = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("note".into(), serde_json::Value::String(msg));
+        }
+        crate::emit_wallpaper(app, &value);
+        return Ok(value);
+    }
+
+    let payload = WallpaperPayloadDto {
+        kind: kind.to_string(),
+        path: path.clone(),
+    };
+    {
+        let mut wp = state.wallpaper.lock().unwrap();
+        wp.current = payload.clone();
+    }
+    let value = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
+    // Image on the engine layer: sync the OS wallpaper too. Any sub-pixel
+    // leak around the window then shows the SAME picture instead of the
+    // stale first wallpaper (the "residual seam" users saw).
+    if kind == "image" {
+        let _ = crate::platform::set_system_wallpaper(&path);
+    }
+    crate::emit_wallpaper(app, &value);
+    crate::platform::show_engine_wallpaper(app, state)?;
+    Ok(value)
+}
+
+
+/// Every launch: pick a random image from the configured wallpaper directory
+/// and apply it (OS wallpaper + engine window stay in sync). No generated
+/// art — if the user hasn't set a directory, the main window's hint tells
+/// them to and the desktop keeps its OS default.
+pub fn ensure_default_wallpaper(app: &tauri::AppHandle) {
+    let mut cfg = crate::config::load();
+    // Remember the user's OS wallpaper once, so exit can restore it.
+    if cfg.original_wallpaper.is_empty() {
+        if let Some(orig) = crate::platform::current_wallpaper_path() {
+            cfg.original_wallpaper = orig;
+            let _ = crate::config::save(&cfg);
+        }
+    }
+    let dir = cfg.image_dir.trim().to_string();
+    let picked = if dir.is_empty() {
+        None
+    } else {
+        pick_random_image(&dir)
+    };
+    let Some(path) = picked else {
+        crate::blog("startup wallpaper skipped: 壁纸目录未设置 — 请在主界面「壁纸目录」中选择");
+        return;
+    };
+    // Non-occluding mode: the OS desktop (SPI wallpaper + icons) stays the
+    // visible background; the engine window only draws transparent FX and
+    // boxes on top. So the SPI broadcast ALWAYS runs — one explorer decode
+    // hiccup at launch is the price of icons that stay visible.
+    match crate::platform::set_system_wallpaper(&path) {
+        Ok(msg) => crate::blog(&format!("startup wallpaper applied: {msg}")),
+        Err(e) => {
+            crate::blog(&format!("startup wallpaper failed: {e}"));
+            return;
+        }
+    }
+    // Keep the engine window on the same picture (boxes layer renders there).
+    {
+        use tauri::{Emitter, Manager};
+        let state = app.state::<crate::AppState>();
+        let payload = WallpaperPayloadDto {
+            kind: "image".into(),
+            path: path.clone(),
+        };
+        {
+            let mut wp = state.wallpaper.lock().unwrap();
+            wp.current = payload.clone();
+        }
+        if let Ok(value) = serde_json::to_value(&payload) {
+            let _ = app.emit("wallpaper://changed", value);
+        }
+    }
+}
+
+fn pick_random_image(dir: &str) -> Option<String> {
+    const EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+    let d = std::path::Path::new(dir);
+    if !d.is_dir() {
+        return None;
+    }
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(d)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .map(|e| {
+                        let e = e.to_string_lossy().to_lowercase();
+                        EXTS.iter().any(|x| *x == e)
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    // xorshift pick (deterministic per second — fine for "random enough")
+    let mut r = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(12345);
+    r ^= r << 13;
+    r ^= r >> 7;
+    r ^= r << 17;
+    Some(files[(r as usize) % files.len()].to_string_lossy().to_string())
+}

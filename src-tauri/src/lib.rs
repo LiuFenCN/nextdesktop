@@ -1,0 +1,1752 @@
+mod config;
+mod desktop_boxes;
+mod paths;
+mod desktop_shell;
+mod desktop_zones;
+mod dock;
+mod dock_native;
+mod fx;
+mod platform;
+mod shell_ops;
+mod thumb;
+mod wallpaper;
+mod weather;
+mod weather_geo;
+
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+
+#[derive(Default)]
+pub struct AppState {
+    pub spike: Mutex<platform::SpikeState>,
+    pub wallpaper: Mutex<wallpaper::WallpaperState>,
+    pub fx: Mutex<fx::FxState>,
+    pub weather: Mutex<Option<weather::WeatherSnapshotDto>>,
+    #[cfg(windows)]
+    pub rain: Mutex<platform::RainOverlay>,
+    #[cfg(windows)]
+    pub compositor: Mutex<platform::WallpaperCompositor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpikeStatusDto {
+    pub platform: String,
+    pub attached: bool,
+    pub parent_kind: String,
+    pub message: String,
+    pub wallpaper_hwnd: Option<String>,
+    pub fx_hwnd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyWallpaperRequest {
+    pub kind: String,
+    pub path: String,
+}
+
+fn emit_fx(app: &AppHandle, config: &serde_json::Value) {
+    let _ = app.emit("fx://config", config.clone());
+}
+
+fn emit_wallpaper(app: &AppHandle, payload: &serde_json::Value) {
+    let _ = app.emit("wallpaper://changed", payload.clone());
+}
+
+fn emit_boxes(app: &AppHandle) {
+    let enabled = desktop_boxes::load_boxes().layer_enabled;
+    let _ = app.emit(
+        "boxes://changed",
+        serde_json::json!({ "ok": true, "layerEnabled": enabled }),
+    );
+    let _ = app.emit(
+        "boxes://state",
+        serde_json::json!({ "layerEnabled": enabled }),
+    );
+}
+
+fn spike_status_locked(spike: &platform::SpikeState) -> SpikeStatusDto {
+    SpikeStatusDto {
+        platform: platform::platform_name(),
+        attached: spike.attached,
+        parent_kind: spike.parent_kind.clone(),
+        message: spike.message.clone(),
+        wallpaper_hwnd: spike.wallpaper_hwnd.map(|v| format!("{v}")),
+        fx_hwnd: spike.fx_hwnd.map(|v| format!("{v}")),
+    }
+}
+
+#[tauri::command]
+fn spike_status(state: State<'_, AppState>) -> SpikeStatusDto {
+    let spike = state.spike.lock().unwrap();
+    spike_status_locked(&spike)
+}
+
+#[tauri::command]
+fn spike_attach_desktop(app: AppHandle, state: State<'_, AppState>) -> SpikeStatusDto {
+    platform::attach_desktop(&app, &state);
+    let spike = state.spike.lock().unwrap();
+    spike_status_locked(&spike)
+}
+
+#[tauri::command]
+fn spike_detach(app: AppHandle, state: State<'_, AppState>) -> SpikeStatusDto {
+    platform::detach_desktop(&app, &state);
+    let spike = state.spike.lock().unwrap();
+    spike_status_locked(&spike)
+}
+
+#[tauri::command]
+fn windows_show(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    platform::show_surface_windows(&app, &state)?;
+    platform::bring_main_to_front(&app);
+    Ok("wallpaper shown".into())
+}
+
+#[tauri::command]
+fn windows_hide(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    platform::hide_surface_windows(&app, &state)?;
+    Ok("hidden".into())
+}
+
+#[tauri::command]
+fn main_focus(app: AppHandle) -> Result<String, String> {
+    platform::bring_main_to_front(&app);
+    Ok("main focused".into())
+}
+
+#[tauri::command]
+fn rain_debug_toplevel(state: State<'_, AppState>) -> Result<String, String> {
+    platform::rain_debug_toplevel(&state)
+}
+
+#[tauri::command]
+fn rain_desktop_remount(state: State<'_, AppState>) -> Result<String, String> {
+    platform::rain_desktop_remount(&state)
+}
+
+#[tauri::command]
+fn rain_status(state: State<'_, AppState>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let status = state.rain.lock().unwrap().status();
+        let desk = platform::describe_desktop();
+        Ok(format!("{status} | {desk}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Ok("rain: n/a".into())
+    }
+}
+
+#[tauri::command]
+async fn weather_layer_start(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    res: String,
+) -> Result<String, String> {
+    // Do NOT create WebView fx — it paints a white window on Windows.
+    if let Some(w) = app.get_webview_window("fx") {
+        let _ = w.hide();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        platform::weather_layer_start(&app, &state, &res)
+    })
+    .await
+    .map_err(|e| format!("天气层启动失败: {e}"))?
+}
+
+#[tauri::command]
+async fn weather_layer_stop(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        platform::weather_layer_stop(&app, &state)
+    })
+    .await
+    .map_err(|e| format!("天气层关闭失败: {e}"))?
+}
+
+#[tauri::command]
+fn weather_occluders() -> serde_json::Value {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static CACHE: Mutex<Option<(Instant, serde_json::Value)>> = Mutex::new(None);
+    if let Ok(mut g) = CACHE.lock() {
+        if let Some((at, val)) = g.clone() {
+            if at.elapsed() < Duration::from_millis(400) {
+                return val;
+            }
+        }
+        let (rects, taskbar_h) = platform::weather_occluders();
+        let val = serde_json::json!({
+            "rects": rects,
+            "taskbarHeight": taskbar_h,
+        });
+        *g = Some((Instant::now(), val.clone()));
+        return val;
+    }
+    serde_json::json!({ "rects": [], "taskbarHeight": 48 })
+}
+
+#[tauri::command]
+async fn wallpaper_apply(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    request: ApplyWallpaperRequest,
+) -> Result<serde_json::Value, String> {
+    // Only create engine WebView for video/web; images use system wallpaper.
+    let kind = request.kind.clone();
+    if kind == "video" || kind == "web" {
+        platform::ensure_wallpaper(&app)?;
+    }
+    // SPI + registry must never run on the WebView IPC thread — that froze
+    // the whole UI (and the cursor) during wallpaper switches.
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        // State cannot cross threads; re-enter via AppHandle.
+        let state = app.state::<AppState>();
+        wallpaper::apply(&app, &state, request)
+    })
+    .await
+    .map_err(|e| format!("壁纸应用任务失败: {e}"))??;
+    Ok(payload)
+}
+
+#[tauri::command]
+fn wallpaper_current(state: State<'_, AppState>) -> serde_json::Value {
+    let wp = state.wallpaper.lock().unwrap();
+    serde_json::to_value(wp.current.clone()).unwrap_or_else(|_| {
+        serde_json::json!({ "kind": "gradient", "path": "" })
+    })
+}
+
+#[tauri::command]
+fn fx_get_config(state: State<'_, AppState>) -> serde_json::Value {
+    let fx = state.fx.lock().unwrap();
+    serde_json::to_value(fx.config.clone()).unwrap_or_default()
+}
+
+fn rain_params_from_fx(config: &fx::FxConfigDto) -> platform::RainParams {
+    platform::RainParams {
+        preset: platform::RainPreset::parse(&config.preset),
+        intensity: config.intensity as f32,
+        wind_deg: config.wind_deg as f32,
+        wind_kmh: config.wind_speed_kmh as f32,
+        paused: config.paused,
+        immersive: config.overlay_mode == "immersive",
+    }
+}
+
+fn sync_rain_from_fx(app: &AppHandle, state: &State<'_, AppState>, start_if_system: bool) {
+    #[cfg(windows)]
+    {
+        let cfg = {
+            let fx = state.fx.lock().unwrap();
+            fx.config.clone()
+        };
+        let params = rain_params_from_fx(&cfg);
+        let system_mode = state.spike.lock().unwrap().system_wallpaper;
+        let mut rain = state.rain.lock().unwrap();
+        rain.set_params(params);
+        state.compositor.lock().unwrap().stop();
+        if !system_mode && !start_if_system {
+            if rain.is_running() {
+                rain.stop();
+            }
+        }
+        // Do NOT start rain here — weather_layer_start owns window lifetime.
+        // Double start/stop on toggle was a visible hitch.
+        let _ = app;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, start_if_system);
+    }
+}
+
+#[tauri::command]
+async fn fx_set_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: fx::FxConfigDto,
+) -> Result<(), String> {
+    let value = {
+        let mut fx = state.fx.lock().unwrap();
+        fx.config = config;
+        serde_json::to_value(fx.config.clone()).unwrap_or_default()
+    };
+    emit_fx(&app, &value);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        sync_rain_from_fx(&app, &state, true);
+        let system_mode = state.spike.lock().unwrap().system_wallpaper;
+        if !system_mode {
+            let _ = platform::show_surface_windows(&app, &state);
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn weather_fetch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lat: f64,
+    lon: f64,
+) -> Result<weather::WeatherSnapshotDto, String> {
+    let snapshot = weather::fetch_current(lat, lon).await?;
+    {
+        let mut guard = state.weather.lock().unwrap();
+        *guard = Some(snapshot.clone());
+    }
+    let quality = {
+        let fx = state.fx.lock().unwrap();
+        fx.config.quality.clone()
+    };
+    let intensity = if snapshot.intensity > 0.05 {
+        snapshot.intensity
+    } else if snapshot.fx == "clear" {
+        0.0
+    } else if snapshot.fx == "cloudy" {
+        0.2
+    } else if snapshot.fx == "fog" {
+        0.5
+    } else {
+        0.45
+    };
+    let overlay_mode = {
+        let fx = state.fx.lock().unwrap();
+        fx.config.overlay_mode.clone()
+    };
+    let fx_config = fx::FxConfigDto {
+        preset: snapshot.fx.clone(),
+        intensity,
+        quality,
+        wind_deg: snapshot.wind_direction_deg,
+        wind_speed_kmh: snapshot.wind_speed_kmh,
+        paused: false,
+        overlay_mode,
+    };
+    fx_set_config(app, state, fx_config).await?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn config_get() -> serde_json::Value {
+    let cfg = config::load();
+    serde_json::to_value(&cfg).unwrap_or_default()
+}
+
+#[tauri::command]
+fn config_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    image_dir: String,
+    video_dir: String,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = config::load();
+    cfg.image_dir = image_dir.trim().to_string();
+    cfg.video_dir = video_dir.trim().to_string();
+    config::rebuild_sequence(&mut cfg);
+    config::save(&cfg)?;
+    let _ = &app;
+    let _ = &state;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+#[tauri::command]
+fn library_scan() -> Result<serde_json::Value, String> {
+    let mut cfg = config::load();
+    config::rebuild_sequence(&mut cfg);
+    config::save(&cfg)?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+#[tauri::command]
+fn sequence_shuffle() -> Result<serde_json::Value, String> {
+    let mut cfg = config::load();
+    config::shuffle_sequence(&mut cfg);
+    config::save(&cfg)?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+#[tauri::command]
+async fn sequence_next(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    // SPI must not run on the command thread — that froze the cursor on switch.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cfg = config::load();
+        let Some(item) = config::next_item(&mut cfg) else {
+            return Err("序列为空".to_string());
+        };
+        config::save(&cfg)?;
+        let req = ApplyWallpaperRequest {
+            kind: item.kind.clone(),
+            path: item.path.clone(),
+        };
+        let applied = wallpaper::apply(&app, &state, req)?;
+        Ok(serde_json::json!({
+            "item": item,
+            "currentIndex": cfg.current_index,
+            "nextIndex": cfg.sequence_index,
+            "total": cfg.sequence.len(),
+            "applied": applied,
+        }))
+    })
+    .await
+    .map_err(|e| format!("切换壁纸失败: {e}"))?
+}
+
+#[tauri::command]
+async fn sequence_set_index(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    index: usize,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cfg = config::load();
+        let Some(item) = config::set_current_index(&mut cfg, index) else {
+            return Err("索引超出".to_string());
+        };
+        config::save(&cfg)?;
+        let req = ApplyWallpaperRequest {
+            kind: item.kind.clone(),
+            path: item.path.clone(),
+        };
+        let applied = wallpaper::apply(&app, &state, req)?;
+        Ok(serde_json::json!({
+            "item": item,
+            "currentIndex": cfg.current_index,
+            "applied": applied
+        }))
+    })
+    .await
+    .map_err(|e| format!("切换壁纸失败: {e}"))?
+}
+
+#[tauri::command]
+fn wallpaper_fill_set(fill: String) -> Result<serde_json::Value, String> {
+    let cfg = config::set_wallpaper_fill(&fill)?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+#[tauri::command]
+fn switch_interval_set(sec: u32) -> Result<serde_json::Value, String> {
+    let cfg = config::set_switch_interval(sec)?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+#[tauri::command]
+fn wallpaper_import(src: String) -> Result<serde_json::Value, String> {
+    let item = config::import_file(&src)?;
+    Ok(serde_json::json!({ "item": item }))
+}
+
+#[tauri::command]
+fn wallpaper_delete(path: String) -> Result<serde_json::Value, String> {
+    let msg = config::delete_to_recycle(&path)?;
+    let cfg = config::load();
+    Ok(serde_json::json!({ "msg": msg, "config": cfg }))
+}
+
+#[tauri::command]
+async fn weather_geo_ip() -> Result<serde_json::Value, String> {
+    weather_geo::geo_from_ip().await
+}
+
+#[tauri::command]
+async fn weather_search_city(name: String) -> Result<serde_json::Value, String> {
+    weather_geo::geocode_city(&name).await
+}
+
+#[tauri::command]
+fn weather_save_location(
+    lat: f64,
+    lon: f64,
+    city: String,
+    country: String,
+    mode: String,
+) -> Result<serde_json::Value, String> {
+    let mut cfg = config::load();
+    cfg.weather.lat = lat;
+    cfg.weather.lon = lon;
+    cfg.weather.city = city;
+    cfg.weather.country = country;
+    cfg.weather.mode = mode;
+    config::save(&cfg)?;
+    Ok(serde_json::to_value(&cfg.weather).unwrap_or_default())
+}
+
+#[tauri::command]
+fn weather_set_enabled(enabled: bool) -> Result<serde_json::Value, String> {
+    let mut cfg = config::load();
+    cfg.weather.enabled = enabled;
+    config::save(&cfg)?;
+    Ok(serde_json::to_value(&cfg.weather).unwrap_or_default())
+}
+
+#[tauri::command]
+fn desktop_icons_toggle() -> Result<serde_json::Value, String> {
+    let hidden = desktop_shell::toggle_desktop_icons();
+    Ok(serde_json::json!({ "hidden": hidden }))
+}
+
+#[tauri::command]
+fn desktop_icons_set(hidden: bool) -> Result<serde_json::Value, String> {
+    desktop_shell::set_desktop_icons_hidden(hidden);
+    Ok(serde_json::json!({ "hidden": hidden }))
+}
+
+#[tauri::command]
+fn desktop_icons_status() -> serde_json::Value {
+    serde_json::json!({ "hidden": desktop_shell::icons_hidden() })
+}
+
+/// Taskbar translucency: "clear" | "blur" | "off" (TranslucentTB-style).
+#[tauri::command]
+fn taskbar_accent_set(mode: String) -> Result<String, String> {
+    platform::taskbar_accent_set(&mode)
+}
+
+/// Wallpaper window rect vs physical screen — seam diagnosis.
+#[tauri::command]
+fn wallpaper_rect_debug(app: AppHandle) -> String {
+    platform::wallpaper_rect_debug(&app)
+}
+
+// --- Dock ---
+
+#[tauri::command]
+fn dock_get() -> serde_json::Value {
+    dock::dock_json()
+}
+
+#[tauri::command]
+fn dock_add(paths: Vec<String>) -> Result<serde_json::Value, String> {
+    dock::add_items(&paths)
+}
+
+#[tauri::command]
+fn start_menu_apps() -> serde_json::Value {
+    serde_json::to_value(dock::start_menu_apps()).unwrap_or_else(|_| serde_json::json!([]))
+}
+
+#[tauri::command]
+fn folder_items(path: String, limit: usize) -> serde_json::Value {
+    serde_json::to_value(dock::folder_items(&path, limit.min(60)))
+        .unwrap_or_else(|_| serde_json::json!([]))
+}
+
+#[tauri::command]
+fn dock_remove(index: usize) -> Result<serde_json::Value, String> {
+    dock::remove_item(index)
+}
+
+#[tauri::command]
+fn dock_move(from: usize, to: usize) -> Result<serde_json::Value, String> {
+    dock::move_item(from, to)
+}
+
+#[tauri::command]
+fn dock_set_enabled(enabled: bool) -> Result<String, String> {
+    dock::set_enabled(enabled)?;
+    let msg = dock_native::native_set_enabled(enabled)?;
+    // Dock replaces the taskbar: tuck the system bar away automatically.
+    let autohide = platform::taskbar_autohide_set(enabled);
+    Ok(match autohide {
+        Ok(()) => format!("{msg}(系统任务栏已{})", if enabled { "自动隐藏" } else { "恢复" }),
+        Err(e) => format!("{msg}(系统任务栏自动隐藏失败:{e})"),
+    })
+}
+
+
+
+#[tauri::command]
+fn page_log(msg: String) {
+    crate::blog(&format!("[start-page] {}", msg));
+}
+
+#[tauri::command]
+fn icon_for_lnk(path: String) -> String {
+    dock::icon_for_lnk(&path)
+}
+
+#[tauri::command]
+fn boxes_create_mapped(
+    app: AppHandle,
+    folder: String,
+) -> Result<serde_json::Value, String> {
+    let v = desktop_boxes::create_mapped_box(&folder);
+    let _ = app.emit("nexdesk://boxes-refresh", ());
+    Ok(v)
+}
+
+#[tauri::command]
+fn open_settings() -> Result<(), String> {
+    platform::open_settings_panel();
+    Ok(())
+}
+
+#[tauri::command]
+fn dock_block(exe: String) -> Result<usize, String> {
+    dock::block_app(&exe)
+}
+
+#[tauri::command]
+fn dock_unblock(exe: String) -> Result<usize, String> {
+    dock::unblock_app(&exe)
+}
+
+#[tauri::command]
+fn dock_blocked() -> Vec<String> {
+    dock::load().blocked
+}
+
+#[tauri::command]
+fn dock_set_settings(
+    align: String,
+    icon_size: i32,
+    icon_spacing: i32,
+    corner_radius: i32,
+    y_offset: i32,
+    custom_x: Option<i32>,
+    autohide_taskbar: Option<bool>,
+) -> Result<(), String> {
+    let current = dock::load().settings;
+    let settings = dock::DockSettings {
+        align,
+        icon_size,
+        icon_spacing,
+        corner_radius,
+        y_offset,
+        // Option = "keep what's there" — a settings-slider save must not
+        // wipe the free-drag x or the taskbar toggle.
+        custom_x: custom_x.unwrap_or(current.custom_x),
+        autohide_taskbar: autohide_taskbar.unwrap_or(current.autohide_taskbar),
+    };
+    dock::set_settings(settings.clone())?;
+    let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
+    Ok(())
+}
+
+#[tauri::command]
+fn dock_get_settings() -> serde_json::Value {
+    serde_json::to_value(dock::load().settings).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+#[tauri::command]
+fn user_name() -> String {
+    #[link(name = "secur32")]
+    extern "system" {
+        fn GetUserNameW(buf: *mut u16, size: *mut u32) -> i32;
+    }
+    let mut buf = [0u16; 128];
+    let mut size = buf.len() as u32;
+    let ok = unsafe { GetUserNameW(buf.as_mut_ptr(), &mut size) };
+    if ok != 0 && size > 1 {
+        String::from_utf16_lossy(&buf[..size as usize - 1])
+    } else {
+        String::new()
+    }
+}
+
+#[tauri::command]
+fn power_action(action: String) -> Result<(), String> {
+    match action.as_str() {
+        "shutdown" => {
+            let _ = std::process::Command::new("shutdown").args(["/s", "/t", "0"]).spawn();
+        }
+        "reboot" => {
+            let _ = std::process::Command::new("shutdown").args(["/r", "/t", "0"]).spawn();
+        }
+        "lock" => {
+            #[link(name = "user32")]
+            extern "system" {
+                fn LockWorkStation() -> i32;
+            }
+            unsafe {
+                LockWorkStation();
+            }
+        }
+        _ => return Err("未知操作".into()),
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn running_apps() -> serde_json::Value {
+    serde_json::to_value(dock::running_apps()).unwrap_or_else(|_| serde_json::json!([]))
+}
+
+#[tauri::command]
+fn focus_window(hwnd: i64) -> Result<(), String> {
+    dock::focus_window(hwnd as isize)
+}
+
+#[tauri::command]
+fn close_window(hwnd: i64) -> Result<(), String> {
+    dock::close_window(hwnd as isize)
+}
+
+#[tauri::command]
+fn battery_status() -> serde_json::Value {
+    dock::battery_status()
+}
+
+#[tauri::command]
+fn show_window_previews(
+    app: AppHandle,
+    slots: Vec<(i64, i32, i32, i32, i32)>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let hwnd = app
+        .get_webview_window("dock")
+        .ok_or("dock 窗口不存在")?
+        .hwnd()
+        .map_err(|e| e.to_string())?
+        .0 as isize;
+    let parsed: Vec<(isize, i32, i32, i32, i32)> = slots
+        .into_iter()
+        .map(|(h, x, y, w, h2)| (h as isize, x, y, w, h2))
+        .collect();
+    dock::show_window_previews(hwnd, &parsed);
+    Ok(())
+}
+
+#[tauri::command]
+fn hide_window_previews() {
+    dock::hide_window_previews();
+}
+
+#[tauri::command]
+fn dock_set_size(app: AppHandle, width: i32, height: i32) -> Result<(), String> {
+    dock::set_dock_size(&app, width, height);
+    Ok(())
+}
+
+/// Seam detection: flood the engine wallpaper with a solid color for a few
+/// seconds, then restore. Edges turning the solid color = full coverage
+/// (the "seam" is the image's own edge pixels).
+#[tauri::command]
+fn wallpaper_report_viewport(w: u32, h: u32, dpr: f64) {
+    platform::set_wallpaper_viewport(w, h, dpr);
+}
+
+#[tauri::command]
+async fn wallpaper_apply_solid(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    color: String,
+    restore_ms: u64,
+) -> Result<(), String> {
+    let prev = state.wallpaper.lock().unwrap().current.clone();
+    let payload = crate::wallpaper::WallpaperPayloadDto {
+        kind: "color".into(),
+        path: color,
+    };
+    {
+        let mut wp = state.wallpaper.lock().unwrap();
+        wp.current = payload.clone();
+    }
+    if let Ok(value) = serde_json::to_value(&payload) {
+        crate::emit_wallpaper(&app, &value);
+    }
+    {
+        let app2 = app.clone();
+        let state2 = app2.state::<AppState>();
+        platform::show_engine_wallpaper(&app2, &state2)?;
+    }
+    if restore_ms > 0 {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(restore_ms)).await;
+            let state = app2.state::<AppState>();
+            if prev.kind == "color" {
+                return;
+            }
+            let req = ApplyWallpaperRequest {
+                kind: prev.kind.clone(),
+                path: prev.path.clone(),
+            };
+            let _ = wallpaper::apply(&app2, &state, req);
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn thumbs_generate_batch(limit: usize) -> serde_json::Value {
+    config::thumbs_generate_batch(limit.clamp(1, 24))
+}
+
+#[tauri::command]
+fn show_panel_window(app: AppHandle) -> Result<String, String> {
+    platform::ensure_panel(&app)?;
+    if let Some(w) = app.get_webview_window("panel") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    Ok("panel shown".into())
+}
+
+#[tauri::command]
+fn hide_panel_window(app: AppHandle) -> Result<String, String> {
+    if let Some(w) = app.get_webview_window("panel") {
+        let _ = w.hide();
+    }
+    Ok("panel hidden".into())
+}
+
+#[tauri::command]
+fn boxes_get() -> serde_json::Value {
+    desktop_boxes::boxes_json()
+}
+
+#[tauri::command]
+fn boxes_save(app: AppHandle, boxes: serde_json::Value) -> Result<String, String> {
+    let file: desktop_boxes::BoxesFile =
+        serde_json::from_value(boxes).map_err(|e| e.to_string())?;
+    blog(&format!(
+        "boxes_save cmd: boxes={} layer={}",
+        file.boxes.len(),
+        file.layer_enabled
+    ));
+    desktop_boxes::save_boxes(&file)?;
+    emit_boxes(&app);
+    Ok("boxes saved".into())
+}
+
+/// Rects (CSS px, wallpaper-window coords) of currently interactive boxes.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RectDto {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+#[tauri::command]
+fn boxes_report_rects(rects: Vec<RectDto>) {
+    let rects: Vec<platform::HitRect> = rects
+        .into_iter()
+        .map(|r| platform::HitRect {
+            x: r.x,
+            y: r.y,
+            w: r.w,
+            h: r.h,
+        })
+        .collect();
+    platform::set_rects(rects);
+}
+
+/// Hold wallpaper-window interactivity during box move/resize drags.
+#[tauri::command]
+fn boxes_set_interactive_override(on: bool) {
+    platform::set_override(on);
+}
+
+/// Enable the interactive boxes layer on the engine wallpaper window.
+#[tauri::command]
+async fn show_boxes_window(app: AppHandle, _state: State<'_, AppState>) -> Result<String, String> {
+    // DeskBox workflow: with the layer on, desktop icons sit behind the
+    // wallpaper window — files stay reachable through a box bound to the
+    // real desktop folder.
+    let added = desktop_boxes::ensure_desktop_box();
+    desktop_boxes::set_layer_enabled(true)?;
+    platform::set_enabled(true);
+    if desktop_boxes::hide_icons_pref() {
+        desktop_shell::set_desktop_icons_hidden(true);
+    } else {
+        // Explicitly restore: sessions from the occluding era left
+        // HideIcons=1 / a hidden SHELLDLL_DefView behind, and nothing ever
+        // cleared them. Non-occluding mode must reset both at every launch.
+        desktop_shell::set_desktop_icons_hidden(false);
+    }
+    platform::ensure_wallpaper(&app)?;
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app2.state::<AppState>();
+        let _ = platform::show_engine_wallpaper(&app2, &state);
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    emit_boxes(&app);
+    Ok(if added {
+        "盒子层已启用：已创建「桌面」盒子（桌面文件从盒子里打开），移出盒子即点击穿透"
+    } else {
+        "盒子层已启用：光标移入盒子即可交互，移出则点击穿透到桌面"
+    }
+    .into())
+}
+
+/// Disable the interactive boxes layer (wallpaper itself keeps running).
+#[tauri::command]
+fn hide_boxes_window(app: AppHandle) -> Result<String, String> {
+    desktop_boxes::set_layer_enabled(false)?;
+    platform::set_enabled(false);
+    platform::set_rects(Vec::new());
+    desktop_shell::set_desktop_icons_hidden(false);
+    // Gradient-only wallpaper has no value once boxes are gone — drop the
+    // engine window so desktop icons are visible again.
+    let app2 = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app2.state::<AppState>();
+        let kind = state.wallpaper.lock().unwrap().current.kind.clone();
+        if kind.is_empty() || kind == "gradient" {
+            if let Some(w) = app2.get_webview_window("wallpaper") {
+                let _ = w.hide();
+            }
+            let mut spike = state.spike.lock().unwrap();
+            spike.system_wallpaper = true;
+        }
+    });
+    emit_boxes(&app);
+    Ok("盒子层已关闭：桌面图标已恢复显示".into())
+}
+
+#[tauri::command]
+fn shell_open(path: String) -> Result<String, String> {
+    shell_ops::shell_execute("open", &path, None)?;
+    Ok(path)
+}
+
+#[tauri::command]
+fn shell_reveal(path: String) -> Result<String, String> {
+    shell_ops::reveal_in_explorer(&path)?;
+    Ok(path)
+}
+
+#[tauri::command]
+async fn files_delete(paths: Vec<String>) -> Result<serde_json::Value, String> {
+    let count = paths.len();
+    tauri::async_runtime::spawn_blocking(move || shell_ops::delete_to_recycle(&paths))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "ok": true, "deleted": count }))
+}
+
+#[tauri::command]
+fn file_rename(path: String, new_name: String) -> Result<serde_json::Value, String> {
+    let target = shell_ops::rename(&path, &new_name)?;
+    Ok(serde_json::json!({ "ok": true, "path": target }))
+}
+
+#[tauri::command]
+async fn files_move(paths: Vec<String>, dest_dir: String) -> Result<serde_json::Value, String> {
+    let dest = dest_dir.clone();
+    let moved = tauri::async_runtime::spawn_blocking(move || shell_ops::move_paths(&paths, &dest_dir))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({ "ok": true, "moved": moved, "dest": dest }))
+}
+
+#[tauri::command]
+fn folder_create(parent: String, name: String) -> Result<serde_json::Value, String> {
+    let path = shell_ops::create_dir(&parent, &name)?;
+    Ok(serde_json::json!({ "ok": true, "path": path }))
+}
+
+#[tauri::command]
+fn desktop_dir() -> String {
+    shell_ops::known_desktop_dir()
+}
+
+#[tauri::command]
+fn organize_preview(desktop_dir: String) -> serde_json::Value {
+    desktop_boxes::organize_preview(&desktop_dir)
+}
+
+#[tauri::command]
+fn organize_desktop(desktop_dir: String, dest_root: String, mode: String) -> serde_json::Value {
+    desktop_boxes::organize_desktop(&desktop_dir, &dest_root, &mode)
+}
+
+#[tauri::command]
+fn zones_get() -> serde_json::Value {
+    desktop_zones::zones_json()
+}
+
+#[tauri::command]
+fn zones_save(zones: Vec<desktop_zones::ZoneDto>) -> Result<serde_json::Value, String> {
+    desktop_zones::save_zones(zones)
+}
+
+#[tauri::command]
+fn zones_capture_snapshot(current_wallpaper: String) -> Result<serde_json::Value, String> {
+    desktop_zones::capture_snapshot(&current_wallpaper)
+}
+
+#[tauri::command]
+fn zones_set_applied(applied: bool) -> Result<serde_json::Value, String> {
+    desktop_zones::set_applied(applied)
+}
+
+/// Apply a pre-composited wallpaper PNG (zones already baked by the frontend).
+#[tauri::command]
+async fn wallpaper_apply_baked(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bytes: Vec<u8>,
+) -> Result<serde_json::Value, String> {
+    if bytes.is_empty() {
+        return Err("合成壁纸为空".into());
+    }
+    // Capture snapshot BEFORE first bake so restore can undo.
+    let current = {
+        let wp = state.wallpaper.lock().unwrap();
+        wp.current.path.clone()
+    };
+    if !current.is_empty() {
+        let _ = desktop_zones::capture_snapshot(&current);
+    }
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("nexdesk_wallpaper_zones_{}.png", chrono::Utc::now().timestamp_millis()));
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+    let path_str = path.to_string_lossy().to_string();
+    let app2 = app.clone();
+    let applied = tauri::async_runtime::spawn_blocking(move || {
+        let state = app2.state::<AppState>();
+        // With the boxes layer on, the baked image must render in the engine
+        // window (the boxes' surface) instead of the OS wallpaper.
+        if platform::is_enabled() {
+            return wallpaper::apply(
+                &app2,
+                &state,
+                ApplyWallpaperRequest {
+                    kind: "image".into(),
+                    path: path_str.clone(),
+                },
+            )
+            .map(|v| v.to_string());
+        }
+        platform::apply_image_as_system_wallpaper(&app2, &state, &path_str)
+    })
+    .await
+    .map_err(|e| format!("应用合成壁纸失败: {e}"))??;
+    let _ = desktop_zones::set_applied(true);
+    let payload = serde_json::json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "note": applied,
+    });
+    crate::emit_wallpaper(&app, &payload);
+    Ok(payload)
+}
+
+/// Restore wallpaper to the pre-zone snapshot (DeskMakeover one-click undo).
+#[tauri::command]
+async fn zones_restore(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let snap = desktop_zones::snapshot_wallpaper();
+    if let Some(path) = snap.clone() {
+        if std::path::Path::new(&path).exists() {
+            let app2 = app.clone();
+            let p = path.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = app2.state::<AppState>();
+                if platform::is_enabled() {
+                    return wallpaper::apply(
+                        &app2,
+                        &state,
+                        ApplyWallpaperRequest {
+                            kind: "image".into(),
+                            path: p.clone(),
+                        },
+                    )
+                    .map(|v| v.to_string());
+                }
+                platform::apply_image_as_system_wallpaper(&app2, &state, &p)
+            })
+            .await
+            .map_err(|e| format!("还原壁纸失败: {e}"))??;
+        }
+    }
+    let _ = desktop_zones::set_applied(false);
+    Ok(serde_json::json!({ "ok": true, "restored": snap }))
+}
+
+#[tauri::command]
+fn box_files(folder: String, limit: usize) -> serde_json::Value {
+    desktop_boxes::box_files(&folder, limit)
+}
+
+#[tauri::command]
+fn folder_list(path: String) -> Result<serde_json::Value, String> {
+    use std::time::UNIX_EPOCH;
+    let d = std::path::Path::new(&path);
+    if !d.is_dir() {
+        return Err(format!("不是目录: {path}"));
+    }
+    let mut items = Vec::new();
+    let rd = std::fs::read_dir(d).map_err(|e| e.to_string())?;
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let is_dir = p.is_dir();
+        let (size, modified_ms) = std::fs::metadata(&p)
+            .map(|m| {
+                let size = if m.is_dir() { 0 } else { m.len() };
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                (size, modified)
+            })
+            .unwrap_or((0, 0));
+        let full = p.to_string_lossy().to_string();
+        items.push(serde_json::json!({
+            "name": name,
+            "path": full,
+            "isDir": is_dir,
+            "size": size,
+            "modifiedMs": modified_ms,
+        }));
+    }
+    items.sort_by_key(|x| {
+        (
+            !x["isDir"].as_bool().unwrap_or(false),
+            x["name"].as_str().unwrap_or("").to_lowercase(),
+        )
+    });
+    Ok(serde_json::json!({ "items": items }))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+/// Auto wallpaper rotation on a background thread. The old front-end
+/// setInterval died whenever the main window was hidden to the tray
+/// (WebView2 throttles timers on hidden pages) — the setting silently did
+/// nothing. Runs the same sequence_next chain off the main thread.
+fn spawn_auto_switch(app: tauri::AppHandle) {
+    std::thread::Builder::new()
+        .name("nexdesk-auto-switch".into())
+        .spawn(move || {
+            let mut last = std::time::Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let sec = config::load().switch_interval_sec;
+                if sec == 0 {
+                    last = std::time::Instant::now();
+                    continue;
+                }
+                if last.elapsed() < std::time::Duration::from_secs(u64::from(sec)) {
+                    continue;
+                }
+                last = std::time::Instant::now();
+                let state = app.state::<AppState>();
+                let mut cfg = config::load();
+                let Some(item) = config::next_item(&mut cfg) else {
+                    continue;
+                };
+                if config::save(&cfg).is_err() {
+                    continue;
+                }
+                let req = ApplyWallpaperRequest {
+                    kind: item.kind.clone(),
+                    path: item.path.clone(),
+                };
+                let app2 = app.clone();
+                let _ = wallpaper::apply(&app2, &state, req);
+                blog(&format!("auto-switch: {}", item.name));
+            }
+        })
+        .ok();
+}
+
+#[tauri::command]
+fn backup_create() -> Result<String, String> {
+    desktop_boxes::backup_create()
+}
+
+#[tauri::command]
+fn backup_list() -> Vec<serde_json::Value> {
+    desktop_boxes::backup_list()
+}
+
+#[tauri::command]
+fn backup_apply(id: String) -> Result<(), String> {
+    desktop_boxes::backup_apply(&id)
+}
+
+#[tauri::command]
+fn backup_delete(id: String) -> Result<(), String> {
+    desktop_boxes::backup_delete(&id)
+}
+
+#[tauri::command]
+fn autostart_set(enabled: bool) -> Result<bool, String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(h: isize, sub: *const u16, o: u32, sam: u32, res: *mut isize) -> i32;
+        fn RegQueryValueExW(h: isize, name: *const u16, r: *mut u32, t: *mut u32, d: *mut u8, cb: *mut u32) -> i32;
+        fn RegSetValueExW(h: isize, name: *const u16, r: u32, t: u32, d: *const u16, cb: u32) -> i32;
+        fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
+        fn RegCloseKey(h: isize) -> i32;
+    }
+    const HKCU: isize = 0x8000_0001u32 as isize;
+    const KEY_READ_WRITE: u32 = 0x0002 | 0x0001;
+    const REG_SZ: u32 = 1;
+    let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = "NexDesk".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hk = 0isize;
+        if RegOpenKeyExW(HKCU, sub.as_ptr(), 0, KEY_READ_WRITE, &mut hk) != 0 || hk == 0 {
+            return Err("打开注册表失败".into());
+        }
+        if enabled {
+            let exe = match std::env::current_exe() {
+                Ok(p) => p.to_string_lossy().to_string(),
+                Err(e) => {
+                    RegCloseKey(hk);
+                    return Err(e.to_string());
+                }
+            };
+            let val: Vec<u16> = format!("\\\"{exe}\\\"")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let r = RegSetValueExW(hk, name.as_ptr(), 0, REG_SZ, val.as_ptr(), (val.len() * 2) as u32);
+            RegCloseKey(hk);
+            if r != 0 {
+                return Err("写入失败".into());
+            }
+        } else {
+            let _ = RegDeleteValueW(hk, name.as_ptr());
+            RegCloseKey(hk);
+        }
+    }
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn autostart_get() -> bool {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(h: isize, sub: *const u16, o: u32, sam: u32, res: *mut isize) -> i32;
+        fn RegQueryValueExW(h: isize, name: *const u16, r: *mut u32, t: *mut u32, d: *mut u8, cb: *mut u32) -> i32;
+        fn RegCloseKey(h: isize) -> i32;
+    }
+    const HKCU: isize = 0x8000_0001u32 as isize;
+    const KEY_READ: u32 = 0x0001;
+    let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = "NexDesk".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut hk = 0isize;
+        if RegOpenKeyExW(HKCU, sub.as_ptr(), 0, KEY_READ, &mut hk) != 0 || hk == 0 {
+            return false;
+        }
+        let mut buf = [0u8; 512];
+        let mut cb = buf.len() as u32;
+        let present = RegQueryValueExW(hk, name.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), buf.as_mut_ptr(), &mut cb) == 0;
+        RegCloseKey(hk);
+        present
+    }
+}
+
+#[tauri::command]
+fn boxes_theme_set(
+    opacity: Option<f64>,
+    blur: Option<f64>,
+    show_title: Option<bool>,
+) -> Result<(), String> {
+    let mut file = desktop_boxes::load_boxes();
+    if let Some(v) = opacity {
+        file.settings.opacity = v.clamp(0.2, 0.98);
+    }
+    if let Some(v) = blur {
+        file.settings.blur = v.clamp(0.0, 40.0);
+    }
+    if let Some(v) = show_title {
+        file.settings.show_title = v;
+    }
+    desktop_boxes::save_boxes(&file)?;
+    if let Some(app) = crate::platform::current_app() {
+        use tauri::Emitter;
+        let _ = app.emit("boxes://changed", serde_json::json!({}));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn boxes_theme_get() -> serde_json::Value {
+    serde_json::to_value(desktop_boxes::load_boxes().settings).unwrap_or_default()
+}
+
+#[tauri::command]
+fn backup_daily_now() {
+    desktop_boxes::backup_daily();
+}
+
+#[tauri::command]
+fn box_merge_as_tab(target_id: String, source_id: String) -> Result<(), String> {
+    desktop_boxes::box_merge_as_tab(&target_id, &source_id)
+}
+
+#[tauri::command]
+fn box_split_tab(id: String, folder: String) -> Result<(), String> {
+    desktop_boxes::box_split_tab(&id, &folder)
+}
+
+#[tauri::command]
+fn organize_rules_get() -> serde_json::Value {
+    serde_json::to_value(desktop_boxes::load_boxes().organize_rules).unwrap_or_default()
+}
+
+#[tauri::command]
+fn organize_rules_set(rules: Vec<desktop_boxes::OrganizeRule>) -> Result<(), String> {
+    let mut file = desktop_boxes::load_boxes();
+    file.organize_rules = rules;
+    desktop_boxes::save_boxes(&file)
+}
+
+#[tauri::command]
+fn organize_execute() -> Result<serde_json::Value, String> {
+    let (moved, skipped) = desktop_boxes::organize_by_rules()?;
+    Ok(serde_json::json!({ "moved": moved, "skipped": skipped }))
+}
+
+#[tauri::command]
+fn hw_accel_set(enabled: bool) -> Result<(), String> {
+    config::set_hw_accel(enabled)
+}
+
+pub fn run() {
+    // Resolve the app data root ONCE, before any module reads its config.
+    // On a fresh machine this is %APPDATA%\com.nexdesk.app, not the
+    // developer's checkout path — every previous version hardcoded
+    // <repo>, so config never persisted anywhere else.
+    crate::paths::init(None);
+    // WebView2 GPU toggle must be set before any WebView is created.
+    if !config::load().hw_accel {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu");
+        blog("hw accel: disabled via WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+    }
+    // Single instance: a second launch just raises the existing window.
+    unsafe {
+        extern "system" {
+            fn CreateMutexW(
+                attrs: *mut std::ffi::c_void,
+                initial: i32,
+                name: *const u16,
+            ) -> isize;
+            fn GetLastError() -> u32;
+            fn FindWindowW(cls: *const u16, title: *const u16) -> isize;
+            fn SetForegroundWindow(hwnd: isize) -> i32;
+            fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        }
+        use std::os::windows::ffi::OsStrExt as _;
+        let name: Vec<u16> = std::ffi::OsStr::new("NexDeskSingleInstance")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+        if GetLastError() == 183 {
+            // ERROR_ALREADY_EXISTS — raise the running instance and leave.
+            let title: Vec<u16> = std::ffi::OsStr::new("NexDesk")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+            if hwnd != 0 {
+                ShowWindow(hwnd, 9); // SW_RESTORE
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+    }
+    if std::env::args().any(|a| a == "--selftest") {
+        selftest();
+        return;
+    }
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            spike_status,
+            spike_attach_desktop,
+            spike_detach,
+            windows_show,
+            windows_hide,
+            main_focus,
+            rain_debug_toplevel,
+            rain_desktop_remount,
+            rain_status,
+            weather_layer_start,
+            weather_layer_stop,
+            weather_occluders,
+            wallpaper_apply,
+            wallpaper_current,
+            fx_get_config,
+            fx_set_config,
+            weather_fetch,
+            config_get,
+            config_set,
+            library_scan,
+            backup_create,
+            backup_list,
+            backup_apply,
+            backup_delete,
+            backup_daily_now,
+            autostart_set,
+            autostart_get,
+            boxes_theme_set,
+            boxes_theme_get,
+            box_merge_as_tab,
+            box_split_tab,
+            organize_rules_get,
+            organize_rules_set,
+            organize_execute,
+            hw_accel_set,
+            sequence_shuffle,
+            sequence_next,
+            sequence_set_index,
+            wallpaper_fill_set,
+            switch_interval_set,
+            wallpaper_import,
+            wallpaper_delete,
+            weather_geo_ip,
+            weather_search_city,
+            weather_save_location,
+            weather_set_enabled,
+            desktop_icons_toggle,
+            desktop_icons_set,
+            desktop_icons_status,
+            taskbar_accent_set,
+            wallpaper_rect_debug,
+            wallpaper_apply_solid,
+            wallpaper_report_viewport,
+            dock_get,
+            page_log,
+            icon_for_lnk,
+            boxes_create_mapped,
+            open_settings,
+            dock_block,
+            dock_unblock,
+            dock_blocked,
+            dock_set_settings,
+            dock_get_settings,
+            user_name,
+            power_action,
+            dock_add,
+            start_menu_apps,
+            folder_items,
+            dock_remove,
+            dock_move,
+            dock_set_enabled,
+            running_apps,
+            focus_window,
+            close_window,
+            battery_status,
+            show_window_previews,
+            hide_window_previews,
+            dock_set_size,
+            thumbs_generate_batch,
+            show_panel_window,
+            hide_panel_window,
+            boxes_get,
+            boxes_save,
+            organize_preview,
+            organize_desktop,
+            zones_get,
+            zones_save,
+            zones_capture_snapshot,
+            zones_set_applied,
+            zones_restore,
+            wallpaper_apply_baked,
+            box_files,
+            show_boxes_window,
+            hide_boxes_window,
+            boxes_report_rects,
+            boxes_set_interactive_override,
+            shell_open,
+            shell_reveal,
+            files_delete,
+            file_rename,
+            files_move,
+            folder_create,
+            desktop_dir,
+            folder_list
+        ])
+        .setup(|app| {
+            platform::store_app_handle(app.handle());
+            // Panic hook: any crash in the native dock/rendering paths gets
+            // logged so flash-exits are diagnosable.
+            std::panic::set_hook(Box::new(|info| {
+                crate::blog(&format!("PANIC: {}", info));
+            }));
+            platform::cleanup_temp_wallpapers();
+            desktop_boxes::init(app.handle());
+            dock::init(app.handle());
+            platform::prewarm_start_menu(app.handle());
+            platform::start();
+            setup_tray(app)?;
+            desktop_shell::install_desktop_dblclick_hook();
+            desktop_shell::spawn_hotkey_thread();
+            desktop_shell::spawn_hotcorner_thread();
+            restore_boxes_layer(app.handle().clone());
+            // Pick a random image from the wallpaper directory every launch
+            // (SPI + disk IO are slow — off the main thread).
+            let app2 = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || wallpaper::ensure_default_wallpaper(&app2));
+            // Dock: restore if enabled last session (native implementation).
+            // Taskbar auto-hide is now opt-in via the settings toggle — no
+            // more force-hiding the taskbar on every launch.
+            if dock::load().enabled {
+                let _ = dock_native::native_set_enabled(true);
+                blog("dock restored (native)");
+                if dock::load().settings.autohide_taskbar {
+                    let _ = platform::taskbar_autohide_set(true);
+                }
+            } else {
+                blog("dock disabled — skip restore");
+            }
+            // Auto wallpaper rotation (background thread — see doc above).
+            spawn_auto_switch(app.handle().clone());
+            // Daily desktop backup (keeps 7).
+            desktop_boxes::backup_daily();
+            // Config poll so manager-card edits reach the native dock.
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    dock_native::native_poll_config();
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building NexDesk")
+        .run(|app_handle, event| {
+            if let RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                #[cfg(windows)]
+                {
+                    state.rain.lock().unwrap().stop();
+                    state.compositor.lock().unwrap().stop();
+                }
+                platform::detach_desktop(app_handle, &state);
+                // Restore the desktop to its pre-NexDesk state.
+                let cfg = config::load();
+                #[cfg(windows)]
+                if !cfg.original_wallpaper.is_empty() {
+                    let _ = platform::set_system_wallpaper(&cfg.original_wallpaper);
+                }
+                desktop_shell::set_desktop_icons_hidden(false);
+                let _ = platform::taskbar_accent_set("off");
+                let _ = platform::raise_taskbar();
+            }
+        });
+}
+
+/// Re-enable the interactive boxes layer if it was on last session.
+/// Runs after a short delay so the wallpaper webview is loaded and can
+/// report its box rects for hit-testing.
+fn restore_boxes_layer(app: AppHandle) {
+    let file = desktop_boxes::load_boxes();
+    blog(&format!(
+        "restore: layer_enabled={} boxes={}",
+        file.layer_enabled,
+        file.boxes.len()
+    ));
+    if !file.layer_enabled {
+        return;
+    }
+    let _ = desktop_boxes::ensure_desktop_box();
+    if desktop_boxes::hide_icons_pref() {
+        desktop_shell::set_desktop_icons_hidden(true);
+    }
+    platform::set_enabled(true);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        if let Err(e) = platform::ensure_wallpaper(&app) {
+            blog(&format!("restore: ensure_wallpaper failed: {e}"));
+            return;
+        }
+        blog("restore: wallpaper window created");
+        let state = app.state::<AppState>();
+        match platform::show_engine_wallpaper(&app, &state) {
+            Ok(()) => blog("restore: engine wallpaper shown"),
+            Err(e) => blog(&format!("restore: show_engine_wallpaper failed: {e}")),
+        }
+    });
+}
+
+fn blog(msg: &str) {
+    use std::fmt::Write as _;
+    let path = std::env::temp_dir().join("nexdesk-boxes-debug.log");
+    let mut out = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "[{}] {}",
+        chrono::Local::now().format("%H:%M:%S%.3f"),
+        msg
+    );
+    let _ = std::fs::write(path, out);
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    use tauri::Manager;
+
+    let show = MenuItem::with_id(app, "show", "显示 NexDesk", true, None::<&str>)?;
+    let panel = MenuItem::with_id(app, "panel", "文件面板", true, None::<&str>)?;
+    let icons = MenuItem::with_id(app, "icons", "隐藏/显示桌面图标", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &panel, &icons, &quit])?;
+
+    let mut builder = TrayIconBuilder::with_id("nexdesk-tray")
+        .tooltip("NexDesk")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            "panel" => {
+                if let Some(w) = app.get_webview_window("panel") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            "icons" => {
+                let hidden = desktop_shell::toggle_desktop_icons();
+                let _ = app.emit("desktop://icons", serde_json::json!({ "hidden": hidden }));
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app = tray.app_handle();
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app)?;
+    Ok(())
+}
+
+fn selftest() {
+    use std::fmt::Write as _;
+    let log_path = std::env::temp_dir().join("nexdesk-selftest.log");
+    let mut out = String::new();
+    let _ = writeln!(out, "==== NexDesk selftest {} ====", chrono::Local::now());
+    let _ = writeln!(
+        out,
+        "desktop icons toggle available: {}",
+        desktop_shell::icons_hidden()
+    );
+    // Occluder sampler sanity: how many top-level windows survive filtering?
+    let (occs, taskbar_h) = platform::weather_occluders();
+    let rects = occs["rects"].as_array().cloned().unwrap_or_default();
+    let win_count = rects
+        .iter()
+        .filter(|o| o["kind"] == "window")
+        .count();
+    let _ = writeln!(
+        out,
+        "weather_occluders: total={} windows={} taskbar_h={}",
+        rects.len(),
+        win_count,
+        taskbar_h
+    );
+    let _ = writeln!(out, "--- occluder walk debug ---");
+    let _ = writeln!(out, "{}", platform::weather_occluders_debug());
+    for o in rects.iter().take(4) {
+        let _ = writeln!(
+            out,
+            "  occ kind={} x={} y={} w={} h={} topEdges={}",
+            o["kind"],
+            o["x"],
+            o["y"],
+            o["w"],
+            o["h"],
+            o["topEdges"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+    }
+    let _ = writeln!(out, "hot corner + hotkey + dblclick installed on setup");
+    let _ = writeln!(
+        out,
+        "boxes: exe={} png={} pdf={} docx={}",
+        desktop_boxes::category_of("a.exe"),
+        desktop_boxes::category_of("a.png"),
+        desktop_boxes::category_of("a.pdf"),
+        desktop_boxes::category_of("a.docx"),
+    );
+    let tmp = std::env::temp_dir().join(format!(
+        "nexdesk-selftest-{}",
+        chrono::Utc::now().timestamp_millis()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let _ = std::fs::write(tmp.join("x.png"), b"1");
+    let _ = std::fs::write(tmp.join("y.zip"), b"1");
+    let preview = desktop_boxes::organize_preview(tmp.to_string_lossy().as_ref());
+    let _ = writeln!(
+        out,
+        "organize preview ok={} categories={}",
+        preview["ok"],
+        preview["categories"].as_array().map(|a| a.len()).unwrap_or(0)
+    );
+    let organized = desktop_boxes::organize_desktop(
+        tmp.to_string_lossy().as_ref(),
+        tmp.join("sorted").to_string_lossy().as_ref(),
+        "apply",
+    );
+    let _ = writeln!(out, "organize apply ok={} moved={}", organized["ok"], organized["moved"]);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = writeln!(out, "boxes hit layer: enabled flag toggles only (GUI verified separately)");
+    let _ = writeln!(out, "==== end ====");
+    let _ = std::fs::write(&log_path, &out);
+    print!("{out}");
+}

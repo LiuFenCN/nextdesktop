@@ -1,0 +1,2576 @@
+// NexDesk native dock — M2: pinned apps + running windows + hover preview.
+//
+// Architecture:
+// - Dock strip: pure Win32 ULW window, software-rasterized (BGRA canvas).
+// - Hover preview: SEPARATE non-layered window hosting a live DWM
+//   thumbnail (DwmRegisterThumbnail). DWM thumbnails refuse layered
+//   destinations — the previous in-dock preview crashed ntdll for exactly
+//   that reason.
+// - Config sync: items re-read every 1.5s so the manager card stays the
+//   source of truth.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+type HWND = isize;
+type LPARAM = isize;
+type WPARAM = usize;
+type BOOL = i32;
+const TRUE: i32 = 1;
+
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_LAYERED: isize = 0x0008_0000;
+const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+const WS_EX_TOPMOST: isize = 0x0000_0008;
+const WM_CLOSE: u32 = 0x0010;
+const WM_PAINT: u32 = 0x000F;
+const WM_LBUTTONDOWN: u32 = 0x201;
+const WM_COMMAND: u32 = 0x111;
+const WM_DESTROY: u32 = 0x0002;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSELEAVE: u32 = 0x02A2;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_NCHITTEST: u32 = 0x0084;
+const HTCLIENT: isize = 1;
+const SWP_NOACTIVATE: u32 = 0x10;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_SHOWWINDOW: u32 = 0x40;
+const ULW_ALPHA: u32 = 2;
+const AC_SRC_OVER: u8 = 0;
+const AC_SRC_ALPHA: u8 = 1;
+const IDC_ARROW: u16 = 32512;
+const CS_HREDRAW: u32 = 2;
+const CS_VREDRAW: u32 = 1;
+const PM_REMOVE: u32 = 1;
+const SPI_GETWORKAREA: u32 = 0x0030;
+
+const CLASS_NAME: &str = "NexDeskDockNative";
+const PREVIEW_CLASS: &str = "NexDeskDockPreview";
+
+const ICON_SIZE: i32 = 48;
+const PIN_CELL: i32 = 60;
+const RUN_CELL: i32 = 48;
+const RUN_ICON: i32 = 34;
+const PAD: i32 = 16;
+const SEP_W: i32 = 12;
+const DOCK_H: i32 = 84;
+/// Capsule hugs the icons; the window band above it stays transparent so
+/// hover-swelled icons can pop out of the capsule.
+const CAP_H: i32 = 64;
+const CAP_MARGIN: i32 = 4;
+const PREVIEW_W: i32 = 230;
+const PREVIEW_H: i32 = 170;
+/// Live-thumbnail window (sits inside the card): DWM picture area plus a
+/// GDI-painted title strip at the bottom.
+const THUMB_W: i32 = 218;
+const THUMB_H: i32 = 132;
+const THUMB_STRIP: i32 = 26;
+const PREVIEW_MARGIN: i32 = 6;
+const SWELL_SIGMA: f32 = 52.0;
+const SWELL_AMP: f32 = 0.40;
+/// Dwell time on a running icon before the preview popup appears.
+const PREVIEW_DWELL_MS: u64 = 300;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Msg {
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    time: u32,
+    pt: Point,
+}
+
+#[repr(C)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BmiHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Bmi {
+    bmi_header: BmiHeader,
+    bmi_colors: [u32; 1],
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> isize>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: isize,
+    h_icon: isize,
+    h_cursor: isize,
+    h_brush_background: isize,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: isize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+pub(crate) fn GetModuleHandleWPtr() -> isize {
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+    let name: Vec<u16> = std::iter::once(0).collect();
+    unsafe { GetModuleHandleW(name.as_ptr()) }
+}
+
+pub(crate) fn wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt as _;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub(crate) fn work_area() -> Rect {
+    extern "system" {
+        fn SystemParametersInfoW(
+            action: u32,
+            param: u32,
+            value: *mut std::ffi::c_void,
+            ini: u32,
+        ) -> BOOL;
+    }
+    let mut r = Rect::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            &mut r as *mut Rect as *mut std::ffi::c_void,
+            0,
+        );
+    }
+    r
+}
+
+pub(crate) fn physical_width() -> i32 {
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    unsafe { GetSystemMetrics(0) }
+}
+
+// ---------------------------------------------------------------------------
+// Shared state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct NativeItem {
+    name: String,
+    path: String,
+    /// BGRA, ICON_SIZE square.
+    icon: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct NativeRun {
+    hwnd: isize,
+    title: String,
+    /// BGRA, 64px square.
+    icon: Vec<u8>,
+    /// Executable path — the identity used for blocking.
+    exe: String,
+    /// Some(until) while a title change (incoming message/notify) keeps the
+    /// icon flashing — taskbar-flash style, driven per frame.
+    flash_until: Option<std::time::Instant>,
+}
+
+struct SharedDock {
+    items: Vec<NativeItem>,
+    running: Vec<NativeRun>,
+    /// Persisted free-drag x when align == "custom" (-1 = unset).
+    custom_x: i32,
+    hover_x: Option<i32>,
+    width: i32,
+    height: i32,
+    win_top: i32,
+    hwnd: HWND,
+    mouse_in: bool,
+    run_hover: Option<usize>,
+    preview_run: Option<usize>,
+    /// Exponentially smoothed hover position / swell strength — the swell
+    /// animates instead of snapping.
+    swell_x: f32,
+    swell_amp: f32,
+    fg_hwnd: HWND,
+    /// User settings (from dock config) driving layout.
+    icon_size: i32,
+    spacing: i32,
+    radius: i32,
+    align: String,
+    y_off: i32,
+    /// Pinned-icon drag: (press x, source index, moved?).
+    drag: Option<(i32, usize, bool)>,
+    hover_dwell: Option<std::time::Instant>,
+    preview_hwnd: HWND,
+    last_clicked: Option<isize>,
+}
+
+static SHARED: Mutex<Option<SharedDock>> = Mutex::new(None);
+static THREAD_ALIVE: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct DockMoveState {
+    start_mouse_x: i32,
+    start_win_x: i32,
+    start_mouse_y: i32,
+    start_win_y: i32,
+    /// WM_MOUSEMOVE throttle (SetWindowPos at most ~80Hz).
+    last_move_ms: u32,
+}
+
+static DOCK_MOVE: std::sync::Mutex<Option<DockMoveState>> = std::sync::Mutex::new(None);
+static CLOSE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn load_native_items() -> Vec<NativeItem> {
+    let cfg = crate::dock::load();
+    let mut out = Vec::new();
+    for it in &cfg.items {
+        if let Some(bgra) = crate::dock::icon_png_bgra(&it.icon) {
+            out.push(NativeItem {
+                name: it.name.clone(),
+                path: it.path.clone(),
+                icon: bgra,
+            });
+        }
+    }
+    out
+}
+
+/// First-seen sequence number per window — dock positions stay stable
+/// regardless of which window the user focuses (z-order would reshuffle).
+fn run_order_assign(hwnd: isize) -> u64 {
+    static NEXT: Mutex<u64> = Mutex::new(1);
+    static MAP: Mutex<Option<std::collections::HashMap<isize, u64>>> =
+        Mutex::new(None);
+    let mut next = NEXT.lock().unwrap();
+    let mut map_guard = MAP.lock().unwrap();
+    if map_guard.is_none() {
+        *map_guard = Some(std::collections::HashMap::new());
+    }
+    let map = map_guard.as_mut().unwrap();
+    *map.entry(hwnd).or_insert_with(|| {
+        let v = *next;
+        *next += 1;
+        v
+    })
+}
+
+fn load_running_native() -> Vec<NativeRun> {
+    let mut out: Vec<(u64, NativeRun)> = Vec::new();
+    crate::blog("dock: running enum start");
+    for v in crate::dock::running_apps() {
+        let (Some(hwnd), Some(title)) = (v["hwnd"].as_i64(), v["title"].as_str()) else {
+            continue;
+        };
+        let Some(icon_path) = v["icon"].as_str() else {
+            continue;
+        };
+        let exe = v["exe"].as_str().unwrap_or("").to_string();
+        // Load generous 64px sources; painting scales them per settings.
+        let Some(icon) = crate::dock::icon_png_bgra_sized(icon_path, 64) else {
+            continue;
+        };
+        let t = match title.trim() {
+            "" | "Tauri App" => std::path::Path::new(icon_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| title.to_string()),
+            _ => title.to_string(),
+        };
+        let order = run_order_assign(hwnd as isize);
+        out.push((order, NativeRun {
+            hwnd: hwnd as isize,
+            title: t,
+            icon,
+            exe,
+            flash_until: None,
+        }));
+    }
+    out.sort_by_key(|(order, _)| *order);
+    crate::blog(&format!("dock: running enum done n={}", out.len()));
+    out.into_iter().map(|(_, r)| r).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Layout / hit testing
+// ---------------------------------------------------------------------------
+
+const START_W: i32 = 52;
+
+// Context-menu command ids (WM_COMMAND low word).
+const MENU_PIN_REMOVE: u32 = 101;
+const MENU_RUN_BLOCK: u32 = 103;
+const MENU_RUN_CLOSE: u32 = 104;
+const MENU_BLANK_SETTINGS: u32 = 106;
+const MENU_TASKMGR: u32 = 110;
+const MENU_DEVMGMT: u32 = 111;
+const MENU_DISKMGMT: u32 = 112;
+const MENU_EXPLORER: u32 = 113;
+const MENU_RUN_DIALOG: u32 = 114;
+const MENU_SETTINGS: u32 = 115;
+const MENU_SHUTDOWN: u32 = 116;
+const MENU_REBOOT: u32 = 117;
+const MENU_LOCK: u32 = 118;
+
+/// Context menu payload (segment + index) for WM_COMMAND, set right before
+/// TrackPopupMenu and consumed in handle_menu_command.
+static MENU_CTX: Mutex<Option<(Segment, usize)>> = Mutex::new(None);
+
+fn pin_cell(sh: &SharedDock) -> i32 {
+    sh.icon_size + sh.spacing
+}
+
+fn run_icon_px(sh: &SharedDock) -> i32 {
+    sh.icon_size * 2 / 3
+}
+
+fn run_cell(sh: &SharedDock) -> i32 {
+    run_icon_px(sh) + sh.spacing
+}
+
+fn compute_width(icon_size: i32, spacing: i32, pins: usize, runs: usize) -> i32 {
+    let run_w = if runs == 0 {
+        0
+    } else {
+        SEP_W + runs as i32 * (icon_size * 2 / 3 + spacing)
+    };
+    (START_W + pins as i32 * (icon_size + spacing) + PAD + 12 + run_w).max(320)
+}
+
+/// Horizontal placement per the alignment setting.
+fn align_x(align: &str, wa: &Rect, width: i32, custom_x: i32) -> i32 {
+    match align {
+        "left" => wa.left + 8,
+        "right" => wa.right - width - 8,
+        "custom" => custom_x.max(0),
+        _ => (wa.right - wa.left - width) / 2 + wa.left,
+    }
+}
+
+fn start_span(_shared: &SharedDock) -> (i32, i32) {
+    (PAD, PAD + START_W)
+}
+
+fn pinned_span(shared: &SharedDock) -> (i32, i32) {
+    let x0 = PAD + START_W;
+    (x0, x0 + shared.items.len() as i32 * pin_cell(shared))
+}
+
+fn running_span(shared: &SharedDock) -> (i32, i32) {
+    let (_, pin_end) = pinned_span(shared);
+    let x0 = pin_end + SEP_W;
+    (x0, x0 + shared.running.len() as i32 * run_cell(shared))
+}
+
+fn run_icon_center(shared: &SharedDock, i: usize) -> i32 {
+    let (x0, _) = running_span(shared);
+    x0 + i as i32 * run_cell(shared) + run_cell(shared) / 2
+}
+
+fn hit_test(shared: &SharedDock, x: i32) -> Option<(Segment, usize)> {
+    let (s0, s1) = start_span(shared);
+    if x >= s0 && x < s1 {
+        return Some((Segment::Start, 0));
+    }
+    let (p0, p1) = pinned_span(shared);
+    if x >= p0 && x < p1 {
+        let i = ((x - p0) / pin_cell(shared)) as usize;
+        if i < shared.items.len() {
+            return Some((Segment::Pinned, i));
+        }
+        return None;
+    }
+    let (r0, r1) = running_span(shared);
+    if !shared.running.is_empty() && x >= r0 && x < r1 {
+        let i = ((x - r0) / run_cell(shared)) as usize;
+        if i < shared.running.len() {
+            return Some((Segment::Running, i));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Segment {
+    Start,
+    Pinned,
+    Running,
+}
+
+// ---------------------------------------------------------------------------
+// Software rasterizer (BGRA canvas, straight alpha)
+// ---------------------------------------------------------------------------
+
+fn blend_pixel(dst: &mut [u8], r: u8, g: u8, b: u8, a: u8) {
+    // Canvas byte order is BGRA — callers pass RGB.
+    if a == 0 {
+        return;
+    }
+    let sa = a as u32;
+    let da = dst[3] as u32;
+    let out_a = sa + da * (255 - sa) / 255;
+    if out_a == 0 {
+        dst[..4].fill(0);
+        return;
+    }
+    for (i, c) in [b, g, r].iter().enumerate() {
+        let v = (*c as u32 * sa + dst[i] as u32 * da * (255 - sa) / 255) / out_a;
+        dst[i] = v.clamp(0, 255) as u8;
+    }
+    dst[3] = out_a.clamp(0, 255) as u8;
+}
+
+fn in_round_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
+    if px < x || px >= x + w || py < y || py >= y + h {
+        return false;
+    }
+    let inner_x = px >= x + r && px <= x + w - r;
+    let inner_y = py >= y + r && py <= y + h - r;
+    if inner_x || inner_y {
+        return true;
+    }
+    let cx = if px < x + r { x + r } else { x + w - r };
+    let cy = if py < y + r { y + r } else { y + h - r };
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_icon_scaled(
+    dst: &mut [u8],
+    dw: i32,
+    dh: i32,
+    icon: &[u8],
+    src_size: i32,
+    out_px: i32,
+    cx: i32,
+    base_y: i32,
+) {
+    let out = out_px.max(1);
+    let x0 = cx - out / 2;
+    let y0 = base_y - out;
+    for oy in 0..out {
+        for ox in 0..out {
+            let px = x0 + ox;
+            let py = y0 + oy;
+            if px < 0 || px >= dw || py < 0 || py >= dh {
+                continue;
+            }
+            let sx = (ox * src_size / out).clamp(0, src_size - 1) as usize;
+            let sy = (oy * src_size / out).clamp(0, src_size - 1) as usize;
+            let si = (sy * src_size as usize + sx) * 4;
+            let di = (py as usize * dw as usize + px as usize) * 4;
+            let (b, g, r, a) = (icon[si], icon[si + 1], icon[si + 2], icon[si + 3]);
+            blend_pixel(&mut dst[di..di + 4], r, g, b, a);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+fn paint_dock(shared: &SharedDock) {
+    // 2x supersampling: draw at double size into a BGRA canvas, box-filter
+    // down to a 1x DIB, and hand that DIB to UpdateLayeredWindow — its psize
+    // and the selected bitmap must agree, otherwise it composites only the
+    // bitmap's top-left crop (which rendered the whole dock transparent).
+    const SS: i32 = 2;
+    let ss = SS as f32;
+    let (w0, h0) = (shared.width, shared.height);
+    let (w, h) = (w0 * SS, h0 * SS);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
+        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
+        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut std::ffi::c_void,
+            bmi: *const Bmi,
+            usage: u32,
+            bits: *mut *mut u8,
+            section: isize,
+            offset: u32,
+        ) -> HWND;
+        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
+        fn DeleteObject(obj: HWND) -> i32;
+        fn UpdateLayeredWindow(
+            hwnd: HWND,
+            hdc_dst: *mut std::ffi::c_void,
+            ppt_dst: *const Point,
+            psize: *const Point,
+            hdc_src: *mut std::ffi::c_void,
+            pt_src: *const Point,
+            color: u32,
+            blend: *const BlendFunction,
+            flags: u32,
+        ) -> BOOL;
+    }
+    let screen_dc = unsafe { GetDC(0) };
+    let mem = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem.is_null() {
+        unsafe {
+            ReleaseDC(0, screen_dc);
+        }
+        return;
+    }
+    let bmi = Bmi {
+        bmi_header: BmiHeader {
+            bi_size: std::mem::size_of::<BmiHeader>() as u32,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: (w * h * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits: *mut u8 = std::ptr::null_mut();
+    let bmp = unsafe { CreateDIBSection(mem, &bmi, 0, &mut bits, 0, 0) };
+    if bmp == 0 || bits.is_null() {
+        unsafe {
+            let _ = DeleteDC(mem);
+            ReleaseDC(0, screen_dc);
+        }
+        return;
+    }
+    let old_bmp = unsafe { SelectObject(mem, bmp) };
+    let surface = unsafe { std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize) };
+    surface.fill(0);
+
+    // Smoothed hover state drives the swell; layout helpers are 1x logical
+    // pixels — scale into the supersampled canvas.
+    let mx = Some((shared.swell_x * SS as f32) as i32);
+    let swell_a = shared.swell_amp;
+    let cap_y = h - (CAP_H + CAP_MARGIN) * SS;
+    let cap_h = CAP_H * SS;
+
+    // Capsule.
+    let cap_x = 4 * SS;
+    let cap_w = w - cap_x * 2;
+    for py in cap_y..cap_y + cap_h {
+        for px in cap_x..cap_x + cap_w {
+            if in_round_rect(
+                px as f32 + 0.5,
+                py as f32 + 0.5,
+                cap_x as f32,
+                cap_y as f32,
+                cap_w as f32,
+                cap_h as f32,
+                shared.radius as f32 * ss,
+            ) {
+                let di = (py as usize * w as usize + px as usize) * 4;
+                let t = (py - cap_y) as f32 / cap_h as f32;
+                let base = 26.0 + 14.0 * t;
+                blend_pixel(
+                    &mut surface[di..di + 4],
+                    base as u8,
+                    (base + 8.0) as u8,
+                    (base + 22.0) as u8,
+                    205,
+                );
+            }
+        }
+    }
+
+    // Start button: translucent rounded base (also the click target — ULW
+    // transparent pixels pass clicks through, so the button needs paint) +
+    // a 2x2 rounded-squares logo.
+    {
+        let (s0, s1) = start_span(shared);
+        let scx = ((s0 + s1) / 2) * SS;
+        let scy = cap_y + cap_h / 2;
+        let bw = (START_W - 8) * SS;
+        let bh = (CAP_H - 24) * SS;
+        let br = 10.0 * ss;
+        for py in scy - bh / 2..scy + bh / 2 {
+            for px in scx - bw / 2..scx + bw / 2 {
+                if px < 0 || px >= w || py < 0 || py >= h {
+                    continue;
+                }
+                if in_round_rect(
+                    px as f32 + 0.5,
+                    py as f32 + 0.5,
+                    (scx - bw / 2) as f32,
+                    (scy - bh / 2) as f32,
+                    bw as f32,
+                    bh as f32,
+                    br,
+                ) {
+                    let di = (py as usize * w as usize + px as usize) * 4;
+                    blend_pixel(&mut surface[di..di + 4], 90, 110, 150, 90);
+                }
+            }
+        }
+        let sq = 9 * SS;
+        let gap = 3 * SS;
+        let r = 3 * SS;
+        for (ox, oy) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)] {
+            let cx2 = scx + ox * (sq / 2 + gap);
+            let cy2 = scy + oy * (sq / 2 + gap);
+            for py in cy2 - sq / 2..cy2 + sq / 2 {
+                for px in cx2 - sq / 2..cx2 + sq / 2 {
+                    if px < 0 || px >= w || py < 0 || py >= h {
+                        continue;
+                    }
+                    if in_round_rect(
+                        px as f32 + 0.5,
+                        py as f32 + 0.5,
+                        (cx2 - sq / 2) as f32,
+                        (cy2 - sq / 2) as f32,
+                        sq as f32,
+                        sq as f32,
+                        r as f32,
+                    ) {
+                        let di = (py as usize * w as usize + px as usize) * 4;
+                        blend_pixel(&mut surface[di..di + 4], 235, 242, 255, 230);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pinned icons with swell.
+    let (p0, _) = pinned_span(shared);
+    let cell = pin_cell(shared) * SS;
+    let base_y = cap_y + cap_h - 12 * SS;
+    for (idx, item) in shared.items.iter().enumerate() {
+        let cx = p0 * SS + idx as i32 * cell + cell / 2;
+        let scale = 1.0
+            + SWELL_AMP
+                * swell_a
+                * mx.map(|mx| {
+                    let d = (mx - cx) as f32;
+                    (-d * d / (2.0 * SWELL_SIGMA * ss * SWELL_SIGMA * ss)).exp()
+                })
+                .unwrap_or(0.0);
+        let src = (item.icon.len() as i32 / 4).isqrt() as i32;
+        blend_icon_scaled(
+            &mut surface[..],
+            w,
+            h,
+            &item.icon,
+            src,
+            (shared.icon_size as f32 * scale * ss) as i32,
+            cx,
+            base_y,
+        );
+    }
+
+    // Separator.
+    let (r0, _) = running_span(shared);
+    if !shared.running.is_empty() {
+        let sx = (r0 - SEP_W / 2) * SS;
+        for dy in -20 * SS..=20 * SS {
+            let py = base_y - 24 * SS + dy;
+            if py <= 0 || py >= h {
+                continue;
+            }
+            let di = (py as usize * w as usize + sx as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], 90, 100, 120, 150);
+        }
+    }
+
+    // Running icons; a dot below marks only the foreground window.
+    let hover_run = shared.run_hover;
+    let rip = run_icon_px(shared) * SS;
+    for (i, r) in shared.running.iter().enumerate() {
+        let cx = run_icon_center(shared, i) * SS;
+        let hover = hover_run == Some(i);
+        let scale = 1.0 + 0.12 * swell_a * if hover { 1.0 } else { 0.0 };
+        let src = (r.icon.len() as i32 / 4).isqrt() as i32;
+        // Flash backdrop: 2 Hz square-wave glow behind the icon while the
+        // title-change flash is active.
+        if let Some(until) = r.flash_until {
+            if until > std::time::Instant::now() {
+                extern "system" {
+                    fn GetTickCount() -> u32;
+                }
+                let phase = unsafe { GetTickCount() } / 300;
+                let a = if phase % 2 == 0 { 150u32 } else { 40u32 };
+                let rad = rip / 2 + 4 * SS;
+                for ddx in -rad..=rad {
+                    for ddy in -rad..=rad {
+                        if ddx * ddx + ddy * ddy > rad * rad {
+                            continue;
+                        }
+                        let px2 = cx + ddx;
+                        let py2 = base_y - 2 * SS + (rip / 2) + ddy;
+                        if px2 < 0 || px2 >= w || py2 < 0 || py2 >= h {
+                            continue;
+                        }
+                        let di = (py2 as usize * w as usize + px2 as usize) * 4;
+                        blend_pixel(&mut surface[di..di + 4], 120, 170, 255, a as u8);
+                    }
+                }
+            }
+        }
+        blend_icon_scaled(
+            &mut surface[..],
+            w,
+            h,
+            &r.icon,
+            src,
+            (rip as f32 * scale) as i32,
+            cx,
+            base_y - 2 * SS,
+        );
+        if r.hwnd == shared.fg_hwnd {
+            let dy = base_y + 5 * SS;
+            let rr = 3 * SS;
+            for ddx in -rr..=rr {
+                for ddy in -rr..=rr {
+                    if ddx * ddx + ddy * ddy <= rr * rr {
+                        let px2 = cx + ddx;
+                        let py2 = dy + ddy;
+                        if px2 < 0 || px2 >= w || py2 < 0 || py2 >= h {
+                            continue;
+                        }
+                        let di = (py2 as usize * w as usize + px2 as usize) * 4;
+                        blend_pixel(&mut surface[di..di + 4], 235, 242, 255, 235);
+                    }
+                }
+            }
+        }
+    }
+
+    // Box-filter 2x -> 1x, select the 1x DIB, then composite. psize equals
+    // this DIB's size, which is what UpdateLayeredWindow requires.
+    let bmi1 = Bmi {
+        bmi_header: BmiHeader {
+            bi_size: std::mem::size_of::<BmiHeader>() as u32,
+            bi_width: w0,
+            bi_height: -h0,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: (w0 * h0 * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits1: *mut u8 = std::ptr::null_mut();
+    let bmp1 = unsafe { CreateDIBSection(mem, &bmi1, 0, &mut bits1, 0, 0) };
+    if bmp1 == 0 || bits1.is_null() {
+        unsafe {
+            let _ = SelectObject(mem, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(0, screen_dc);
+        }
+        return;
+    }
+    let row2 = w as usize * 4;
+    let out = unsafe { std::slice::from_raw_parts_mut(bits1, (w0 * h0 * 4) as usize) };
+    let surface = unsafe { std::slice::from_raw_parts(surface.as_ptr(), (w * h * 4) as usize) };
+    for y in 0..h0 as usize {
+        for x in 0..w0 as usize {
+            let si = y * 2 * row2 + x * 2 * 4;
+            let di = (y * w0 as usize + x) * 4;
+            for c in 0..4 {
+                out[di + c] = ((surface[si + c] as u32
+                    + surface[si + 4 + c] as u32
+                    + surface[si + row2 + c] as u32
+                    + surface[si + row2 + 4 + c] as u32)
+                    / 4) as u8;
+            }
+        }
+    }
+    unsafe {
+        let _ = SelectObject(mem, bmp1);
+    }
+    let pt_src = Point { x: 0, y: 0 };
+    let size = Point { x: w0, y: h0 };
+    let blend = BlendFunction {
+        blend_op: AC_SRC_OVER,
+        blend_flags: 0,
+        source_constant_alpha: 255,
+        alpha_format: AC_SRC_ALPHA,
+    };
+    let ulw = unsafe {
+        UpdateLayeredWindow(
+            shared.hwnd,
+            screen_dc,
+            std::ptr::null(),
+            &size,
+            mem,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        )
+    };
+    unsafe {
+        let _ = SelectObject(mem, old_bmp);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteObject(bmp1);
+        let _ = DeleteDC(mem);
+        ReleaseDC(0, screen_dc);
+    }
+    static FIRST_PAINT: AtomicBool = AtomicBool::new(false);
+    if !FIRST_PAINT.swap(true, Ordering::SeqCst) || ulw == 0 {
+        crate::blog(&format!(
+            "native dock paint: win={w0}x{h0} canvas={w}x{h} pins={} runs={} ulw={ulw}",
+            shared.items.len(),
+            shared.running.len()
+        ));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window proc (dock)
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn dock_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> isize {
+    {
+        static MSG_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = MSG_N.fetch_add(1, Ordering::Relaxed);
+        if n < 6 {
+            crate::blog(&format!(
+                "dock wndproc msg#{n}: msg=0x{msg:X} wp={wp:X} lp={lp:X}"
+            ));
+        }
+    }
+    match msg {
+        WM_MOUSELEAVE => {
+            // Belt-and-suspenders: hover is polled per frame, so this only
+            // ever races it to None.
+            if let Ok(mut g) = SHARED.lock() {
+                if let Some(sh) = g.as_mut() {
+                    sh.hover_x = None;
+                }
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            crate::blog(&format!("dock: lbtn down x={x} hit={:?}", hit_test_sh(x)));
+            if let Ok(mut g) = SHARED.lock() {
+                if let Some(sh) = g.as_mut() {
+                    match hit_test(sh, x) {
+                        Some((Segment::Pinned, i)) => {
+                            sh.drag = Some((x, i, false));
+                            unsafe {
+                                SetCapture(hwnd);
+                            }
+                        }
+                        // Blank capsule area: drag the whole dock.
+                        None => {
+                            let mut wr = Rect::default();
+                            if unsafe { GetWindowRect(sh.hwnd, &mut wr) } != 0 {
+                                let mut my = Point { x: 0, y: 0 };
+                                unsafe {
+                                    GetCursorPos(&mut my);
+                                }
+                                if let Ok(mut mv) = DOCK_MOVE.lock() {
+                                    *mv = Some(DockMoveState {
+                                        start_mouse_x: x,
+                                        start_win_x: wr.left,
+                                        start_mouse_y: my.y,
+                                        start_win_y: wr.top,
+                                        last_move_ms: 0,
+                                    });
+                                }
+                                sh.hover_x = None;
+                                unsafe {
+                                    SetCapture(hwnd);
+                                }
+                                crate::blog("dock: window drag started");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            if let Ok(mut g) = SHARED.lock() {
+                if let Some(sh) = g.as_mut() {
+                    let drag = sh.drag.as_mut().map(|(sx, idx, m)| (*sx, *idx, *m));
+                    if drag.is_none() {
+                        // Whole-dock move in progress: track the window to
+                        // the cursor (horizontal only — the dock stays
+                        // anchored to the work-area bottom).
+                        if let Ok(mut mv) = DOCK_MOVE.lock() {
+                            if let Some(mut st) = *mv {
+                                extern "system" {
+                                    fn GetTickCount() -> u32;
+                                }
+                                let now_ms = unsafe { GetTickCount() };
+                                if now_ms.wrapping_sub(st.last_move_ms) >= 12 {
+                                    st.last_move_ms = now_ms;
+                                    let mut my = Point { x: 0, y: 0 };
+                                    unsafe {
+                                        GetCursorPos(&mut my);
+                                    }
+                                    let wa = work_area();
+                                    let nx = (st.start_win_x + (x - st.start_mouse_x))
+                                        .clamp(0, wa.right - sh.width);
+                                    let ny = (st.start_win_y + (my.y - st.start_mouse_y))
+                                        .clamp(0, wa.bottom - sh.height);
+                                    st.start_win_x = nx - (x - st.start_mouse_x);
+                                    st.start_win_y = ny - (my.y - st.start_mouse_y);
+                                    unsafe {
+                                        SetWindowPos(
+                                            sh.hwnd,
+                                            0,
+                                            nx,
+                                            ny,
+                                            sh.width,
+                                            sh.height,
+                                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                        );
+                                    }
+                                    *mv = Some(st);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((sx, idx, moved)) = drag {
+                        let moved = moved || (x - sx).abs() > 6;
+                        if moved {
+                            let cell = pin_cell(sh);
+                            let (p0, _) = pinned_span(sh);
+                            let target = (((x - p0).max(0) / cell) as usize)
+                                .min(sh.items.len().saturating_sub(1));
+                            if target != idx {
+                                let item = sh.items.remove(idx);
+                                sh.items.insert(target, item);
+                                sh.drag = Some((sx, target, true));
+                            } else {
+                                sh.drag = Some((sx, idx, true));
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            unsafe {
+                ReleaseCapture();
+            }
+            // End whole-dock drag: snap to nearest third and persist.
+            if let Ok(mut mv) = DOCK_MOVE.lock() {
+                if mv.take().is_some() {
+                    if let Ok(mut g) = SHARED.lock() {
+                        if let Some(sh) = g.as_mut() {
+                            let mut wr = Rect::default();
+                            if unsafe { GetWindowRect(sh.hwnd, &mut wr) } != 0 {
+                                let wa = work_area();
+                                let span = wa.right - wa.left;
+                                let cx = (wr.left + wr.right) / 2;
+                                let center = wa.left + span / 2;
+                                let new_align: &str;
+                                let mut custom_x = -1i32;
+                                if (cx - center).abs() <= 90 {
+                                    new_align = "center";
+                                } else if cx < wa.left + 140 {
+                                    new_align = "left";
+                                } else if cx > wa.right - 140 {
+                                    new_align = "right";
+                                } else {
+                                    new_align = "custom";
+                                    custom_x = wr.left.clamp(0, wa.right - sh.width);
+                                }
+                                if let Err(e) =
+                                    crate::dock::save_align_x(&new_align, custom_x)
+                                {
+                                    crate::blog(&format!("dock: save_align failed: {e}"));
+                                }
+                                sh.align = new_align.to_string();
+                                sh.custom_x = custom_x;
+                                // The dock paints bottom-anchored — re-dock to
+                                // the work-area bottom after a free drag.
+                                sh.win_top = wa.bottom - sh.height - 4 - sh.y_off;
+                                let nx = align_x(&sh.align, &wa, sh.width, sh.custom_x);
+                                unsafe {
+                                    SetWindowPos(
+                                        sh.hwnd,
+                                        0,
+                                        nx,
+                                        sh.win_top,
+                                        sh.width,
+                                        sh.height,
+                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                    );
+                                }
+                                crate::blog(&format!(
+                                    "dock: drag ended, align={new_align} x={custom_x}"
+                                ));
+                            }
+                        }
+                    }
+                    return 0;
+                }
+            }
+            if let Ok(mut g) = SHARED.lock() {
+                if let Some(sh) = g.as_mut() {
+                    if let Some((_, idx, moved)) = sh.drag.take() {
+                        if moved {
+                            let order: Vec<(String, String)> = sh
+                                .items
+                                .iter()
+                                .map(|i| (i.name.clone(), i.path.clone()))
+                                .collect();
+                            let _ = crate::dock::reorder_items(&order);
+                            return 0;
+                        }
+                    }
+                    if let Some((Segment::Start, _)) = hit_test(sh, x) {
+                        crate::platform::toggle_start_menu();
+                        return 0;
+                    }
+                    if let Some((Segment::Pinned, i)) = hit_test(sh, x) {
+                        if let Some(item) = sh.items.get(i) {
+                            let verb = wide("open");
+                            let file = wide(&item.path);
+                            ShellExecuteW(
+                                0,
+                                verb.as_ptr(),
+                                file.as_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                1,
+                            );
+                        }
+                    } else if let Some((Segment::Running, i)) = hit_test(sh, x) {
+                        if let Some(r) = sh.running.get(i) {
+                            if sh.last_clicked == Some(r.hwnd) {
+                                extern "system" {
+                                    fn ShowWindowAsync(hwnd: HWND, cmd: i32) -> i32;
+                                }
+                                const SW_MINIMIZE: i32 = 6;
+                                unsafe {
+                                    ShowWindowAsync(r.hwnd, SW_MINIMIZE);
+                                }
+                                sh.last_clicked = None;
+                            } else {
+                                let _ = crate::dock::focus_window(r.hwnd);
+                                sh.last_clicked = Some(r.hwnd);
+                            }
+                        }
+                    }
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            show_context_menu(hwnd, x, (lp >> 16) as u16 as i16 as i32);
+            0
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xFFFF) as u32;
+            handle_menu_command(id);
+            0
+        }
+        WM_NCHITTEST => HTCLIENT,
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+extern "system" {
+    fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        ex: u32,
+        cls: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: HWND,
+        menu: isize,
+        instance: isize,
+        param: *mut std::ffi::c_void,
+    ) -> HWND;
+    fn DefWindowProcW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize;
+    fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32) -> i32;
+    fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostQuitMessage(code: i32);
+    fn PostMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BOOL;
+    fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+    fn SetWindowPos(
+        hwnd: HWND,
+        after: HWND,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        flags: u32,
+    ) -> BOOL;
+    fn InvalidateRect(hwnd: HWND, rect: *mut std::ffi::c_void, erase: BOOL) -> BOOL;
+    fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
+    fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
+    fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
+    fn CreateDIBSection(
+        hdc: *mut std::ffi::c_void,
+        bmi: *const Bmi,
+        usage: u32,
+        bits: *mut *mut u8,
+        section: isize,
+        offset: u32,
+    ) -> HWND;
+    fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
+    fn DeleteObject(obj: HWND) -> i32;
+    fn UpdateLayeredWindow(
+        hwnd: HWND,
+        hdc_dst: *mut std::ffi::c_void,
+        ppt_dst: *const Point,
+        psize: *const Point,
+        hdc_src: *mut std::ffi::c_void,
+        pt_src: *const Point,
+        color: u32,
+        blend: *const BlendFunction,
+        flags: u32,
+    ) -> BOOL;
+    fn LoadCursorW(instance: isize, name: u16) -> isize;
+    fn GetCursorPos(pt: *mut Point) -> BOOL;
+    fn GetLastError() -> u32;
+    fn ScreenToClient(hwnd: HWND, pt: *mut Point) -> BOOL;
+    fn SetCapture(hwnd: HWND) -> HWND;
+    fn ReleaseCapture() -> BOOL;
+    fn SetForegroundWindow(hwnd: HWND) -> BOOL;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> BOOL;
+    fn TrackPopupMenu(
+        menu: isize,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: HWND,
+        rect: *const std::ffi::c_void,
+    ) -> BOOL;
+    fn DestroyMenu(menu: isize) -> BOOL;
+
+    fn ShellExecuteW(
+        hwnd: HWND,
+        verb: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
+}
+
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Context menus (right-click) — native TrackPopupMenu.
+// ---------------------------------------------------------------------------
+
+fn menu_append(menu: isize, flags: u32, id: u32, text: &str) {
+    let t = wide(text);
+    unsafe {
+        AppendMenuW(menu, flags, id as usize, t.as_ptr());
+    }
+}
+
+/// Show the context menu for a right-click at client (x, y).
+fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
+    let hit = {
+        let Ok(g) = SHARED.lock() else {
+            return;
+        };
+        let sh = g.as_ref().unwrap();
+        hit_test(sh, x)
+    };
+    let menu = unsafe { CreatePopupMenu() };
+    if menu == 0 {
+        return;
+    }
+    const MF_STRING: u32 = 0x0;
+    const MF_SEPARATOR: u32 = 0x800;
+    match hit {
+        Some((Segment::Start, _)) => {
+            menu_append(menu, MF_STRING, MENU_TASKMGR, "任务管理器");
+            menu_append(menu, MF_STRING, MENU_DEVMGMT, "设备管理器");
+            menu_append(menu, MF_STRING, MENU_DISKMGMT, "磁盘管理");
+            menu_append(menu, MF_STRING, MENU_EXPLORER, "文件资源管理器");
+            menu_append(menu, MF_SEPARATOR, 0, "");
+            menu_append(menu, MF_STRING, MENU_RUN_DIALOG, "运行…");
+            menu_append(menu, MF_STRING, MENU_SETTINGS, "设置");
+            menu_append(menu, MF_SEPARATOR, 0, "");
+            menu_append(menu, MF_STRING, MENU_LOCK, "锁定");
+            menu_append(menu, MF_STRING, MENU_REBOOT, "重启");
+            menu_append(menu, MF_STRING, MENU_SHUTDOWN, "关机");
+        }
+        Some((Segment::Pinned, i)) => {
+            menu_append(menu, MF_STRING, MENU_PIN_REMOVE, "从 Dock 移除");
+            menu_append(menu, MF_SEPARATOR, 0, "");
+            menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
+            if let Ok(mut g) = MENU_CTX.lock() {
+                *g = Some((Segment::Pinned, i));
+            }
+        }
+        Some((Segment::Running, i)) => {
+            menu_append(menu, MF_STRING, MENU_RUN_CLOSE, "关闭窗口");
+            menu_append(menu, MF_STRING, MENU_RUN_BLOCK, "屏蔽此应用");
+            menu_append(menu, MF_SEPARATOR, 0, "");
+            menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
+            if let Ok(mut g) = MENU_CTX.lock() {
+                *g = Some((Segment::Running, i));
+            }
+        }
+        None => {
+            menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
+        }
+    }
+    // TrackPopupMenu dismisses correctly only when the window is foreground.
+    unsafe {
+        SetForegroundWindow(hwnd);
+    }
+    let cursor = {
+        let mut p = Point { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut p);
+        }
+        p
+    };
+    // TPM_RIGHTBUTTON | TPM_RETURNCMD: the selection returns as the value.
+    let chosen = unsafe {
+        TrackPopupMenu(menu, 0x0102, cursor.x, cursor.y, 0, hwnd, std::ptr::null())
+    };
+    unsafe {
+        DestroyMenu(menu);
+    }
+    if chosen != 0 {
+        handle_menu_command(chosen as u32);
+    }
+}
+
+fn shell_open(what: &str) {
+    let w = wide(what);
+    let verb = wide("open");
+    unsafe {
+        ShellExecuteW(0, verb.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+    }
+}
+
+/// hit_test wrapper usable before SHARED is locked.
+fn hit_test_sh(x: i32) -> Option<(Segment, usize)> {
+    let Ok(g) = SHARED.lock() else {
+        return None;
+    };
+    let sh = g.as_ref().unwrap();
+    hit_test(sh, x)
+}
+
+/// Execute a context-menu command.
+fn handle_menu_command(id: u32) {
+    let ctx = MENU_CTX.lock().ok().and_then(|g| *g);
+    match id {
+        MENU_PIN_REMOVE => {
+            if let Some((Segment::Pinned, i)) = ctx {
+                let _ = crate::dock::remove_item(i);
+                if let Ok(mut g) = SHARED.lock() {
+                    if let Some(sh) = g.as_mut() {
+                        if i < sh.items.len() {
+                            sh.items.remove(i);
+                        }
+                    }
+                }
+            }
+        }
+        MENU_RUN_CLOSE => {
+            if let Some((Segment::Running, i)) = ctx {
+                if let Ok(g) = SHARED.lock() {
+                    if let Some(sh) = g.as_ref() {
+                        if let Some(r) = sh.running.get(i) {
+                            let _ = crate::dock::close_window(r.hwnd);
+                        }
+                    }
+                }
+            }
+        }
+        MENU_RUN_BLOCK => {
+            if let Some((Segment::Running, i)) = ctx {
+                let exe = {
+                    let Ok(g) = SHARED.lock() else { return };
+                    g.as_ref()
+                        .and_then(|sh| sh.running.get(i))
+                        .map(|r| r.exe.clone())
+                };
+                if let Some(exe) = exe {
+                    let _ = crate::dock::block_app(&exe);
+                    if let Ok(mut g) = SHARED.lock() {
+                        if let Some(sh) = g.as_mut() {
+                            sh.running.retain(|r| r.exe != exe);
+                        }
+                    }
+                }
+            }
+        }
+        MENU_BLANK_SETTINGS | MENU_SETTINGS => {
+            crate::platform::open_settings_panel();
+        }
+        MENU_TASKMGR => shell_open("taskmgr"),
+        MENU_DEVMGMT => shell_open("devmgmt.msc"),
+        MENU_DISKMGMT => shell_open("diskmgmt.msc"),
+        MENU_EXPLORER => shell_open("explorer"),
+        MENU_RUN_DIALOG => shell_open("::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+        MENU_SHUTDOWN => {
+            let _ = std::process::Command::new("shutdown")
+                .args(["/s", "/t", "0"])
+                .spawn();
+        }
+        MENU_REBOOT => {
+            let _ = std::process::Command::new("shutdown")
+                .args(["/r", "/t", "0"])
+                .spawn();
+        }
+        MENU_LOCK => {
+            extern "system" {
+                fn LockWorkStation() -> BOOL;
+            }
+            unsafe {
+                LockWorkStation();
+            }
+        }
+        _ => {}
+    }
+}
+
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+
+
+fn dock_thread(on: bool) {
+    CLOSE_REQUESTED.store(false, Ordering::SeqCst);
+    if !on {
+        // Ask any existing window to close.
+        let cls = wide(CLASS_NAME);
+        extern "system" {
+            fn FindWindowW(cls: *const u16, title: *const u16) -> HWND;
+        }
+        let hwnd = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        THREAD_ALIVE.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    let items = load_native_items();
+    let running = load_running_native();
+    let cfg = crate::dock::load();
+    let st = cfg.settings.clone();
+    let width = compute_width(st.icon_size, st.icon_spacing, items.len(), running.len());
+    let height = DOCK_H;
+    let wa = work_area();
+    let x = align_x(&st.align, &wa, width, st.custom_x);
+    let y = wa.bottom - height - 4 - st.y_offset;
+
+    {
+        let mut g = SHARED.lock().unwrap();
+        *g = Some(SharedDock {
+            items,
+            running,
+            custom_x: st.custom_x,
+            icon_size: st.icon_size,
+            spacing: st.icon_spacing,
+            radius: st.corner_radius,
+            align: st.align.clone(),
+            y_off: st.y_offset,
+            hover_x: None,
+            width,
+            height,
+            win_top: y,
+            hwnd: 0,
+            mouse_in: false,
+            run_hover: None,
+            preview_run: None,
+            swell_x: 0.0,
+            swell_amp: 0.0,
+            fg_hwnd: 0,
+            drag: None,
+            hover_dwell: None,
+            preview_hwnd: 0,
+            last_clicked: None,
+        });
+    }
+
+    unsafe {
+        let h_instance = GetModuleHandleWPtr();
+        let cls = wide(CLASS_NAME);
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfn_wnd_proc: Some(dock_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: 0,
+            h_cursor: LoadCursorW(0, IDC_ARROW),
+            h_brush_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: cls.as_ptr(),
+            h_icon_sm: 0,
+        };
+        let cls_atom = RegisterClassExW(&wc);
+        if cls_atom == 0 {
+            crate::blog(&format!(
+                "native dock: RegisterClassExW failed err={}",
+                GetLastError()
+            ));
+        }
+        let title = wide("NexDesk Dock");
+        let hwnd = CreateWindowExW(
+            (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as u32,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            width,
+            height,
+            0,
+            0,
+            h_instance,
+            std::ptr::null_mut(),
+        );
+        if hwnd == 0 {
+            let err = GetLastError();
+            let mut msg = [0u16; 256];
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn FormatMessageW(
+                    flags: u32,
+                    src: *const std::ffi::c_void,
+                    id: u32,
+                    lang: u32,
+                    buf: *mut u16,
+                    size: u32,
+                    args: *const std::ffi::c_void,
+                ) -> u32;
+            }
+            unsafe {
+                FormatMessageW(
+                    0x1000,
+                    std::ptr::null(),
+                    err,
+                    0,
+                    msg.as_mut_ptr(),
+                    256,
+                    std::ptr::null(),
+                );
+            }
+            crate::blog(&format!(
+                "native dock: CreateWindowExW FAILED err={err} {} w={width} h={height} x={x} y={y}",
+                String::from_utf16_lossy(&msg)
+                    .trim_end()
+
+            ));
+            THREAD_ALIVE.store(false, Ordering::SeqCst);
+            return;
+        }
+        crate::blog(&format!("native dock: hwnd={hwnd}"));
+        if let Ok(mut g) = SHARED.lock() {
+            if let Some(sh) = g.as_mut() {
+                sh.hwnd = hwnd;
+                sh.win_top = y;
+            }
+        }
+        SetWindowPos(hwnd, 0, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ShowWindow(hwnd, 1);
+
+        // ULW windows don't render via WM_PAINT: pump messages and composite
+        // a frame on a fixed cadence (same model as the rain overlay).
+        let mut frame_last = std::time::Instant::now();
+        let frame_dt = std::time::Duration::from_millis(16);
+        let mut run_last = std::time::Instant::now();
+        let run_dt = std::time::Duration::from_millis(2000);
+        loop {
+            let mut msg = Msg {
+                hwnd: 0,
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+            };
+            unsafe {
+                while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if CLOSE_REQUESTED.load(Ordering::SeqCst) {
+                break;
+            }
+            // Hover preview popup (dwell -> DWM thumbnail popup). NOTE:
+            // everything called from inside this SHARED lock must NOT
+            // re-lock SHARED — same-thread re-entry deadlocks the dock
+            // thread and, via lock starvation, the whole app.
+            if let Ok(mut g) = SHARED.lock() {
+                if let Some(sh) = g.as_mut() {
+                    // Whole-dock drag in progress: no hover swell, no preview.
+                    if DOCK_MOVE
+                        .lock()
+                        .map(|m| m.is_some())
+                        .unwrap_or(false)
+                    {
+                        sh.hover_x = None;
+                        sh.run_hover = None;
+                        if sh.preview_run.take().is_some() {
+                            dock_preview_hide();
+                        }
+                    }
+                    // Poll the real cursor every frame instead of tracking
+                    // WM_MOUSEMOVE: the dock re-centers itself whenever the
+                    // running set changes, and a window sliding out from
+                    // under a stationary pointer never generates a leave
+                    // message — hover state used to stick forever.
+                    let mut cur = Point { x: 0, y: 0 };
+                    let mut in_capsule = false;
+                    if sh.hwnd != 0
+                        && GetCursorPos(&mut cur) != 0
+                        && ScreenToClient(sh.hwnd, &mut cur) != 0
+                    {
+                        in_capsule = cur.y >= DOCK_H - CAP_H - CAP_MARGIN
+                            && cur.y < DOCK_H - CAP_MARGIN;
+                    }
+                    sh.hover_x = if in_capsule { Some(cur.x) } else { None };
+                    sh.run_hover = sh
+                        .hover_x
+                        .and_then(|hx| hit_test(sh, hx).map(|(seg, i)| (seg, i)))
+                        .and_then(|(seg, i)| match seg {
+                            Segment::Running => Some(i),
+                            _ => None,
+                        });
+                    sh.fg_hwnd = unsafe { GetForegroundWindow() };
+                    // Ease the swell toward its target (hover position and
+                    // in/out strength) — frame-rate independent smoothing.
+                    let target_x = sh.hover_x.unwrap_or(0) as f32;
+                    let target_amp = if sh.hover_x.is_some() { 1.0 } else { 0.0 };
+                    let k = 0.22f32;
+                    sh.swell_x += (target_x - sh.swell_x) * k;
+                    sh.swell_amp += (target_amp - sh.swell_amp) * k;
+                    if sh.hover_x.is_none() && sh.swell_amp < 0.01 {
+                        sh.swell_x = 0.0;
+                        sh.swell_amp = 0.0;
+                    }
+                    // Hover preview: dwell on a running icon, then show a
+                    // live DWM-thumbnail popup above the dock.
+                    if let Some(i) = sh.run_hover {
+                        if sh.preview_run != Some(i) {
+                            if sh.preview_run.take().is_some() {
+                                dock_preview_hide();
+                            }
+                            match sh.hover_dwell {
+                                Some(t)
+                                    if t.elapsed()
+                                        >= std::time::Duration::from_millis(PREVIEW_DWELL_MS) =>
+                                {
+                                    sh.hover_dwell = None;
+                                    sh.preview_run = Some(i);
+                                    crate::blog("dock preview: dwell fired");
+                                    if let Some(run) = sh.running.get(i).cloned() {
+                                        let mut rc = Rect::default();
+                                        if unsafe { GetWindowRect(sh.hwnd, &mut rc) } != 0 {
+                                            dock_preview_show(
+                                                &run,
+                                                rc.left + run_icon_center(sh, i),
+                                                rc.top,
+                                            );
+                                        }
+                                    }
+                                }
+                                Some(_) => {}
+                                None => sh.hover_dwell = Some(std::time::Instant::now()),
+                            }
+                        }
+                    } else if sh.preview_run.take().is_some() {
+                        dock_preview_hide();
+                        sh.hover_dwell = None;
+                    }
+                }
+            }
+            // Periodic running-window refresh keeps z-order/count fresh.
+            if run_last.elapsed() >= run_dt {
+                run_last = std::time::Instant::now();
+                let mut fresh = load_running_native();
+                if let Ok(mut g) = SHARED.lock() {
+                    if let Some(sh) = g.as_mut() {
+                        let changed = sh.running.len() != fresh.len()
+                            || sh
+                                .running
+                                .iter()
+                                .zip(fresh.iter())
+                                .any(|(a, b)| a.hwnd != b.hwnd);
+                        if changed {
+                            // Notification flash: a window whose title changed
+                            // (e.g. "(2) 微信") pulses for ~4s.
+                            let now = std::time::Instant::now();
+                            for nr in fresh.iter_mut() {
+                                if let Some(old_run) =
+                                    sh.running.iter().find(|o| o.hwnd == nr.hwnd)
+                                {
+                                    if old_run.title != nr.title {
+                                        nr.flash_until =
+                                            Some(now + std::time::Duration::from_millis(4000));
+                                    } else {
+                                        nr.flash_until = old_run
+                                            .flash_until
+                                            .filter(|until| *until > now);
+                                    }
+                                }
+                            }
+                            sh.running = fresh;
+                            let wa = work_area();
+                            sh.width = compute_width(
+                                sh.icon_size,
+                                sh.spacing,
+                                sh.items.len(),
+                                sh.running.len(),
+                            );
+                            sh.win_top = wa.bottom - sh.height - 4 - sh.y_off;
+                            let dragging = DOCK_MOVE
+                                .lock()
+                                .map(|m| m.is_some())
+                                .unwrap_or(false);
+                            if sh.hwnd != 0 && !dragging {
+                                let x = align_x(&sh.align, &wa, sh.width, sh.custom_x);
+                                SetWindowPos(
+                                    sh.hwnd,
+                                    0,
+                                    x,
+                                    sh.win_top,
+                                    sh.width,
+                                    sh.height,
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            // Frame-rate governor: 60fps only while something actually
+            // animates (hover swell, drag, preview, flash). Idling the dock
+            // used to repaint the whole 2x supersampled surface ~60x/s for
+            // nothing. Falling below the animation cadence is safe because
+            // the swell easing only runs while swell_amp > 0.02 (busy).
+            let busy = DOCK_MOVE
+                .lock()
+                .map(|m| m.is_some())
+                .unwrap_or(false)
+                || SHARED
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|sh| {
+                        sh.swell_amp > 0.02
+                            || sh.run_hover.is_some()
+                            || sh.preview_run.is_some()
+                            || sh.drag.is_some()
+                            || sh.running.iter().any(|r| r.flash_until.is_some())
+                    }))
+                    .unwrap_or(false);
+            let dt_now = if busy { frame_dt } else { std::time::Duration::from_millis(250) };
+            let elapsed = frame_last.elapsed();
+            if elapsed >= dt_now {
+                frame_last = std::time::Instant::now();
+                if let Ok(g) = SHARED.lock() {
+                    if let Some(sh) = g.as_ref() {
+                        paint_dock(sh);
+                    }
+                }
+            } else {
+                // elapsed < dt_now holds here — sleeping the remainder is
+                // always positive (a naive min() chain went negative when a
+                // 250ms idle frame followed a 16ms busy frame, panicking the
+                // dock thread).
+                std::thread::sleep(dt_now - elapsed);
+            }
+        }
+        dock_preview_hide();
+        THREAD_ALIVE.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Show/hide the native dock. Safe to call repeatedly.
+pub fn native_set_enabled(on: bool) -> Result<String, String> {
+    if on {
+        if THREAD_ALIVE.load(Ordering::SeqCst) {
+            return Ok("Dock 已显示".into());
+        }
+        std::thread::Builder::new()
+            .name("nexdesk-dock-native".into())
+            .spawn(move || dock_thread(true))
+            .map_err(|e| e.to_string())?;
+        crate::blog("native dock: thread spawned");
+        Ok("原生 Dock 已显示".into())
+    } else {
+        if !THREAD_ALIVE.load(Ordering::SeqCst) {
+            return Ok("Dock 已隐藏".into());
+        }
+        CLOSE_REQUESTED.store(true, Ordering::SeqCst);
+        let cls = wide(CLASS_NAME);
+        extern "system" {
+            fn FindWindowW(cls: *const u16, title: *const u16) -> HWND;
+        }
+        let hwnd = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        THREAD_ALIVE.store(false, Ordering::SeqCst);
+        Ok("原生 Dock 已隐藏".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hover preview popup: a plain (non-layered) top-level window hosting a LIVE
+// DWM thumbnail of the hovered window. DWM thumbnails refuse layered
+// destinations — the dock itself is ULW, so the popup is a separate normal
+// window. No PrintWindow / GDI capture anywhere: that chain crashed ntdll.
+// ---------------------------------------------------------------------------
+
+static PREVIEW_FRAME_HWND: Mutex<Option<isize>> = Mutex::new(None);
+static PREVIEW_THUMB_HWND: Mutex<Option<isize>> = Mutex::new(None);
+static PREVIEW_TITLE: Mutex<Option<String>> = Mutex::new(None);
+static PREVIEW_THUMB: Mutex<Option<isize>> = Mutex::new(None);
+
+const DWM_TNP_RECT_DESTINATION: u32 = 0x1;
+const DWM_TNP_VISIBLE: u32 = 0x8;
+const DWM_TNP_SOURCE_CLIENT_AREA_ONLY: u32 = 0x10;
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWCP_ROUND: u32 = 2;
+const WCA_ACCENT_POLICY: u32 = 19;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attribute: u32,
+    data: *mut AccentPolicy,
+    size: usize,
+}
+
+const HTTRANSPARENT: isize = -1;
+
+#[repr(C)]
+struct DwmThumbnailProps {
+    dw_flags: u32,
+    rc_destination: [i32; 4],
+    rc_source: [i32; 4],
+    opacity: f32,
+    f_visible: BOOL,
+    f_source_client_area_only: BOOL,
+}
+
+// ---------------------------------------------------------------------------
+// Hover preview, two-window design:
+// - frame: a ULW layered window, software-rasterized rounded translucent
+//   card (same rasterizer as the dock) with the window title on the bottom
+//   strip. Rounded corners and translucency via per-pixel alpha.
+// - thumb: a plain NON-layered top-level window holding the live DWM
+//   thumbnail — DWM refuses layered destinations, so the thumbnail cannot
+//   target the frame itself.
+// No PrintWindow / GDI capture anywhere: that chain crashed ntdll.
+// ---------------------------------------------------------------------------
+
+unsafe extern "system" fn preview_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> isize {
+    match msg {
+        // Clicks fall through the popup to whatever is underneath.
+        WM_NCHITTEST => HTTRANSPARENT,
+        WM_PAINT => {
+            // The thumb window's upper part is covered by the DWM thumbnail;
+            // the bottom strip is painted here with the window title (plain
+            // GDI — deterministic). The ULW frame never paints through here.
+            extern "system" {
+                fn BeginPaint(hwnd: isize, ps: *mut std::ffi::c_void) -> isize;
+                fn EndPaint(hwnd: isize, ps: *const std::ffi::c_void) -> i32;
+                fn FillRect(hdc: isize, rc: *mut std::ffi::c_void, brush: isize) -> i32;
+                fn CreateSolidBrush(color: u32) -> isize;
+                fn DeleteObject(obj: isize) -> i32;
+                fn SetTextColor(hdc: isize, color: u32) -> u32;
+                fn SetBkMode(hdc: isize, mode: i32) -> i32;
+                fn GetStockObject(obj: i32) -> isize;
+                fn DrawTextW(
+                    hdc: isize,
+                    text: *const u16,
+                    len: i32,
+                    rc: *mut std::ffi::c_void,
+                    flags: u32,
+                ) -> i32;
+            }
+            const DT_SINGLELINE: u32 = 0x20;
+            const DT_CENTER: u32 = 0x1;
+            const DT_VCENTER: u32 = 0x4;
+            // BKMODE: TRANSPARENT=1, OPAQUE=2 — reversed, DrawTextW paints
+            // an opaque white box behind every glyph.
+            const TRANSPARENT: i32 = 1;
+            const DEFAULT_GUI_FONT: i32 = 17;
+            // Mirrors PAINTSTRUCT x64: HDC, BOOL fErase, 4 bytes padding,
+            // RECT rcPaint, RECT rcUpdate, 2x BOOL, BYTE rgbReserved[32].
+            #[repr(C)]
+            struct Ps {
+                hdc: *mut std::ffi::c_void,
+                f_erase: i32,
+                _pad: i32,
+                rc: Rect,
+                rc2: Rect,
+                r1: i32,
+                r2: i32,
+                reserved: [u8; 32],
+            }
+            let mut ps = std::mem::zeroed::<Ps>();
+            let hdc = BeginPaint(hwnd, &mut ps as *mut Ps as *mut std::ffi::c_void);
+            // COLORREF 0x00BBGGRR — RGB(26, 34, 48), dock-capsule palette.
+            let bg = CreateSolidBrush(0x0030221A);
+            let full = Rect {
+                left: 0,
+                top: 0,
+                right: THUMB_W,
+                bottom: THUMB_H + THUMB_STRIP,
+            };
+            FillRect(hdc, &full as *const Rect as *mut std::ffi::c_void, bg);
+            let _ = DeleteObject(bg);
+            if let Ok(g) = PREVIEW_TITLE.lock() {
+                if let Some(title) = g.as_ref() {
+                    let text = wide(title);
+                    let font = GetStockObject(DEFAULT_GUI_FONT);
+                    let old_font = SelectObject(hdc as *mut std::ffi::c_void, font);
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, 0x00F0F4EE);
+                    let tr = Rect {
+                        left: 8,
+                        top: THUMB_H,
+                        right: THUMB_W - 8,
+                        bottom: THUMB_H + THUMB_STRIP,
+                    };
+                    DrawTextW(
+                        hdc,
+                        text.as_ptr(),
+                        text.len() as i32,
+                        &tr as *const Rect as *mut std::ffi::c_void,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                    );
+                    SelectObject(hdc as *mut std::ffi::c_void, old_font);
+                }
+            }
+            EndPaint(hwnd, &ps as *const Ps as *const std::ffi::c_void);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Create both preview windows (hidden) on the calling thread. The dock
+/// thread's message pump services their WM_PAINT, so no dedicated thread.
+fn preview_window_create() {
+    unsafe {
+        let h_instance = GetModuleHandleWPtr();
+        let cls = wide(PREVIEW_CLASS);
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfn_wnd_proc: Some(preview_wnd_proc),
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance,
+            h_icon: 0,
+            h_cursor: LoadCursorW(0, IDC_ARROW),
+            h_brush_background: 0,
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: cls.as_ptr(),
+            h_icon_sm: 0,
+        };
+        RegisterClassExW(&wc);
+        let title = wide("NexDesk Dock Preview");
+        let frame = CreateWindowExW(
+            (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as u32,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            PREVIEW_W,
+            PREVIEW_H,
+            0,
+            0,
+            h_instance,
+            std::ptr::null_mut(),
+        );
+        let thumb = CreateWindowExW(
+            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as u32,
+            cls.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            0,
+            0,
+            THUMB_W,
+            THUMB_H + THUMB_STRIP,
+            0,
+            0,
+            h_instance,
+            std::ptr::null_mut(),
+        );
+        if thumb != 0 {
+            apply_preview_corners(thumb);
+            // Clip the thumb window to the picture area: the title strip
+            // region shows the translucent frame card behind it instead of
+            // an opaque GDI fill.
+            let rgn = CreateRoundRectRgn(
+                0,
+                0,
+                THUMB_W + 1,
+                THUMB_H + 1,
+                16,
+                16,
+            );
+            if rgn != 0 {
+                SetWindowRgn(thumb, rgn, 1);
+            }
+        }
+        if frame != 0 {
+            apply_frame_blur(frame);
+        }
+        if let Ok(mut g) = PREVIEW_FRAME_HWND.lock() {
+            *g = Some(frame);
+        }
+        if let Ok(mut g) = PREVIEW_THUMB_HWND.lock() {
+            *g = Some(thumb);
+        }
+        crate::blog(&format!(
+            "dock preview: frame={frame} thumb={thumb}"
+        ));
+    }
+}
+
+fn preview_ensure() {
+    let has = PREVIEW_FRAME_HWND.lock().ok().and_then(|g| *g).unwrap_or(0) != 0;
+    if !has {
+        preview_window_create();
+    }
+}
+
+extern "system" {
+    fn DwmRegisterThumbnail(dst: HWND, src: HWND, thumb: *mut isize) -> i32;
+    fn DwmUnregisterThumbnail(thumb: isize) -> i32;
+    fn DwmUpdateThumbnailProperties(thumb: isize, props: *const DwmThumbnailProps) -> i32;
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        attr: u32,
+        value: *const std::ffi::c_void,
+        size: u32,
+    ) -> i32;
+    fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> i32;
+    fn GetForegroundWindow() -> HWND;
+    fn CreateRoundRectRgn(
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        rw: i32,
+        rh: i32,
+    ) -> isize;
+    fn SetWindowRgn(hwnd: HWND, rgn: isize, redraw: BOOL) -> i32;
+}
+
+/// Frosted-glass backdrop attempt on the layered frame: where the card's
+/// per-pixel alpha is below 255 the DWM backdrop (blur) shows through. If
+/// the system ignores it the card simply stays translucent-without-blur.
+fn apply_frame_blur(hwnd: HWND) {
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, name: *const u8) -> isize;
+    }
+    let user32 = wide("user32.dll");
+    let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+    if module == 0 {
+        return;
+    }
+    let symbol = b"SetWindowCompositionAttribute ";
+    let fn_ptr = unsafe { GetProcAddress(module, symbol.as_ptr()) };
+    if fn_ptr == 0 {
+        return;
+    }
+    let set_attr: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL =
+        unsafe { std::mem::transmute(fn_ptr) };
+    let mut policy = AccentPolicy {
+        accent_state: ACCENT_ENABLE_BLURBEHIND,
+        accent_flags: 0,
+        gradient_color: 0,
+        animation_id: 0,
+    };
+    let mut data = WindowCompositionAttribData {
+        attribute: WCA_ACCENT_POLICY,
+        data: &mut policy,
+        size: std::mem::size_of::<AccentPolicy>(),
+    };
+    unsafe {
+        set_attr(hwnd, &mut data);
+    }
+}
+
+fn apply_preview_corners(hwnd: HWND) {
+    let pref: u32 = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const u32 as *const std::ffi::c_void,
+            4,
+        );
+    }
+}
+
+fn register_thumbnail(dest: HWND, src: HWND) -> Option<isize> {
+    let mut thumb: isize = 0;
+    let hr = unsafe { DwmRegisterThumbnail(dest, src, &mut thumb) };
+    if hr != 0 || thumb == 0 {
+        crate::blog(&format!(
+            "dock preview: DwmRegisterThumbnail hr={hr} src={src}"
+        ));
+        return None;
+    }
+    // The thumbnail covers the thumb window's whole client area; the frame
+    // provides the rounded translucent border and the title strip.
+    let props = DwmThumbnailProps {
+        dw_flags: DWM_TNP_RECT_DESTINATION
+            | DWM_TNP_VISIBLE
+            | DWM_TNP_SOURCE_CLIENT_AREA_ONLY,
+        rc_destination: [0, 0, THUMB_W, THUMB_H],
+        rc_source: [0, 0, 0, 0],
+        opacity: 1.0,
+        f_visible: TRUE,
+        f_source_client_area_only: 1,
+    };
+    if unsafe { DwmUpdateThumbnailProperties(thumb, &props) } != 0 {
+        unsafe {
+            let _ = DwmUnregisterThumbnail(thumb);
+        }
+        return None;
+    }
+    if let Ok(mut g) = PREVIEW_THUMB.lock() {
+        *g = Some(thumb);
+    }
+    Some(thumb)
+}
+
+fn unregister_thumbnail() {
+    if let Ok(mut g) = PREVIEW_THUMB.lock() {
+        if let Some(thumb) = g.take() {
+            unsafe {
+                let _ = DwmUnregisterThumbnail(thumb);
+            }
+        }
+    }
+}
+
+/// Render the window title white-on-black into a DIB; the caller maps
+/// luminance to alpha when blending onto the translucent card.
+fn render_title_dib(title: &str) -> (Vec<u8>, i32, i32) {
+    let (tw, th) = (THUMB_W, 24i32);
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    extern "system" {
+        fn GetDC(hwnd: HWND) -> *mut std::ffi::c_void;
+        fn ReleaseDC(hwnd: HWND, hdc: *mut std::ffi::c_void) -> i32;
+        fn CreateCompatibleDC(hdc: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn DeleteDC(hdc: *mut std::ffi::c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut std::ffi::c_void,
+            bmi: *const Bmi,
+            usage: u32,
+            bits: *mut *mut u8,
+            section: isize,
+            offset: u32,
+        ) -> HWND;
+        fn SelectObject(hdc: *mut std::ffi::c_void, obj: HWND) -> HWND;
+        fn DeleteObject(obj: HWND) -> i32;
+        fn SetTextColor(hdc: isize, color: u32) -> u32;
+        fn SetBkMode(hdc: isize, mode: i32) -> i32;
+        fn GetStockObject(obj: i32) -> isize;
+        fn DrawTextW(
+            hdc: isize,
+            text: *const u16,
+            len: i32,
+            rc: *mut std::ffi::c_void,
+            flags: u32,
+        ) -> i32;
+    }
+    const DT_SINGLELINE: u32 = 0x20;
+    const DT_CENTER: u32 = 0x1;
+    const DT_VCENTER: u32 = 0x4;
+    const BKMODE_TRANSPARENT: i32 = 1;
+    const DEFAULT_GUI_FONT: i32 = 17;
+    let screen_dc = unsafe { GetDC(0) };
+    let mem = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem.is_null() {
+        unsafe {
+            ReleaseDC(0, screen_dc);
+        }
+        return (out, tw, th);
+    }
+    let bmi = Bmi {
+        bmi_header: BmiHeader {
+            bi_size: std::mem::size_of::<BmiHeader>() as u32,
+            bi_width: tw,
+            bi_height: -th,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: (tw * th * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits: *mut u8 = std::ptr::null_mut();
+    let bmp = unsafe { CreateDIBSection(mem, &bmi, 0, &mut bits, 0, 0) };
+    if bmp == 0 || bits.is_null() {
+        unsafe {
+            let _ = DeleteDC(mem);
+            ReleaseDC(0, screen_dc);
+        }
+        return (out, tw, th);
+    }
+    unsafe {
+        let _ = SelectObject(mem, bmp);
+        // CreateDIBSection memory is uninitialized — zero it (black).
+        std::ptr::write_bytes(bits, 0, (tw * th * 4) as usize);
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let old_font = SelectObject(mem, font);
+        SetBkMode(mem as isize, BKMODE_TRANSPARENT);
+        SetTextColor(mem as isize, 0x00FFFFFF);
+        let text = wide(title);
+        let tr = Rect { left: 0, top: 0, right: tw, bottom: th };
+        DrawTextW(
+            mem as isize,
+            text.as_ptr(),
+            text.len() as i32,
+            &tr as *const Rect as *mut std::ffi::c_void,
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+        );
+        SelectObject(mem, old_font);
+    }
+    let data = unsafe { std::slice::from_raw_parts(bits, (tw * th * 4) as usize) };
+    for (di, px) in out.chunks_exact_mut(4).enumerate() {
+        let si = di * 4;
+        let luma = data[si].max(data[si + 1]).max(data[si + 2]);
+        px[0] = 238; // B
+        px[1] = 244; // G
+        px[2] = 240; // R
+        px[3] = luma;
+    }
+    unsafe {
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        ReleaseDC(0, screen_dc);
+    }
+    (out, tw, th)
+}
+
+/// Rasterize the translucent rounded card and composite it onto the
+/// layered frame window.
+fn paint_preview_frame() {
+    let Some(frame) = PREVIEW_FRAME_HWND.lock().ok().and_then(|g| *g) else {
+        return;
+    };
+    let Some(title) = PREVIEW_TITLE.lock().ok().and_then(|g| g.clone()) else {
+        return;
+    };
+    // 2x supersampling, same model as paint_dock.
+    const SS: i32 = 2;
+    let ss = SS as f32;
+    let (w0, h0) = (PREVIEW_W, PREVIEW_H);
+    let (w, h) = (w0 * SS, h0 * SS);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let screen_dc = unsafe { GetDC(0) };
+    let mem = unsafe { CreateCompatibleDC(screen_dc) };
+    if mem.is_null() {
+        unsafe {
+            ReleaseDC(0, screen_dc);
+        }
+        return;
+    }
+    let bmi = Bmi {
+        bmi_header: BmiHeader {
+            bi_size: std::mem::size_of::<BmiHeader>() as u32,
+            bi_width: w,
+            bi_height: -h,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: (w * h * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits: *mut u8 = std::ptr::null_mut();
+    let bmp = unsafe { CreateDIBSection(mem, &bmi, 0, &mut bits, 0, 0) };
+    if bmp == 0 || bits.is_null() {
+        unsafe {
+            let _ = DeleteDC(mem);
+            ReleaseDC(0, screen_dc);
+        }
+        return;
+    }
+    let old_bmp = unsafe { SelectObject(mem, bmp) };
+    let surface = unsafe { std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize) };
+    surface.fill(0);
+
+    // Rounded translucent card filling the window.
+    let radius = 14.0 * ss;
+    for py in 0..h {
+        for px in 0..w {
+            if in_round_rect(
+                px as f32 + 0.5,
+                py as f32 + 0.5,
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                radius,
+            ) {
+                let di = (py as usize * w as usize + px as usize) * 4;
+                let t = py as f32 / h as f32;
+                let sheen = (-((t - 0.18) * 5.0).powi(2)).exp() * 24.0;
+                blend_pixel(
+                    &mut surface[di..di + 4],
+                    (40.0 - 14.0 * t + sheen * 0.55) as u8,
+                    (48.0 - 14.0 * t + sheen * 0.65) as u8,
+                    (66.0 - 16.0 * t + sheen * 0.8) as u8,
+                    185,
+                );
+            }
+        }
+    }
+
+    // Box-filter 2x -> 1x.
+    let bmi1 = Bmi {
+        bmi_header: BmiHeader {
+            bi_size: std::mem::size_of::<BmiHeader>() as u32,
+            bi_width: w0,
+            bi_height: -h0,
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0,
+            bi_size_image: (w0 * h0 * 4) as u32,
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        },
+        bmi_colors: [0],
+    };
+    let mut bits1: *mut u8 = std::ptr::null_mut();
+    let bmp1 = unsafe { CreateDIBSection(mem, &bmi1, 0, &mut bits1, 0, 0) };
+    if bmp1 == 0 || bits1.is_null() {
+        unsafe {
+            let _ = SelectObject(mem, old_bmp);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(mem);
+            ReleaseDC(0, screen_dc);
+        }
+        return;
+    }
+    let row2 = w as usize * 4;
+    let out = unsafe { std::slice::from_raw_parts_mut(bits1, (w0 * h0 * 4) as usize) };
+    let surface = unsafe { std::slice::from_raw_parts(surface.as_ptr(), (w * h * 4) as usize) };
+    for y in 0..h0 as usize {
+        for x in 0..w0 as usize {
+            let si = y * 2 * row2 + x * 2 * 4;
+            let di = (y * w0 as usize + x) * 4;
+            for c in 0..4 {
+                out[di + c] = ((surface[si + c] as u32
+                    + surface[si + 4 + c] as u32
+                    + surface[si + row2 + c] as u32
+                    + surface[si + row2 + 4 + c] as u32)
+                    / 4) as u8;
+            }
+        }
+    }
+
+    // Title glyphs (white-on-black DIB, luminance as alpha) blended onto
+    // the translucent strip.
+    let (title_px, tw, th) = render_title_dib(&title);
+    let tx = PREVIEW_MARGIN;
+    let ty = PREVIEW_H - 6 - th;
+    for y in 0..th {
+        for x in 0..tw {
+            let si = (y as usize * tw as usize + x as usize) * 4;
+            let a = title_px[si + 3];
+            if a == 0 {
+                continue;
+            }
+            let px = tx + x;
+            let py = ty + y;
+            if px < 0 || px >= w0 || py < 0 || py >= h0 {
+                continue;
+            }
+            let di = (py as usize * w0 as usize + px as usize) * 4;
+            blend_pixel(
+                &mut out[di..di + 4],
+                title_px[si + 2],
+                title_px[si + 1],
+                title_px[si],
+                a,
+            );
+        }
+    }
+
+    unsafe {
+        let _ = SelectObject(mem, bmp1);
+    }
+    let pt_src = Point { x: 0, y: 0 };
+    let size = Point { x: w0, y: h0 };
+    let blend = BlendFunction {
+        blend_op: AC_SRC_OVER,
+        blend_flags: 0,
+        source_constant_alpha: 255,
+        alpha_format: AC_SRC_ALPHA,
+    };
+    let ulw = unsafe {
+        UpdateLayeredWindow(
+            frame,
+            screen_dc,
+            std::ptr::null(),
+            &size,
+            mem,
+            &pt_src,
+            0,
+            &blend,
+            ULW_ALPHA,
+        )
+    };
+    unsafe {
+        let _ = SelectObject(mem, old_bmp);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteObject(bmp1);
+        let _ = DeleteDC(mem);
+        ReleaseDC(0, screen_dc);
+    }
+    if ulw == 0 {
+        crate::blog("dock preview: frame ULW failed");
+    }
+}
+
+/// Show the preview: position frame + thumb, composite the card, register
+/// the live thumbnail. dock_cx is the screen x of the hovered icon.
+fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32) {
+    crate::blog(&format!("dock preview: show src={}", run.hwnd));
+    preview_ensure();
+    let frame = PREVIEW_FRAME_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
+    let thumb_win = PREVIEW_THUMB_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
+    if frame == 0 || thumb_win == 0 {
+        crate::blog("dock preview: windows missing");
+        return;
+    }
+    if let Ok(mut g) = PREVIEW_TITLE.lock() {
+        *g = Some(run.title.clone());
+    }
+    paint_preview_frame();
+    let (pw, _work_h) = crate::platform::physical_display_and_work_height();
+    let x = (dock_cx - PREVIEW_W / 2).clamp(4, pw - PREVIEW_W - 4);
+    // dock_top is passed in by the caller: the dwell handler already runs
+    // inside SHARED.lock(), and re-locking it here is a same-thread
+    // std::sync::Mutex re-entry — a permanent deadlock that froze the whole
+    // app on the first hover preview.
+    let y = dock_top + 12 - PREVIEW_H;
+    unsafe {
+        SetWindowPos(
+            frame,
+            0,
+            x,
+            y + 14,
+            PREVIEW_W,
+            PREVIEW_H,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        SetWindowPos(
+            thumb_win,
+            0,
+            x + PREVIEW_MARGIN,
+            y + PREVIEW_MARGIN + 14,
+            THUMB_W,
+            THUMB_H + THUMB_STRIP,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    unsafe {
+        // Title may have changed — repaint the strip.
+        InvalidateRect(thumb_win, std::ptr::null_mut(), 1);
+    }
+    unregister_thumbnail();
+    register_thumbnail(thumb_win, run.hwnd);
+    crate::blog("dock preview: settled at final position");
+}
+
+fn dock_preview_hide() {
+    unregister_thumbnail();
+    let frame = PREVIEW_FRAME_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
+    let thumb_win = PREVIEW_THUMB_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
+    unsafe {
+        if frame != 0 {
+            ShowWindow(frame, 0);
+        }
+        if thumb_win != 0 {
+            ShowWindow(thumb_win, 0);
+        }
+    }
+}
+/// Periodic config poll: reload items when the manager card changes them.
+pub fn native_poll_config() {
+    if !THREAD_ALIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    static LAST_SIG: Mutex<String> = Mutex::new(String::new());
+    let cfg = crate::dock::load();
+    let sig: String = format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        cfg.items
+            .iter()
+            .map(|i| i.path.clone())
+            .collect::<Vec<_>>()
+            .join("|"),
+        cfg.blocked.join("|"),
+        cfg.settings.align,
+        cfg.settings.icon_size,
+        cfg.settings.icon_spacing,
+        cfg.settings.corner_radius,
+        cfg.settings.y_offset,
+    );
+    let changed = LAST_SIG
+        .lock()
+        .map(|mut g| {
+            let changed = *g != sig;
+            *g = sig;
+            changed
+        })
+        .unwrap_or(false);
+    if changed {
+        if let Ok(mut g) = SHARED.lock() {
+            if let Some(sh) = g.as_mut() {
+                sh.items = load_native_items();
+                sh.icon_size = cfg.settings.icon_size;
+                sh.spacing = cfg.settings.icon_spacing;
+                sh.radius = cfg.settings.corner_radius;
+                sh.align = cfg.settings.align.clone();
+                sh.y_off = cfg.settings.y_offset;
+                sh.custom_x = cfg.settings.custom_x;
+                sh.width = compute_width(
+                    sh.icon_size,
+                    sh.spacing,
+                    sh.items.len(),
+                    sh.running.len(),
+                );
+                let wa = work_area();
+                sh.win_top = wa.bottom - sh.height - 4 - sh.y_off;
+                let dragging = DOCK_MOVE
+                    .lock()
+                    .map(|m| m.is_some())
+                    .unwrap_or(false);
+                if sh.hwnd != 0 && !dragging {
+                    unsafe {
+                        let x = align_x(&sh.align, &wa, sh.width, sh.custom_x);
+                        SetWindowPos(
+                            sh.hwnd,
+                            0,
+                            x,
+                            sh.win_top,
+                            sh.width,
+                            sh.height,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

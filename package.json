@@ -1,0 +1,23 @@
+{
+  "name": "nexdesk",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cross-platform wallpaper engine with weather simulation overlay, widgets, desktop boxes and dock",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run -w @nexdesk/app-ui dev",
+    "build": "npm run -w @nexdesk/app-ui build",
+    "tauri": "node scripts/tauri-cli.cjs",
+    "tauri:dev": "node scripts/tauri-cli.cjs dev",
+    "tauri:build": "node scripts/tauri-cli.cjs build",
+    "typecheck": "npm run -w @nexdesk/app-ui typecheck && npm run -w @nexdesk/shared typecheck"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "typescript": "^5.8.0"
+  }
+}

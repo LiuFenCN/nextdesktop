@@ -1,0 +1,33 @@
+[package]
+name = "nexdesk"
+version = "0.1.0"
+description = "NexDesk wallpaper engine — Phase 0 spike"
+authors = ["NexDesk"]
+edition = "2021"
+license = "SEE LICENSE IN LICENSE"
+
+[lib]
+name = "nexdesk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "protocol-asset", "image-png", "image-ico"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+
+[target.'cfg(windows)'.dependencies]
+# Desktop-layer uses raw user32 FFI in platform/windows.rs to avoid
+# windows-crate version conflicts with Tauri's transitive dependencies.
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

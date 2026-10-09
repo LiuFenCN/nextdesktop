@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Build artifacts
+src-tauri/target/
+src-tauri/target2/
+src-tauri/*.log
+src-tauri/*.err
+src-tauri/cargo-check.log
+src-tauri/cargo-vv.log
+src-tauri/hang.log
+src-tauri/paint_block.txt
+src-tauri/preview_block.txt
+src-tauri/nexdesk-build.*
+packages/app-ui/dist/
+
+# Compiled binaries
+*.exe
+*.pdb
+*.dll
+
+# User-generated config / data — these are per-machine and must NOT be committed
+nexdesk-config.json
+nexdesk-boxes.json
+nexdesk-zones.json
+nexdesk-dock.json
+nexdesk-boxes-shot.png
+nexdesk-rain-shot.png
+nexdesk-selftest.log
+nexdesk-thumbs/
+
+# Debug screenshots / captures
+*.png
+!src-tauri/icons/**/*.png
+corner-*.png
+dock-*.png
+wall-capture.png
+wall-cap-result.txt
+pv-fixed-zoom.png
+start-*.png
+diag-bar.png
+debug-bar-crop.png
+bottom-strip.png
+
+# OS / editor
+.DS_Store
+Thumbs.db
