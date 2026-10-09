@@ -3,10 +3,14 @@ setlocal
 REM Fast pre-commit validation: types, frontend bundle, Rust compile + clippy.
 REM   scripts\check.cmd            cargo check
 REM   scripts\check.cmd --clippy   cargo clippy instead of check
+REM   scripts\check.cmd --test     run the Rust unit tests (backend only)
 REM   scripts\check.cmd --backend  skip the frontend build (Rust only)
 
 set "RUST_CMD=check"
 if /i "%~1"=="--clippy" set "RUST_CMD=clippy"
+if /i "%~1"=="--test" set "RUST_CMD=test"
+if /i "%~1"=="--test" set "RUST_ARGS=test -p nexdesk --lib -- --test-threads=1"
+if not defined RUST_ARGS set "RUST_ARGS=%RUST_CMD% -p nexdesk --message-format short"
 
 pushd "%~dp0.."
 set "ROOT=%CD%"
@@ -21,7 +25,10 @@ if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%ROOT%\src-tauri\target"
 
 set "FAIL="
 
-if /i not "%~1"=="--backend" (
+if /i "%~1"=="--backend" set "SKIP_FE=1"
+if /i "%~1"=="--test" set "SKIP_FE=1"
+
+if not defined FAIL if not defined SKIP_FE (
   echo ==== typecheck ====
   call npm run typecheck || set "FAIL=typecheck"
   if not defined FAIL (
@@ -35,7 +42,7 @@ if not defined FAIL (
   cd /d "%ROOT%\src-tauri"
   call "%~dp0msvc-env.cmd" || set "FAIL=msvc env"
   if not defined FAIL (
-    "%CARGO_CMD%" %RUST_CMD% -p nexdesk --message-format short || set "FAIL=rust %RUST_CMD%"
+    "%CARGO_CMD%" %RUST_ARGS% || set "FAIL=rust %RUST_CMD%"
   )
 )
 

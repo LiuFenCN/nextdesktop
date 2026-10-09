@@ -313,6 +313,29 @@ pub fn raise_taskbar() {
     }
 }
 
+/// Is `pid` still running? Distinguishes a crashed previous instance (repair
+/// the desktop) from one that is still alive (never take the desktop away
+/// from it). A process we cannot open counts as gone.
+pub fn pid_alive(pid: u32) -> bool {
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(h: isize) -> i32;
+        fn GetExitCodeProcess(h: isize, code: *mut u32) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code);
+        CloseHandle(h);
+        ok != 0 && code == STILL_ACTIVE
+    }
+}
+
 /// Current OS wallpaper path (HKCU\Control Panel\Desktop\WallPaper).
 pub fn current_wallpaper_path() -> Option<String> {
     #[repr(C)]

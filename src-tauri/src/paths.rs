@@ -74,6 +74,11 @@ pub fn dock_path() -> PathBuf {
     root().join("nexdesk-dock.json")
 }
 
+/// Launch marker for dirty-exit detection (see `config::write_run_marker`).
+pub fn run_marker_path() -> PathBuf {
+    root().join("nexdesk-run.json")
+}
+
 pub fn thumb_dir() -> PathBuf {
     root().join("nexdesk-thumbs")
 }

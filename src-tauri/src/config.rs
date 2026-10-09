@@ -163,6 +163,10 @@ pub struct AppConfig {
     /// Taskbar accent picked in the panel. Re-applied at launch; exit still
     /// restores the stock taskbar, so this is intent, not current state.
     pub taskbar_accent: String,
+    /// NexDesk hid the *system* taskbar (dock on / autohide toggle). Only
+    /// undo what we actually did when restoring — the user's own auto-hide
+    /// choice must survive an exit. Persisted, so a crash still restores it.
+    pub taskbar_autohide_forced: bool,
 }
 
 impl Default for AppConfig {
@@ -188,6 +192,7 @@ impl Default for AppConfig {
             original_wallpaper: String::new(),
             fx: crate::fx::FxConfigDto::default(),
             taskbar_accent: "off".into(),
+            taskbar_autohide_forced: false,
         }
     }
 }
@@ -227,6 +232,45 @@ pub fn save(cfg: &AppConfig) -> Result<(), String> {
         e.to_string()
     })?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Run marker — dirty-exit detection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunMarker {
+    pub pid: u32,
+    /// Launch time in ms since UNIX_EPOCH; only used for the log line.
+    pub started_ms: u64,
+}
+
+/// Written at launch, deleted on clean exit. A leftover whose pid is gone
+/// means the last run died before it could restore the desktop (crash, Task
+/// Manager kill, logoff) — so the next launch repairs before taking over.
+pub fn write_run_marker() {
+    let _ = crate::paths::ensure_dir();
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let m = RunMarker {
+        pid: std::process::id(),
+        started_ms: ms,
+    };
+    let _ = std::fs::write(
+        crate::paths::run_marker_path(),
+        serde_json::to_string(&m).unwrap_or_default(),
+    );
+}
+
+pub fn read_run_marker() -> Option<RunMarker> {
+    let s = std::fs::read_to_string(crate::paths::run_marker_path()).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+pub fn clear_run_marker() {
+    let _ = std::fs::remove_file(crate::paths::run_marker_path());
 }
 
 pub fn scan_dir(dir: &str, kind: &str) -> Vec<SequenceItem> {
@@ -455,6 +499,17 @@ pub fn delete_to_recycle(path: &str) -> Result<String, String> {
     Ok("已处理".into())
 }
 
+/// Remember that *we* hid the system taskbar, so the restore undoes exactly
+/// our change instead of also clearing the user's own auto-hide setting.
+pub fn set_autohide_forced(on: bool) {
+    let mut cfg = load();
+    if cfg.taskbar_autohide_forced == on {
+        return;
+    }
+    cfg.taskbar_autohide_forced = on;
+    let _ = save(&cfg);
+}
+
 pub fn set_switch_interval(sec: u32) -> Result<AppConfig, String> {
     let mut cfg = load();
     cfg.switch_interval_sec = sec;
@@ -514,4 +569,85 @@ pub fn set_hw_accel(enabled: bool) -> Result<(), String> {
     let mut cfg = load();
     cfg.hw_accel = enabled;
     save(&cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All persistence under test goes to a throwaway data root, never the
+    /// user's real `%APPDATA%\com.nexdesk.app` files. Under `target/` because
+    /// that is the one writable location every machine has.
+    fn sandbox_root() -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("nexdesk-test");
+        std::fs::create_dir_all(&dir).expect("create test data root");
+        crate::paths::init(Some(dir.clone()));
+        dir
+    }
+
+    #[test]
+    fn run_marker_drives_the_startup_repair_decision() {
+        let _dir = sandbox_root();
+        let marker = crate::paths::run_marker_path();
+
+        clear_run_marker();
+        assert!(read_run_marker().is_none(), "absent marker = clean exit, nothing to repair");
+
+        write_run_marker();
+        let m = read_run_marker().expect("marker written at launch must read back");
+        assert_eq!(m.pid, std::process::id());
+        #[cfg(windows)]
+        assert!(
+            crate::platform::pid_alive(m.pid),
+            "a live pid must never trigger repair — it would strip a running instance's desktop"
+        );
+
+        let gone = RunMarker {
+            pid: 0x7FFF_FFFF,
+            started_ms: 1,
+        };
+        std::fs::write(&marker, serde_json::to_string(&gone).unwrap()).unwrap();
+        let m = read_run_marker().expect("leftover marker must read back");
+        assert_eq!(m.started_ms, 1);
+        #[cfg(windows)]
+        assert!(
+            !crate::platform::pid_alive(m.pid),
+            "a dead pid is exactly what startup repair keys on"
+        );
+
+        std::fs::write(&marker, "{ not json").unwrap();
+        assert!(
+            read_run_marker().is_none(),
+            "a corrupt marker must mean no-repair, not a panic"
+        );
+
+        clear_run_marker();
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn old_configs_still_load_with_new_fields_defaulted() {
+        let _dir = sandbox_root();
+        std::fs::write(
+            crate::paths::config_path(),
+            r#"{"imageDir":"C:/pics","sequence":[],"switchIntervalSec":300}"#,
+        )
+        .unwrap();
+        let cfg = load();
+        assert_eq!(cfg.switch_interval_sec, 300);
+        assert!(
+            !cfg.taskbar_autohide_forced,
+            "a config written before the auto-hide flag existed must not claim we hid the taskbar"
+        );
+
+        save(&cfg).unwrap();
+        let on_disk = std::fs::read_to_string(crate::paths::config_path()).unwrap();
+        assert!(
+            on_disk.contains("taskbarAutohideForced"),
+            "new fields must be persisted, not just defaulted: {on_disk}"
+        );
+        assert!(!load().taskbar_autohide_forced);
+    }
 }

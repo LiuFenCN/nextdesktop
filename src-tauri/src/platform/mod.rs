@@ -27,9 +27,15 @@ pub use windows::set_system_wallpaper;
 pub use windows::weather_occluders_debug;
 #[cfg(windows)]
 pub use windows::{
-    current_wallpaper_path, raise_taskbar, set_wallpaper_viewport, taskbar_accent_set,
+    current_wallpaper_path, pid_alive, raise_taskbar, set_wallpaper_viewport, taskbar_accent_set,
     taskbar_autohide_set, wallpaper_rect_debug,
 };
+/// Non-Windows has no foreign-process probe, so a leftover run marker is
+/// always treated as a dirty exit — the restore steps are no-ops there.
+#[cfg(not(windows))]
+pub fn pid_alive(_pid: u32) -> bool {
+    false
+}
 pub use boxes_layer::{is_enabled, notify_cursor_moved, set_enabled, set_override, set_rects, start, HitRect};
 #[cfg(windows)]
 pub use display_watch::start as start_display_watch;

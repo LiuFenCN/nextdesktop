@@ -604,6 +604,7 @@ fn dock_set_enabled(enabled: bool) -> Result<String, String> {
     let msg = dock_native::native_set_enabled(enabled)?;
     // Dock replaces the taskbar: tuck the system bar away automatically.
     let autohide = platform::taskbar_autohide_set(enabled);
+    config::set_autohide_forced(enabled);
     Ok(match autohide {
         Ok(()) => format!("{msg}(系统任务栏已{})", if enabled { "自动隐藏" } else { "恢复" }),
         Err(e) => format!("{msg}(系统任务栏自动隐藏失败:{e})"),
@@ -716,6 +717,7 @@ fn dock_set_settings(
     };
     dock::set_settings(settings.clone())?;
     let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
+    config::set_autohide_forced(settings.autohide_taskbar);
     dock_native::native_request_config_reload();
     Ok(())
 }
@@ -1566,6 +1568,23 @@ pub fn run() {
                 crate::blog(&format!("PANIC: {}", info));
             }));
             platform::cleanup_temp_wallpapers();
+            // Dirty-exit repair: the marker is written now and deleted on
+            // RunEvent::Exit. A leftover whose pid is gone means the last
+            // process died without restoring the desktop — icons hidden,
+            // taskbar tucked, our wallpaper left as the system wallpaper.
+            // A live pid means a second copy is running, so leave it alone.
+            if let Some(prev) = config::read_run_marker() {
+                if platform::pid_alive(prev.pid) {
+                    blog(&format!(
+                        "startup: run marker from live pid {} — skipping repair",
+                        prev.pid
+                    ));
+                } else {
+                    blog(&format!("startup: dirty exit from pid {} — repairing", prev.pid));
+                    restore_system_state("dirty exit");
+                }
+            }
+            config::write_run_marker();
             // FX + taskbar choices live in the config file (they used to be
             // localStorage-only, which the wallpaper webview and a restart
             // could not both see). Load them before any surface starts.
@@ -1602,6 +1621,7 @@ pub fn run() {
                 blog("dock restored (native)");
                 if dock::load().settings.autohide_taskbar {
                     let _ = platform::taskbar_autohide_set(true);
+                    config::set_autohide_forced(true);
                 }
             } else {
                 blog("dock disabled — skip restore");
@@ -1631,17 +1651,35 @@ pub fn run() {
                     state.compositor.lock().unwrap().stop();
                 }
                 platform::detach_desktop(app_handle, &state);
-                // Restore the desktop to its pre-NexDesk state.
-                let cfg = config::load();
-                #[cfg(windows)]
-                if !cfg.original_wallpaper.is_empty() {
-                    let _ = platform::set_system_wallpaper(&cfg.original_wallpaper);
-                }
-                desktop_shell::set_desktop_icons_hidden(false);
-                let _ = platform::taskbar_accent_set("off");
-                let _ = platform::raise_taskbar();
+                restore_system_state("exit");
+                config::clear_run_marker();
             }
         });
+}
+
+/// Put the desktop back the way it was before NexDesk touched it: original
+/// wallpaper, desktop icons visible, stock taskbar, taskbar un-tucked.
+///
+/// Every step is idempotent, because this runs twice in the life of the app:
+/// on clean exit, and at the next launch when the run marker says the previous
+/// process died before it could restore (crash, Task Manager kill, logoff).
+fn restore_system_state(reason: &str) {
+    let mut cfg = config::load();
+    #[cfg(windows)]
+    if !cfg.original_wallpaper.is_empty() {
+        let _ = platform::set_system_wallpaper(&cfg.original_wallpaper);
+    }
+    desktop_shell::set_desktop_icons_hidden(false);
+    let _ = platform::taskbar_accent_set("off");
+    let _ = platform::raise_taskbar();
+    // Only undo the auto-hide *we* forced — if the user had their own taskbar
+    // set to auto-hide, that choice must survive NexDesk.
+    if cfg.taskbar_autohide_forced {
+        let _ = platform::taskbar_autohide_set(false);
+        cfg.taskbar_autohide_forced = false;
+        let _ = config::save(&cfg);
+    }
+    blog(&format!("restore: desktop state reset ({reason})"));
 }
 
 /// Re-enable the interactive boxes layer if it was on last session.
@@ -1854,6 +1892,42 @@ fn selftest() {
             Ok(c) => format!("ok (schedule={:?})", c.fx.schedule_start),
             Err(e) => format!("FAILED {e}"),
         }
+    );
+    // Run marker (dirty-exit detection). Read-only: writing it here would
+    // leave a stale marker and make the next launch "repair" the desktop of a
+    // running instance.
+    let marker = config::read_run_marker();
+    let _ = writeln!(
+        out,
+        "run marker: {}",
+        match &marker {
+            None => "none (last exit was clean, or never written)".into(),
+            Some(m) => format!(
+                "pid={} alive={} started_ms={}",
+                m.pid,
+                platform::pid_alive(m.pid),
+                m.started_ms
+            ),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "autohide forced by us: {} (exit will {})",
+        cfg.taskbar_autohide_forced,
+        if cfg.taskbar_autohide_forced {
+            "undo it"
+        } else {
+            "leave the taskbar alone"
+        }
+    );
+    // The repair decision hinges on this probe: our own pid must read alive,
+    // a pid nobody owns must read dead. Getting it wrong would either leave
+    // the desktop hijacked after a crash or strip a running second instance.
+    let _ = writeln!(
+        out,
+        "pid_alive: self={} bogus(0x7FFFFFFF)={} (expect true,false)",
+        platform::pid_alive(std::process::id()),
+        platform::pid_alive(0x7FFF_FFFF)
     );
     // Partial saves (weather preset only) must not clear the schedule.
     let mut stored = fx::FxConfigDto::default();
