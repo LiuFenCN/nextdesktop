@@ -22,6 +22,30 @@ pub struct WallpaperState {
     pub current: WallpaperPayloadDto,
 }
 
+/// Playback intent for a video wallpaper. Lives in Rust, not in the engine's
+/// DOM, so the panel, a webview reload and a wallpaper switch all agree — and
+/// so the engine can fetch it once at startup instead of being polled.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCtrl {
+    pub playing: bool,
+    pub muted: bool,
+    /// 0..=100, integer so a slider drag never drifts through JSON round trips.
+    pub volume: u32,
+}
+
+impl Default for VideoCtrl {
+    fn default() -> Self {
+        // Matches the hardcoded element the engine used to render: autoplay,
+        // silent. Unmuting has to be an explicit choice.
+        Self {
+            playing: true,
+            muted: true,
+            volume: 100,
+        }
+    }
+}
+
 fn normalize_fs_path(raw: &str) -> Result<String, String> {
     let p = raw.trim();
     if p.is_empty() {
@@ -101,6 +125,16 @@ pub fn apply(
     // stale first wallpaper (the "residual seam" users saw).
     if kind == "image" {
         let _ = crate::platform::set_system_wallpaper(&path);
+    }
+    if kind == "video" {
+        // A new clip starts from the default intent — a pause or mute left over
+        // from the previous clip must not silently apply to this one.
+        let fresh = VideoCtrl::default();
+        {
+            let mut guard = state.video.lock().unwrap();
+            *guard = fresh.clone();
+        }
+        crate::emit_video(app, &fresh);
     }
     crate::emit_wallpaper(app, &value);
     crate::platform::show_engine_wallpaper(app, state)?;

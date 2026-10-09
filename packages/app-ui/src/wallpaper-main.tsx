@@ -53,12 +53,24 @@ function WallpaperView() {
   const [layerEnabled, setLayerEnabled] = useState(false);
   const fxConfigRef = useRef<FxConfig>(DEFAULT_FX_CONFIG);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [videoCtrl, setVideoCtrl] = useState({
+    playing: true,
+    muted: true,
+    volume: 100,
+  });
+  const [videoFrozen, setVideoFrozen] = useState(false);
 
   const mediaSrc = useMemo(() => toDisplaySrc(payload.path), [payload.path]);
 
   useEffect(() => {
     void invoke<WallpaperPayload>("wallpaper_current")
       .then(setPayload)
+      .catch(() => undefined);
+    void invoke<{ playing: boolean; muted: boolean; volume: number }>(
+      "wallpaper_video_get",
+    )
+      .then(setVideoCtrl)
       .catch(() => undefined);
     void invoke<FxConfig>("fx_get_config")
       .then((c) => {
@@ -88,13 +100,38 @@ function WallpaperView() {
     const unBoxes = listen<{ layerEnabled?: boolean }>("boxes://state", (e) => {
       setLayerEnabled(e.payload.layerEnabled === true);
     });
+    const unVideo = listen<{ playing: boolean; muted: boolean; volume: number }>(
+      "wallpaper://video",
+      (e) => setVideoCtrl(e.payload),
+    );
+    const unSuspend = listen<{ suspended: boolean }>("panel://suspend", (e) =>
+      setVideoFrozen(e.payload?.suspended === true),
+    );
 
     return () => {
       void unWp.then((f) => f());
       void unFx.then((f) => f());
       void unBoxes.then((f) => f());
+      void unVideo.then((f) => f());
+      void unSuspend.then((f) => f());
     };
   }, []);
+
+  // Playback is driven from Rust so the panel, a reload of this webview and a
+  // wallpaper switch all agree. `videoFrozen` is the auto-suspend signal: a
+  // decoding video costs the most power of anything here, and pausing it must
+  // not overwrite the user's own pause choice.
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || payload.kind !== "video") return;
+    el.muted = videoCtrl.muted;
+    el.volume = Math.min(1, Math.max(0, videoCtrl.volume / 100));
+    if (videoCtrl.playing && !videoFrozen) {
+      void el.play().catch(() => undefined);
+    } else {
+      el.pause();
+    }
+  }, [payload.kind, payload.path, videoCtrl, videoFrozen]);
 
   // Sample wallpaper luminance — boxes flip to light glass on bright images.
   useEffect(() => {
@@ -229,6 +266,7 @@ function WallpaperView() {
         />
       ) : payload.kind === "video" && mediaSrc ? (
         <video
+          ref={videoRef}
           src={mediaSrc}
           autoPlay
           loop

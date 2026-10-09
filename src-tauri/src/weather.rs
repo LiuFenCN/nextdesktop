@@ -29,6 +29,41 @@ pub struct WeatherSnapshotDto {
     pub fetched_at: String,
 }
 
+/// Short Chinese condition text for the dock gadget. Kept to three characters
+/// so the column never overflows its fixed width.
+pub fn condition_zh(code: i32) -> &'static str {
+    match code {
+        0 => "晴",
+        1 => "多云",
+        2 => "多云",
+        3 => "阴",
+        45 | 48 => "雾",
+        51 | 53 | 55 => "毛毛雨",
+        56 | 57 => "冻毛雨",
+        61 => "小雨",
+        63 => "中雨",
+        65 => "大雨",
+        66 | 67 => "冻雨",
+        71 => "小雪",
+        73 | 75 => "中雪",
+        77 => "雪粒",
+        80 | 81 => "阵雨",
+        82 => "强阵雨",
+        85 | 86 => "阵雪",
+        95 => "雷雨",
+        96 | 99 => "雷暴",
+        _ => "多云",
+    }
+}
+
+/// Big line of the dock gadget. Rounding -0.4 would print `-0°`, so normalise
+/// the negative zero away before it reaches the label.
+pub fn gadget_temp(temperature_c: f64) -> String {
+    let rounded = temperature_c.round();
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    format!("{rounded}°")
+}
+
 fn fx_from_wmo(code: i32) -> &'static str {
     match code {
         0 | 1 => "clear",

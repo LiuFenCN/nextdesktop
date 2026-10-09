@@ -57,6 +57,10 @@ pub struct DockSettings {
     pub clock_seconds: bool,
     /// Second line with the date under the time.
     pub clock_date: bool,
+    /// Weather column left of the clock (temperature + condition). Needs the
+    /// system area, and opt-in: enabling it makes the app talk to Open-Meteo
+    /// on a machine that may never have asked for weather.
+    pub show_weather: bool,
 }
 
 impl Default for DockSettings {
@@ -73,6 +77,7 @@ impl Default for DockSettings {
             show_clock: true,
             clock_seconds: false,
             clock_date: true,
+            show_weather: false,
         }
     }
 }
@@ -200,6 +205,7 @@ pub fn set_clock_flags(
     show: Option<bool>,
     seconds: Option<bool>,
     date: Option<bool>,
+    weather: Option<bool>,
 ) -> Result<(), String> {
     let mut cfg = load();
     if let Some(v) = show {
@@ -211,7 +217,21 @@ pub fn set_clock_flags(
     if let Some(v) = date {
         cfg.settings.clock_date = v;
     }
-    save(&cfg)
+    if let Some(v) = weather {
+        cfg.settings.show_weather = v;
+    }
+    save(&cfg)?;
+    // Turning the column on from *this* command's point of view should show a
+    // reading now, not on the refresher loop's next 10-minute round. Both the
+    // panel and the dock's own right-click menu arrive here.
+    if weather == Some(true) {
+        if let Some(app) = crate::platform::current_app() {
+            tauri::async_runtime::spawn(async move {
+                let _ = crate::refresh_gadget_weather(&app).await;
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn dock_json() -> Value {

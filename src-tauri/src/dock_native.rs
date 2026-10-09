@@ -284,6 +284,14 @@ struct SharedDock {
     date_mask: Option<(Vec<u8>, i32, i32)>,
     /// `Some((percent, on_ac))` only on a machine with a battery.
     battery: Option<(u8, bool)>,
+    /// Weather column, pushed in by the refresh task via [`native_set_weather`]
+    /// as `(temperature, condition, when)`; the masks follow the same rule as
+    /// the clock — rendered once a second by `refresh_clock_text`, never in the
+    /// paint path.
+    show_weather: bool,
+    weather: Option<(String, String, std::time::Instant)>,
+    weather_temp_mask: Option<(Vec<u8>, i32, i32)>,
+    weather_cond_mask: Option<(Vec<u8>, i32, i32)>,
 }
 
 static SHARED: Mutex<Option<SharedDock>> = Mutex::new(None);
@@ -458,6 +466,8 @@ const START_W: i32 = 52;
 /// Clock/battery system area at the right end of the capsule (design px at
 /// 100% scale). Fixed width so plugging in a charger never resizes the dock.
 const SYS_W: i32 = 118;
+/// Extra system-area width for the weather column (design px at 100% scale).
+const WEATHER_W: i32 = 58;
 
 // Context-menu command ids (returned by TrackPopupMenu with TPM_RETURNCMD).
 const MENU_PIN_REMOVE: u32 = 101;
@@ -479,6 +489,7 @@ const MENU_SYS_HIDE: u32 = 120;
 const MENU_SYS_SECONDS: u32 = 121;
 const MENU_SYS_DATE: u32 = 122;
 const MENU_SYS_TIMEDATE: u32 = 123;
+const MENU_SYS_WEATHER: u32 = 124;
 
 /// Context menu payload (segment + index) for WM_COMMAND, set right before
 /// TrackPopupMenu and consumed in handle_menu_command.
@@ -503,6 +514,7 @@ fn compute_width(
     runs: usize,
     scale: f32,
     sys_area: bool,
+    weather: bool,
 ) -> i32 {
     let run_w = if runs == 0 {
         0
@@ -510,7 +522,7 @@ fn compute_width(
         dpix(SEP_W, scale) + runs as i32 * (icon_size * 2 / 3 + spacing)
     };
     let sys_w = if sys_area {
-        dpix(SEP_W + SYS_W, scale)
+        dpix(SEP_W + SYS_W + if weather { WEATHER_W } else { 0 }, scale)
     } else {
         0
     };
@@ -552,6 +564,7 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
     sh.show_clock = st.show_clock;
     sh.clock_seconds = st.clock_seconds;
     sh.clock_date = st.clock_date;
+    sh.show_weather = st.show_weather;
     sh.width = compute_width(
         sh.icon_size,
         sh.spacing,
@@ -559,6 +572,7 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
         sh.running.len(),
         scale,
         sh.show_clock,
+        sh.show_weather,
     );
     // The masks are sized in this display's px, so a DPI change invalidates
     // them along with the layout.
@@ -646,8 +660,9 @@ fn sys_span(shared: &SharedDock) -> Option<(i32, i32)> {
     if !shared.show_clock {
         return None;
     }
+    let w = SYS_W + if shared.show_weather { WEATHER_W } else { 0 };
     let x1 = shared.width - dpix(14, shared.scale);
-    Some((x1 - dpix(SYS_W, shared.scale), x1))
+    Some((x1 - dpix(w, shared.scale), x1))
 }
 
 fn hit_test(shared: &SharedDock, x: i32) -> Option<(Segment, usize)> {
@@ -1016,6 +1031,30 @@ fn refresh_clock_text(sh: &mut SharedDock) {
     if b != sh.battery {
         sh.battery = b;
     }
+    // Weather strings arrive from the refresh task on another thread; glyph
+    // rendering stays here so the paint path never touches GDI. A reading
+    // older than this predates the next API refresh even on a healthy
+    // network, so drop it instead of pinning a stale temperature to the bar.
+    if sh.show_weather {
+        let fresh = sh
+            .weather
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(6 * 3600))
+            .cloned();
+        match fresh {
+            Some((temp, cond, _)) => {
+                sh.weather_temp_mask = text_mask(&temp, dpix(15, sh.scale) * 2);
+                sh.weather_cond_mask = text_mask(&cond, dpix(10, sh.scale) * 2);
+            }
+            None => {
+                sh.weather_temp_mask = None;
+                sh.weather_cond_mask = None;
+            }
+        }
+    } else {
+        sh.weather_temp_mask = None;
+        sh.weather_cond_mask = None;
+    }
 }
 
 /// Paint the clock / date / battery block into the supersampled canvas.
@@ -1115,6 +1154,29 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
     }
     if let Some((cov, tw, th)) = &sh.date_mask {
         blend_mask(surface, dw, dh, cov, *tw, *th, text_right - tw, y, 196, 208, 226, 220);
+    }
+
+    // Weather column: temperature big, condition small — the same two-line
+    // rhythm as the clock, but left-aligned at the start of the system area so
+    // the two columns can't collide (SYS_W + WEATHER_W is their combined
+    // budget and each label is short enough to stay inside its half).
+    if sh.show_weather {
+        let wx = sx0 * 2 + u(10);
+        let wh = match (&sh.weather_temp_mask, &sh.weather_cond_mask) {
+            (Some((_, _, th)), Some((_, _, dh2))) => *th + gap + *dh2,
+            (Some((_, _, th)), None) => *th,
+            _ => 0,
+        };
+        if wh > 0 {
+            let mut wy = cap_y + (cap_h - wh) / 2;
+            if let Some((cov, tw, th)) = &sh.weather_temp_mask {
+                blend_mask(surface, dw, dh, cov, *tw, *th, wx, wy, 255, 216, 132, 245);
+                wy += th + gap;
+            }
+            if let Some((cov, tw, th)) = &sh.weather_cond_mask {
+                blend_mask(surface, dw, dh, cov, *tw, *th, wx, wy, 196, 208, 226, 220);
+            }
+        }
     }
 
     // Hairline separating the system area from the icons.
@@ -1890,12 +1952,17 @@ fn menu_append(menu: isize, flags: u32, id: u32, text: &str) {
 
 /// Show the context menu for a right-click at client (x, y).
 fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
-    let (hit, secs_on, date_on) = {
+    let (hit, secs_on, date_on, weather_on) = {
         let Ok(g) = SHARED.lock() else {
             return;
         };
         let sh = g.as_ref().unwrap();
-        (hit_test(sh, x), sh.clock_seconds, sh.clock_date)
+        (
+            hit_test(sh, x),
+            sh.clock_seconds,
+            sh.clock_date,
+            sh.show_weather,
+        )
     };
     let menu = unsafe { CreatePopupMenu() };
     if menu == 0 {
@@ -1953,6 +2020,16 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 },
                 MENU_SYS_DATE,
                 "显示日期",
+            );
+            menu_append(
+                menu,
+                if weather_on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                MENU_SYS_WEATHER,
+                "显示天气",
             );
             menu_append(menu, MF_SEPARATOR, 0, "");
             menu_append(menu, MF_STRING, MENU_SYS_TIMEDATE, "时间和日期设置…");
@@ -2103,12 +2180,18 @@ fn handle_menu_command(id: u32) {
             let st = crate::dock::load().settings;
             let seconds = (id == MENU_SYS_SECONDS).then_some(!st.clock_seconds);
             let date = (id == MENU_SYS_DATE).then_some(!st.clock_date);
-            if crate::dock::set_clock_flags(None, seconds, date).is_ok() {
+            if crate::dock::set_clock_flags(None, seconds, date, None).is_ok() {
+                dock_reload_config();
+            }
+        }
+        MENU_SYS_WEATHER => {
+            let on = !crate::dock::load().settings.show_weather;
+            if crate::dock::set_clock_flags(None, None, None, Some(on)).is_ok() {
                 dock_reload_config();
             }
         }
         MENU_SYS_HIDE => {
-            if crate::dock::set_clock_flags(Some(false), None, None).is_ok() {
+            if crate::dock::set_clock_flags(Some(false), None, None, None).is_ok() {
                 dock_reload_config();
             }
         }
@@ -2154,6 +2237,7 @@ fn dock_thread(on: bool) {
         running.len(),
         scale,
         st.show_clock,
+        st.show_weather,
     );
     let height = dpix(DOCK_H, scale);
     let wa = work_area_of(0);
@@ -2194,6 +2278,10 @@ fn dock_thread(on: bool) {
             clock_mask: None,
             date_mask: None,
             battery: None,
+            show_weather: st.show_weather,
+            weather: None,
+            weather_temp_mask: None,
+            weather_cond_mask: None,
         });
     }
     // Prime the system area so the very first frame already shows a clock
@@ -2501,6 +2589,7 @@ fn dock_thread(on: bool) {
                                 sh.running.len(),
                                 sh.scale,
                                 sh.show_clock,
+                                sh.show_weather,
                             );
                             dock_reposition(sh);
                         }
@@ -3601,5 +3690,18 @@ pub fn native_request_config_reload() {
     }
     unsafe {
         let _ = PostMessageW(hwnd, WM_APP_RELOAD, 0, 0);
+    }
+}
+
+/// Push the latest weather reading into the dock's system area. Called from
+/// the refresh task on a Tauri worker thread, so it only touches SHARED — the
+/// frame pump picks the strings up on its next second and renders the glyphs
+/// itself. The arrival time is the stamp used for staleness, so a network that
+/// died hours ago leaves the column empty rather than a frozen temperature.
+pub fn native_set_weather(temperature: String, condition: String) {
+    if let Ok(mut g) = SHARED.lock() {
+        if let Some(sh) = g.as_mut() {
+            sh.weather = Some((temperature, condition, std::time::Instant::now()));
+        }
     }
 }

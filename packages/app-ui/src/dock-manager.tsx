@@ -36,6 +36,7 @@ type DockSettings = {
   showClock?: boolean;
   clockSeconds?: boolean;
   clockDate?: boolean;
+  showWeather?: boolean;
 };
 
 type DisplayInfo = {
@@ -50,7 +51,7 @@ type DisplayInfo = {
 
 // Clock-area flags, saved through their own command so a slider save never
 // resurrects a hidden clock.
-type ClockKey = "showClock" | "clockSeconds" | "clockDate";
+type ClockKey = "showClock" | "clockSeconds" | "clockDate" | "showWeather";
 
 export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
   const [enabled, setEnabled] = useState(false);
@@ -67,6 +68,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     showClock: true,
     clockSeconds: false,
     clockDate: true,
+    showWeather: false,
   });
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
 
@@ -132,6 +134,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
         if (key === "showClock") next.showClock = value;
         if (key === "clockSeconds") next.clockSeconds = value;
         if (key === "clockDate") next.clockDate = value;
+        if (key === "showWeather") next.showWeather = value;
         return next;
       });
       try {
@@ -140,6 +143,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           show: key === "showClock" ? value : null,
           seconds: key === "clockSeconds" ? value : null,
           date: key === "clockDate" ? value : null,
+          weather: key === "showWeather" ? value : null,
         });
       } catch (e) {
         onLog(String(e));
@@ -410,15 +414,16 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           </label>
         ))}
 
-        {/* 时钟与电量(Dock 右端) */}
+        {/* 时钟 / 电量 / 天气(Dock 右端系统区域) */}
         <div style={{ fontSize: 12, opacity: 0.7, margin: "14px 0 2px" }}>
-          时钟与电量
+          时钟 · 电量 · 天气
         </div>
         {(
           [
             ["showClock", "在 Dock 右端显示时钟", false],
             ["clockSeconds", "显示秒", true],
             ["clockDate", "显示日期", true],
+            ["showWeather", "显示天气(每 10 分钟取一次)", true],
           ] as const
         ).map(([key, label, needsClock]) => (
           <label
@@ -442,6 +447,11 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
             {label}
           </label>
         ))}
+        {settings.showWeather === true && (
+          <div style={{ fontSize: 11, opacity: 0.55, margin: "2px 0 0 20px" }}>
+            城市在「天气」页设置;取不到数据时该列会自动留空。
+          </div>
+        )}
       </div>
 
       {/* 屏蔽管理 */}

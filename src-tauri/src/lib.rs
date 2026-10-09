@@ -22,6 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 pub struct AppState {
     pub spike: Mutex<platform::SpikeState>,
     pub wallpaper: Mutex<wallpaper::WallpaperState>,
+    pub video: Mutex<wallpaper::VideoCtrl>,
     pub fx: Mutex<fx::FxState>,
     pub weather: Mutex<Option<weather::WeatherSnapshotDto>>,
     #[cfg(windows)]
@@ -54,6 +55,10 @@ fn emit_fx(app: &AppHandle, config: &serde_json::Value) {
 
 fn emit_wallpaper(app: &AppHandle, payload: &serde_json::Value) {
     let _ = app.emit("wallpaper://changed", payload.clone());
+}
+
+fn emit_video(app: &AppHandle, ctrl: &wallpaper::VideoCtrl) {
+    let _ = app.emit("wallpaper://video", ctrl.clone());
 }
 
 fn emit_boxes(app: &AppHandle) {
@@ -215,6 +220,39 @@ async fn wallpaper_apply(
     Ok(payload)
 }
 
+/// Video wallpaper playback state, as the engine and the panel both see it.
+#[tauri::command]
+fn wallpaper_video_get(state: State<'_, AppState>) -> wallpaper::VideoCtrl {
+    state.video.lock().unwrap().clone()
+}
+
+/// `None` = leave as-is, so a panel that only has a play button cannot reset
+/// the volume the user set from the other one.
+#[tauri::command]
+fn wallpaper_video_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    playing: Option<bool>,
+    muted: Option<bool>,
+    volume: Option<u32>,
+) -> wallpaper::VideoCtrl {
+    let ctrl = {
+        let mut guard = state.video.lock().unwrap();
+        if let Some(v) = playing {
+            guard.playing = v;
+        }
+        if let Some(v) = muted {
+            guard.muted = v;
+        }
+        if let Some(v) = volume {
+            guard.volume = v.min(100);
+        }
+        guard.clone()
+    };
+    emit_video(&app, &ctrl);
+    ctrl
+}
+
 #[tauri::command]
 fn wallpaper_current(state: State<'_, AppState>) -> serde_json::Value {
     let wp = state.wallpaper.lock().unwrap();
@@ -364,6 +402,13 @@ async fn weather_fetch(
     fx_config.paused = false;
     fx_set_config(app, state, fx_config).await?;
     Ok(snapshot)
+}
+
+/// The reading the background refresher last parked in memory — no network.
+/// Lets the panel show what the dock is displaying instead of re-fetching.
+#[tauri::command]
+fn weather_last(state: State<'_, AppState>) -> Option<weather::WeatherSnapshotDto> {
+    state.weather.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -717,6 +762,7 @@ fn dock_set_settings(
         show_clock: current.show_clock,
         clock_seconds: current.clock_seconds,
         clock_date: current.clock_date,
+        show_weather: current.show_weather,
     };
     dock::set_settings(settings.clone())?;
     let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
@@ -730,11 +776,12 @@ fn dock_set_clock_flags(
     show: Option<bool>,
     seconds: Option<bool>,
     date: Option<bool>,
+    weather: Option<bool>,
 ) -> Result<(), String> {
     // `None` = leave as-is, so the clock menu toggles one flag at a time and
     // the settings card can bring the whole area back after a right-click hid
     // it.
-    dock::set_clock_flags(show, seconds, date)?;
+    dock::set_clock_flags(show, seconds, date, weather)?;
     dock_native::native_request_config_reload();
     Ok(())
 }
@@ -1265,6 +1312,56 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
         .ok();
 }
 
+/// Dock weather gadget. `weather_fetch` only ever ran when the user clicked
+/// in the panel, so the cached snapshot was written and never read again, and
+/// the dock column had nothing to show. One round per 10 minutes — Open-Meteo
+/// refreshes on a similar cadence and the label is decorative, so a tighter
+/// loop would only spend the laptop's radio.
+fn spawn_weather_refresher(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        // Wait for the dock to come up, and keep boot off the network path.
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        loop {
+            let wait = refresh_gadget_weather(&app).await;
+            tokio::time::sleep(wait).await;
+        }
+    });
+}
+
+/// One gadget refresh round; returns the pause before the next one. Also
+/// called straight from `dock_set_clock_flags` when the user turns the column
+/// on, so the reading appears without waiting for the loop.
+async fn refresh_gadget_weather(app: &AppHandle) -> std::time::Duration {
+    let settings = dock::load().settings;
+    if !settings.show_clock || !settings.show_weather {
+        return std::time::Duration::from_secs(600);
+    }
+    // Suspended for a fullscreen app or battery saver: nobody is looking at
+    // the strip, so re-probe soon instead of spending the radio now.
+    if platform::suspend::is_suspended() {
+        return std::time::Duration::from_secs(60);
+    }
+    let cfg = config::load();
+    match weather::fetch_current(cfg.weather.lat, cfg.weather.lon).await {
+        Ok(snapshot) => {
+            let temp = weather::gadget_temp(snapshot.temperature_c);
+            let cond = weather::condition_zh(snapshot.weather_code).to_string();
+            {
+                let state = app.state::<AppState>();
+                let mut guard = state.weather.lock().unwrap();
+                *guard = Some(snapshot);
+            }
+            dock_native::native_set_weather(temp, cond);
+            std::time::Duration::from_secs(600)
+        }
+        Err(e) => {
+            blog(&format!("weather: fetch failed {e}"));
+            // The dock drops the column itself once the reading ages out.
+            std::time::Duration::from_secs(120)
+        }
+    }
+}
+
 #[tauri::command]
 fn backup_create() -> Result<String, String> {
     desktop_boxes::backup_create()
@@ -1513,10 +1610,13 @@ pub fn run() {
             weather_occluders,
             wallpaper_apply,
             wallpaper_current,
+            wallpaper_video_get,
+            wallpaper_video_set,
             fx_get_config,
             fx_set_config,
             fx_set_schedule,
             weather_fetch,
+            weather_last,
             config_get,
             config_set,
             library_scan,
@@ -1677,6 +1777,8 @@ pub fn run() {
             }
             // Auto wallpaper rotation (background thread — see doc above).
             spawn_auto_switch(app.handle().clone());
+            // Dock weather gadget (10-minute round — see doc above).
+            spawn_weather_refresher(app.handle().clone());
             // Daily desktop backup (keeps 7).
             desktop_boxes::backup_daily();
             Ok(())

@@ -98,6 +98,16 @@ export default function App() {
   );
   const [visibleCount, setVisibleCount] = useState(24);
   const [lastWeather, setLastWeather] = useState("");
+  // What the background gadget refresher last pulled — read-only, no network.
+  const [cachedWeather, setCachedWeather] = useState<WeatherSnapshot | null>(null);
+  // Video wallpaper playback, mirrored from Rust (the engine owns the element,
+  // Rust owns the intent).
+  const [video, setVideo] = useState<{
+    isVideo: boolean;
+    playing: boolean;
+    muted: boolean;
+    volume: number;
+  }>({ isVideo: false, playing: true, muted: true, volume: 100 });
   // Schedule and taskbar accent are stored in nexdesk-config.json (they used
   // to be localStorage-only, so the wallpaper webview and a restart could not
   // both see them). Empty schedule string = not scheduled.
@@ -159,6 +169,49 @@ export default function App() {
       })
       .catch(() => undefined);
   }, []);
+
+  // Show what the dock gadget is rendering, without a second API call.
+  useEffect(() => {
+    if (page !== "weather") return;
+    void invoke<WeatherSnapshot | null>("weather_last")
+      .then((w) => setCachedWeather(w ?? null))
+      .catch(() => undefined);
+  }, [page]);
+
+  // The video row only makes sense for a clip that is actually playing, so
+  // read the live payload when the wallpaper page opens.
+  const reloadVideoRow = useCallback(async () => {
+    try {
+      const [wp, ctrl] = await Promise.all([
+        invoke<{ kind: string }>("wallpaper_current"),
+        invoke<{ playing: boolean; muted: boolean; volume: number }>(
+          "wallpaper_video_get",
+        ),
+      ]);
+      setVideo((v) => ({ ...v, isVideo: wp.kind === "video", ...ctrl }));
+    } catch {
+      /* the row is best-effort */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (page === "wallpaper") void reloadVideoRow();
+  }, [page, reloadVideoRow]);
+
+  const patchVideo = useCallback(
+    async (patch: { playing?: boolean; muted?: boolean; volume?: number }) => {
+      try {
+        const next = await invoke<{ playing: boolean; muted: boolean; volume: number }>(
+          "wallpaper_video_set",
+          patch,
+        );
+        setVideo((v) => ({ ...v, ...next }));
+      } catch (e) {
+        setLog(String(e));
+      }
+    },
+    [],
+  );
 
   // Why the decoration is currently frozen (fullscreen app / battery).
   useEffect(() => {
@@ -512,6 +565,8 @@ export default function App() {
       });
       setCfg((c) => ({ ...c, currentIndex: r.currentIndex }));
       setLog(`已应用 #${r.currentIndex + 1}`);
+      // The clip changed, so playback state reset to defaults in Rust.
+      await reloadVideoRow();
     } catch (e) {
       setLog(String(e));
     } finally {
@@ -1074,6 +1129,28 @@ export default function App() {
                 显示更多({cfg.sequence.length - visibleCount})
               </button>
             )}
+            {video.isVideo && (
+              <div className="row" style={{ alignItems: "center", marginTop: 10 }}>
+                <button onClick={() => void patchVideo({ playing: !video.playing })}>
+                  {video.playing ? "暂停视频" : "播放视频"}
+                </button>
+                <button onClick={() => void patchVideo({ muted: !video.muted })}>
+                  {video.muted ? "取消静音" : "静音"}
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={video.volume}
+                  disabled={video.muted}
+                  onChange={(e) => void patchVideo({ volume: Number(e.target.value) })}
+                  style={{ width: 130 }}
+                />
+                <span className="hint">
+                  {video.volume}%{video.muted ? "（当前静音）" : ""}
+                </span>
+              </div>
+            )}
             <p className="hint">
               缩略图点击即应用；「导入」把文件移入已设目录；删除进回收站。自动切换由后台线程执行,主窗口隐藏也照常工作。
             </p>
@@ -1232,6 +1309,13 @@ export default function App() {
               当前：{cfg.weather.city} ({cfg.weather.country}) · {cfg.weather.lat.toFixed(3)},{" "}
               {cfg.weather.lon.toFixed(3)} · {cfg.weather.mode}
             </p>
+            {cachedWeather && (
+              <p className="hint">
+                Dock 挂件读数：{cachedWeather.temperatureC.toFixed(1)}° ·{" "}
+                {fxFromWmo(cachedWeather.weatherCode)} ·{" "}
+                {new Date(cachedWeather.fetchedAt).toLocaleTimeString()}
+              </p>
+            )}
           </section>
         )}
 
