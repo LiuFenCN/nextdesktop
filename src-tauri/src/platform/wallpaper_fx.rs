@@ -163,19 +163,11 @@ fn spi_worker(rx: Receiver<PathBuf>, running: Arc<AtomicBool>, last_live: Arc<Mu
 }
 
 fn physical_display_size() -> (usize, usize) {
-    // Win32 only — PowerShell/CIM here blocked the compositor start path.
-    #[cfg(windows)]
-    {
-        extern "system" {
-            fn GetSystemMetrics(n_index: i32) -> i32;
-        }
-        // SM_CXSCREEN / SM_CYSCREEN are DPI-virtualized; still far better than
-        // blocking on PowerShell. Live BMP is capped later anyway.
-        let w = unsafe { GetSystemMetrics(0) };
-        let h = unsafe { GetSystemMetrics(1) };
-        if w >= 800 && h >= 600 {
-            return (w as usize, h as usize);
-        }
+    // Live-composited frames are capped at the primary display's physical
+    // size; asking Win32 directly beats spawning PowerShell in this path.
+    let m = super::monitors::primary();
+    if m.width >= 800 && m.height >= 600 {
+        return (m.width as usize, m.height as usize);
     }
     (1920, 1080)
 }

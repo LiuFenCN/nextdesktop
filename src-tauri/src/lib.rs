@@ -271,13 +271,24 @@ fn sync_rain_from_fx(app: &AppHandle, state: &State<'_, AppState>, start_if_syst
 async fn fx_set_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: fx::FxConfigDto,
+    mut config: fx::FxConfigDto,
 ) -> Result<(), String> {
-    let value = {
+    let (saved, value) = {
         let mut fx = state.fx.lock().unwrap();
+        config.keep_schedule_from(&fx.config);
         fx.config = config;
-        serde_json::to_value(fx.config.clone()).unwrap_or_default()
+        (
+            fx.config.clone(),
+            serde_json::to_value(fx.config.clone()).unwrap_or_default(),
+        )
     };
+    // Persist: the FX panel used to be memory-only, so every restart dropped
+    // the preset, intensity and schedule window the user had chosen.
+    {
+        let mut cfg = config::load();
+        cfg.fx = saved;
+        config::save(&cfg)?;
+    }
     emit_fx(&app, &value);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -289,6 +300,29 @@ async fn fx_set_config(
     })
     .await
     .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn fx_set_schedule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    start: String,
+    end: String,
+) -> Result<(), String> {
+    let (value, saved) = {
+        let mut fx = state.fx.lock().unwrap();
+        fx.config.schedule_start = Some(start);
+        fx.config.schedule_end = Some(end);
+        (
+            serde_json::to_value(fx.config.clone()).unwrap_or_default(),
+            fx.config.clone(),
+        )
+    };
+    let mut cfg = config::load();
+    cfg.fx = saved;
+    config::save(&cfg)?;
+    emit_fx(&app, &value);
     Ok(())
 }
 
@@ -319,19 +353,15 @@ async fn weather_fetch(
     } else {
         0.45
     };
-    let overlay_mode = {
-        let fx = state.fx.lock().unwrap();
-        fx.config.overlay_mode.clone()
-    };
-    let fx_config = fx::FxConfigDto {
-        preset: snapshot.fx.clone(),
-        intensity,
-        quality,
-        wind_deg: snapshot.wind_direction_deg,
-        wind_speed_kmh: snapshot.wind_speed_kmh,
-        paused: false,
-        overlay_mode,
-    };
+    // Weather drives preset/intensity/wind only — overlay mode and the FX
+    // schedule are the user's settings and must survive a weather refresh.
+    let mut fx_config = state.fx.lock().unwrap().config.clone();
+    fx_config.preset = snapshot.fx.clone();
+    fx_config.intensity = intensity;
+    fx_config.quality = quality;
+    fx_config.wind_deg = snapshot.wind_direction_deg;
+    fx_config.wind_speed_kmh = snapshot.wind_speed_kmh;
+    fx_config.paused = false;
     fx_set_config(app, state, fx_config).await?;
     Ok(snapshot)
 }
@@ -514,7 +544,13 @@ fn desktop_icons_status() -> serde_json::Value {
 /// Taskbar translucency: "clear" | "blur" | "off" (TranslucentTB-style).
 #[tauri::command]
 fn taskbar_accent_set(mode: String) -> Result<String, String> {
-    platform::taskbar_accent_set(&mode)
+    let msg = platform::taskbar_accent_set(&mode)?;
+    // Remember the choice; the panel used to keep it in localStorage only,
+    // so a restart lost it. Exit still restores the stock taskbar.
+    let mut cfg = config::load();
+    cfg.taskbar_accent = mode.clone();
+    config::save(&cfg)?;
+    Ok(format!("{msg}（已记住 {mode}）"))
 }
 
 /// Wallpaper window rect vs physical screen — seam diagnosis.
@@ -611,6 +647,39 @@ fn dock_blocked() -> Vec<String> {
     dock::load().blocked
 }
 
+/// Every physical display: index, device name, bounds, work area and DPI.
+/// The settings UI uses it for the dock's anchor-display picker.
+#[tauri::command]
+fn display_monitors() -> Vec<serde_json::Value> {
+    #[cfg(windows)]
+    {
+        crate::platform::monitors::all()
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "index": m.index,
+                    "name": m.name,
+                    "x": m.x,
+                    "y": m.y,
+                    "width": m.width,
+                    "height": m.height,
+                    "workX": m.work_x,
+                    "workY": m.work_y,
+                    "workWidth": m.work_width,
+                    "workHeight": m.work_height,
+                    "dpi": m.dpi,
+                    "scale": m.scale(),
+                    "primary": m.is_primary,
+                })
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 #[tauri::command]
 fn dock_set_settings(
     align: String,
@@ -620,6 +689,7 @@ fn dock_set_settings(
     y_offset: i32,
     custom_x: Option<i32>,
     autohide_taskbar: Option<bool>,
+    monitor: Option<i32>,
 ) -> Result<(), String> {
     let current = dock::load().settings;
     let settings = dock::DockSettings {
@@ -629,9 +699,10 @@ fn dock_set_settings(
         corner_radius,
         y_offset,
         // Option = "keep what's there" — a settings-slider save must not
-        // wipe the free-drag x or the taskbar toggle.
+        // wipe the free-drag x, the anchor display or the taskbar toggle.
         custom_x: custom_x.unwrap_or(current.custom_x),
         autohide_taskbar: autohide_taskbar.unwrap_or(current.autohide_taskbar),
+        monitor: monitor.unwrap_or(current.monitor),
     };
     dock::set_settings(settings.clone())?;
     let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
@@ -1376,6 +1447,7 @@ pub fn run() {
             wallpaper_current,
             fx_get_config,
             fx_set_config,
+            fx_set_schedule,
             weather_fetch,
             config_get,
             config_set,
@@ -1423,6 +1495,7 @@ pub fn run() {
             dock_blocked,
             dock_set_settings,
             dock_get_settings,
+            display_monitors,
             user_name,
             power_action,
             dock_add,
@@ -1471,6 +1544,18 @@ pub fn run() {
                 crate::blog(&format!("PANIC: {}", info));
             }));
             platform::cleanup_temp_wallpapers();
+            // FX + taskbar choices live in the config file (they used to be
+            // localStorage-only, which the wallpaper webview and a restart
+            // could not both see). Load them before any surface starts.
+            {
+                let cfg = config::load();
+                let state = app.state::<AppState>();
+                state.fx.lock().unwrap().config = cfg.fx.clone();
+                #[cfg(windows)]
+                if !cfg.taskbar_accent.is_empty() && cfg.taskbar_accent != "off" {
+                    let _ = platform::taskbar_accent_set(&cfg.taskbar_accent);
+                }
+            }
             desktop_boxes::init(app.handle());
             dock::init(app.handle());
             platform::prewarm_start_menu(app.handle());
@@ -1480,6 +1565,10 @@ pub fn run() {
             desktop_shell::spawn_hotkey_thread();
             desktop_shell::spawn_hotcorner_thread();
             restore_boxes_layer(app.handle().clone());
+            // Resolution / monitor changes must re-fit the wallpaper window,
+            // the weather overlay and the dock instead of needing a restart.
+            #[cfg(windows)]
+            platform::start_display_watch(app.handle());
             // Pick a random image from the wallpaper directory every launch
             // (SPI + disk IO are slow — off the main thread).
             let app2 = app.handle().clone();
@@ -1714,6 +1803,55 @@ fn selftest() {
     let _ = writeln!(out, "organize apply ok={} moved={}", organized["ok"], organized["moved"]);
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = writeln!(out, "boxes hit layer: enabled flag toggles only (GUI verified separately)");
+    // --- persistence truth source (read-only: nothing here writes config) ---
+    let cfg = config::load();
+    let _ = writeln!(
+        out,
+        "config: taskbar_accent={} fx(preset={},schedule={}–{})",
+        cfg.taskbar_accent,
+        cfg.fx.preset,
+        cfg.fx.schedule_start.as_deref().unwrap_or("-"),
+        cfg.fx.schedule_end.as_deref().unwrap_or("-"),
+    );
+    let roundtrip = serde_json::to_string(&cfg)
+        .ok()
+        .and_then(|s| serde_json::from_str::<config::AppConfig>(&s).ok());
+    let _ = writeln!(
+        out,
+        "config serde roundtrip: {}",
+        if roundtrip.is_some() { "ok" } else { "FAILED" }
+    );
+    // A config written before these fields existed must still load.
+    let legacy = serde_json::from_str::<config::AppConfig>(r#"{"imageDir":"C:\\x"}"#);
+    let _ = writeln!(
+        out,
+        "legacy config without new fields: {}",
+        match legacy {
+            Ok(c) => format!("ok (schedule={:?})", c.fx.schedule_start),
+            Err(e) => format!("FAILED {e}"),
+        }
+    );
+    // Partial saves (weather preset only) must not clear the schedule.
+    let mut stored = fx::FxConfigDto::default();
+    stored.schedule_start = Some("21:30".into());
+    stored.schedule_end = Some("06:00".into());
+    let mut partial = fx::FxConfigDto::default();
+    partial.preset = "leaves".into();
+    partial.keep_schedule_from(&stored);
+    let _ = writeln!(
+        out,
+        "keep_schedule_from: {:?}–{:?} (expect 21:30–06:00)",
+        partial.schedule_start, partial.schedule_end
+    );
+    let mut cleared = fx::FxConfigDto::default();
+    cleared.schedule_start = Some(String::new());
+    cleared.schedule_end = Some(String::new());
+    cleared.keep_schedule_from(&stored);
+    let _ = writeln!(
+        out,
+        "explicit clear survives merge: {:?}",
+        cleared.schedule_start.as_deref().unwrap_or("-")
+    );
     let _ = writeln!(out, "==== end ====");
     let _ = std::fs::write(&log_path, &out);
     print!("{out}");

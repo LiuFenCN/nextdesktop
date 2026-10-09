@@ -35,6 +35,7 @@ type AppConfig = {
   switchIntervalSec: number;
   wallpaperFill: string;
   hwAcceler?: boolean;
+  taskbarAccent?: string;
 };
 
 const INTERVALS = [
@@ -86,15 +87,12 @@ export default function App() {
   );
   const [visibleCount, setVisibleCount] = useState(24);
   const [lastWeather, setLastWeather] = useState("");
-  const [fxStart, setFxStart] = useState(
-    () => localStorage.getItem("nexdesk.fxStart") || "20:00",
-  );
-  const [fxEnd, setFxEnd] = useState(
-    () => localStorage.getItem("nexdesk.fxEnd") || "07:00",
-  );
-  const [taskbarMode, setTaskbarMode] = useState(
-    () => localStorage.getItem("nexdesk.taskbar") || "off",
-  );
+  // Schedule and taskbar accent are stored in nexdesk-config.json (they used
+  // to be localStorage-only, so the wallpaper webview and a restart could not
+  // both see them). Empty schedule string = not scheduled.
+  const [fxStart, setFxStart] = useState("");
+  const [fxEnd, setFxEnd] = useState("");
+  const [taskbarMode, setTaskbarMode] = useState("off");
   const [previewing, setPreviewing] = useState(false);
   const [seamInfo, setSeamInfo] = useState("");
   const [page, setPage] = useState("general");
@@ -130,7 +128,16 @@ export default function App() {
       .then((t) => setBoxTheme(t))
       .catch(() => undefined);
     void invoke<AppConfig>("config_get")
-      .then((c) => setHwAccel(c.hwAcceler !== false))
+      .then((c) => {
+        setHwAccel(c.hwAcceler !== false);
+        setTaskbarMode(c.taskbarAccent || "off");
+      })
+      .catch(() => undefined);
+    void invoke<{ scheduleStart?: string; scheduleEnd?: string }>("fx_get_config")
+      .then((c) => {
+        setFxStart(c.scheduleStart || "");
+        setFxEnd(c.scheduleEnd || "");
+      })
       .catch(() => undefined);
   }, []);
 
@@ -250,10 +257,20 @@ export default function App() {
 
   const changeTaskbar = async (mode: string) => {
     setTaskbarMode(mode);
-    localStorage.setItem("nexdesk.taskbar", mode);
     try {
+      // The command persists the choice into nexdesk-config.json — the panel
+      // used to keep it in localStorage, which nothing else could read.
       const msg = await invoke<string>("taskbar_accent_set", { mode });
       setLog(msg);
+    } catch (e) {
+      setLog(String(e));
+    }
+  };
+
+  const saveSchedule = async (start: string, end: string) => {
+    try {
+      await invoke("fx_set_schedule", { start, end });
+      setLog(start && end ? `特效定时 ${start}–${end} 已保存` : "特效定时已清除");
     } catch (e) {
       setLog(String(e));
     }
@@ -1042,14 +1059,14 @@ export default function App() {
               </label>
               {isSpecialFx(fxPreset) && (
                 <label className="field">
-                  出现时间
+                  出现时间(留空=不定时)
                   <span style={{ display: "flex", gap: 4, alignItems: "center" }}>
                     <input
                       type="time"
                       value={fxStart}
                       onChange={(e) => {
                         setFxStart(e.target.value);
-                        localStorage.setItem("nexdesk.fxStart", e.target.value);
+                        void saveSchedule(e.target.value, fxEnd);
                       }}
                       style={timeInput}
                     />
@@ -1059,10 +1076,20 @@ export default function App() {
                       value={fxEnd}
                       onChange={(e) => {
                         setFxEnd(e.target.value);
-                        localStorage.setItem("nexdesk.fxEnd", e.target.value);
+                        void saveSchedule(fxStart, e.target.value);
                       }}
                       style={timeInput}
                     />
+                    {(fxStart || fxEnd) && (
+                      <button onClick={() => {
+                          setFxStart("");
+                          setFxEnd("");
+                          void saveSchedule("", "");
+                        }}
+                      >
+                        清除
+                      </button>
+                    )}
                   </span>
                 </label>
               )}

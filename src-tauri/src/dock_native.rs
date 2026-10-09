@@ -32,6 +32,10 @@ const WM_MOUSELEAVE: u32 = 0x02A2;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_NCHITTEST: u32 = 0x0084;
+/// Broadcast when the resolution or monitor topology changes.
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+/// Per-monitor DPI change (sent to the window that is moving/scaling).
+const WM_DPICHANGED: u32 = 0x02E0;
 const HTCLIENT: isize = 1;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_NOSIZE: u32 = 0x0001;
@@ -43,15 +47,11 @@ const IDC_ARROW: u16 = 32512;
 const CS_HREDRAW: u32 = 2;
 const CS_VREDRAW: u32 = 1;
 const PM_REMOVE: u32 = 1;
-const SPI_GETWORKAREA: u32 = 0x0030;
 
 const CLASS_NAME: &str = "NexDeskDockNative";
 const PREVIEW_CLASS: &str = "NexDeskDockPreview";
 
-const ICON_SIZE: i32 = 48;
-const PIN_CELL: i32 = 60;
-const RUN_CELL: i32 = 48;
-const RUN_ICON: i32 = 34;
+/// Design values at 100% scale — see [`dpix`] for the per-display DPI factor.
 const PAD: i32 = 16;
 const SEP_W: i32 = 12;
 const DOCK_H: i32 = 84;
@@ -162,32 +162,50 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-pub(crate) fn work_area() -> Rect {
-    extern "system" {
-        fn SystemParametersInfoW(
-            action: u32,
-            param: u32,
-            value: *mut std::ffi::c_void,
-            ini: u32,
-        ) -> BOOL;
+/// Work area of the display `hwnd` sits on. `hwnd == 0` (before the window
+/// exists) resolves through the persisted `settings.monitor`.
+fn work_area_of(hwnd: isize) -> Rect {
+    let m = if hwnd != 0 {
+        crate::platform::monitors::from_hwnd(hwnd)
+            .unwrap_or_else(crate::platform::monitors::primary)
+    } else {
+        crate::platform::monitors::at(crate::dock::load().settings.monitor)
+    };
+    Rect {
+        left: m.work_x,
+        top: m.work_y,
+        right: m.work_x + m.work_width,
+        bottom: m.work_y + m.work_height,
     }
-    let mut r = Rect::default();
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            &mut r as *mut Rect as *mut std::ffi::c_void,
-            0,
-        );
-    }
-    r
 }
 
-pub(crate) fn physical_width() -> i32 {
-    extern "system" {
-        fn GetSystemMetrics(index: i32) -> i32;
+/// Design geometry is specified for a 100% display; every fixed constant is
+/// multiplied by the anchor display's effective DPI so a 150%/200% panel gets
+/// a proportionally larger capsule instead of a postage stamp.
+#[inline]
+fn dpix(value: i32, scale: f32) -> i32 {
+    (value as f32 * scale).round() as i32
+}
+
+/// Envelope a whole-dock drag may move in: every display's work area, so the
+/// dock can be dragged onto a second screen and snap there.
+fn drag_envelope() -> Rect {
+    let (x, y, w, h) = crate::platform::monitors::work_union();
+    Rect {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
     }
-    unsafe { GetSystemMetrics(0) }
+}
+
+pub(crate) fn dock_scale(hwnd: isize) -> f32 {
+    if hwnd != 0 {
+        return crate::platform::monitors::from_hwnd(hwnd)
+            .unwrap_or_else(crate::platform::monitors::primary)
+            .scale();
+    }
+    crate::platform::monitors::at(crate::dock::load().settings.monitor).scale()
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +236,7 @@ struct NativeRun {
 struct SharedDock {
     items: Vec<NativeItem>,
     running: Vec<NativeRun>,
-    /// Persisted free-drag x when align == "custom" (-1 = unset).
+    /// Persisted free-drag x (screen-absolute px) when align == "custom" (-1 = unset).
     custom_x: i32,
     hover_x: Option<i32>,
     width: i32,
@@ -233,12 +251,16 @@ struct SharedDock {
     swell_x: f32,
     swell_amp: f32,
     fg_hwnd: HWND,
-    /// User settings (from dock config) driving layout.
+    /// Layout inputs, already multiplied by [`scale`] — the dock's own px space.
     icon_size: i32,
     spacing: i32,
     radius: i32,
     align: String,
     y_off: i32,
+    /// DPI factor of the anchor display (96dpi = 1.0).
+    scale: f32,
+    /// Index of the anchor display (-1 = primary).
+    monitor: i32,
     /// Pinned-icon drag: (press x, source index, moved?).
     drag: Option<(i32, usize, bool)>,
     hover_dwell: Option<std::time::Instant>,
@@ -369,37 +391,111 @@ fn run_cell(sh: &SharedDock) -> i32 {
     run_icon_px(sh) + sh.spacing
 }
 
-fn compute_width(icon_size: i32, spacing: i32, pins: usize, runs: usize) -> i32 {
+fn compute_width(icon_size: i32, spacing: i32, pins: usize, runs: usize, scale: f32) -> i32 {
     let run_w = if runs == 0 {
         0
     } else {
-        SEP_W + runs as i32 * (icon_size * 2 / 3 + spacing)
+        dpix(SEP_W, scale) + runs as i32 * (icon_size * 2 / 3 + spacing)
     };
-    (START_W + pins as i32 * (icon_size + spacing) + PAD + 12 + run_w).max(320)
+    (dpix(START_W, scale)
+        + pins as i32 * (icon_size + spacing)
+        + dpix(PAD + 12, scale)
+        + run_w)
+        .max(dpix(320, scale))
 }
 
-/// Horizontal placement per the alignment setting.
+/// Horizontal placement per the alignment setting, inside `wa` (the anchor
+/// display's work area — screen-absolute, so a secondary display left of the
+/// primary has negative bounds).
 fn align_x(align: &str, wa: &Rect, width: i32, custom_x: i32) -> i32 {
     match align {
         "left" => wa.left + 8,
         "right" => wa.right - width - 8,
-        "custom" => custom_x.max(0),
+        // Clamp into the anchor display: a stale custom_x from an unplugged
+        // monitor would otherwise park the dock off-screen forever.
+        "custom" => custom_x.clamp(wa.left, (wa.right - width).max(wa.left)),
         _ => (wa.right - wa.left - width) / 2 + wa.left,
     }
 }
 
-fn start_span(_shared: &SharedDock) -> (i32, i32) {
-    (PAD, PAD + START_W)
+/// Push the manager card's settings into the shared state, converted to the
+/// anchor display's px. Called at startup, on a settings change, and when the
+/// display topology or DPI changes.
+fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32) {
+    sh.scale = scale;
+    sh.monitor = st.monitor;
+    sh.align = st.align.clone();
+    sh.custom_x = st.custom_x;
+    sh.icon_size = dpix(st.icon_size, scale);
+    sh.spacing = dpix(st.icon_spacing, scale);
+    sh.radius = dpix(st.corner_radius, scale);
+    sh.y_off = dpix(st.y_offset, scale);
+    sh.height = dpix(DOCK_H, scale);
+    sh.width = compute_width(sh.icon_size, sh.spacing, sh.items.len(), sh.running.len(), scale);
 }
 
+/// Where the dock belongs right now: (x, y, w, h) in screen-absolute px on the
+/// display it sits on.
+fn dock_rect(sh: &SharedDock) -> (i32, i32, i32, i32) {
+    let wa = work_area_of(sh.hwnd);
+    let x = align_x(&sh.align, &wa, sh.width, sh.custom_x);
+    let y = wa.bottom - sh.height - dpix(4, sh.scale) - sh.y_off;
+    (x, y, sh.width, sh.height)
+}
+
+/// Re-place the live window after a settings or display change. Skipped while
+/// the user is mid-drag, so a resolution switch can't yank the dock away.
+fn dock_reposition(sh: &mut SharedDock) {
+    if sh.hwnd == 0 {
+        return;
+    }
+    let dragging = DOCK_MOVE.lock().map(|m| m.is_some()).unwrap_or(false);
+    if dragging {
+        return;
+    }
+    let (x, y, w, h) = dock_rect(sh);
+    sh.win_top = y;
+    unsafe {
+        let _ = SetWindowPos(sh.hwnd, 0, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    paint_dock(sh);
+}
+
+/// Display the dock should be on after a change: the one holding the window,
+/// or (before it exists / after it fell off-screen) the persisted index.
+fn anchor_monitor_index(hwnd: isize) -> i32 {
+    if hwnd != 0 {
+        if let Some(m) = crate::platform::monitors::from_hwnd(hwnd) {
+            return m.index as i32;
+        }
+    }
+    crate::platform::monitors::at(crate::dock::load().settings.monitor).index as i32
+}
+
+/// Reload settings and re-place the dock for the current display topology.
+/// Must NOT be called while SHARED is already held (same-thread re-entry
+/// deadlocks the dock thread).
+pub fn dock_refresh_from_config() {
+    if let Ok(mut g) = SHARED.lock() {
+        if let Some(sh) = g.as_mut() {
+            let st = crate::dock::load().settings;
+            apply_layout(sh, &st, dock_scale(sh.hwnd));
+            dock_reposition(sh);
+        }
+    }
+}
+
+fn start_span(shared: &SharedDock) -> (i32, i32) {
+    (dpix(PAD, shared.scale), dpix(PAD + START_W, shared.scale))
+}
 fn pinned_span(shared: &SharedDock) -> (i32, i32) {
-    let x0 = PAD + START_W;
+    let x0 = dpix(PAD + START_W, shared.scale);
     (x0, x0 + shared.items.len() as i32 * pin_cell(shared))
 }
 
 fn running_span(shared: &SharedDock) -> (i32, i32) {
     let (_, pin_end) = pinned_span(shared);
-    let x0 = pin_end + SEP_W;
+    let x0 = pin_end + dpix(SEP_W, shared.scale);
     (x0, x0 + shared.running.len() as i32 * run_cell(shared))
 }
 
@@ -588,15 +684,18 @@ fn paint_dock(shared: &SharedDock) {
     let surface = unsafe { std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize) };
     surface.fill(0);
 
-    // Smoothed hover state drives the swell; layout helpers are 1x logical
-    // pixels — scale into the supersampled canvas.
+    // Smoothed hover state drives the swell; layout helpers are 1x px on this
+    // display — scale into the supersampled canvas.
     let mx = Some((shared.swell_x * SS as f32) as i32);
     let swell_a = shared.swell_amp;
-    let cap_y = h - (CAP_H + CAP_MARGIN) * SS;
-    let cap_h = CAP_H * SS;
+    let dpi = shared.scale;
+    // 100%-scale design px -> canvas px for this display.
+    let u = |v: i32| dpix(v, dpi) * SS;
+    let cap_h = u(CAP_H);
+    let cap_y = h - cap_h - u(CAP_MARGIN);
 
     // Capsule.
-    let cap_x = 4 * SS;
+    let cap_x = u(4);
     let cap_w = w - cap_x * 2;
     for py in cap_y..cap_y + cap_h {
         for px in cap_x..cap_x + cap_w {
@@ -630,9 +729,9 @@ fn paint_dock(shared: &SharedDock) {
         let (s0, s1) = start_span(shared);
         let scx = ((s0 + s1) / 2) * SS;
         let scy = cap_y + cap_h / 2;
-        let bw = (START_W - 8) * SS;
-        let bh = (CAP_H - 24) * SS;
-        let br = 10.0 * ss;
+        let bw = u(START_W - 8);
+        let bh = u(CAP_H - 24);
+        let br = 10.0 * dpi * ss;
         for py in scy - bh / 2..scy + bh / 2 {
             for px in scx - bw / 2..scx + bw / 2 {
                 if px < 0 || px >= w || py < 0 || py >= h {
@@ -652,9 +751,9 @@ fn paint_dock(shared: &SharedDock) {
                 }
             }
         }
-        let sq = 9 * SS;
-        let gap = 3 * SS;
-        let r = 3 * SS;
+        let sq = u(9);
+        let gap = u(3);
+        let r = u(3);
         for (ox, oy) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)] {
             let cx2 = scx + ox * (sq / 2 + gap);
             let cy2 = scy + oy * (sq / 2 + gap);
@@ -683,7 +782,8 @@ fn paint_dock(shared: &SharedDock) {
     // Pinned icons with swell.
     let (p0, _) = pinned_span(shared);
     let cell = pin_cell(shared) * SS;
-    let base_y = cap_y + cap_h - 12 * SS;
+    let base_y = cap_y + cap_h - u(12);
+    let sigma = SWELL_SIGMA * dpi * ss;
     for (idx, item) in shared.items.iter().enumerate() {
         let cx = p0 * SS + idx as i32 * cell + cell / 2;
         let scale = 1.0
@@ -691,7 +791,7 @@ fn paint_dock(shared: &SharedDock) {
                 * swell_a
                 * mx.map(|mx| {
                     let d = (mx - cx) as f32;
-                    (-d * d / (2.0 * SWELL_SIGMA * ss * SWELL_SIGMA * ss)).exp()
+                    (-d * d / (2.0 * sigma * sigma)).exp()
                 })
                 .unwrap_or(0.0);
         let src = (item.icon.len() as i32 / 4).isqrt() as i32;
@@ -710,9 +810,9 @@ fn paint_dock(shared: &SharedDock) {
     // Separator.
     let (r0, _) = running_span(shared);
     if !shared.running.is_empty() {
-        let sx = (r0 - SEP_W / 2) * SS;
-        for dy in -20 * SS..=20 * SS {
-            let py = base_y - 24 * SS + dy;
+        let sx = (r0 - dpix(SEP_W / 2, dpi)) * SS;
+        for dy in -u(20)..=u(20) {
+            let py = base_y - u(24) + dy;
             if py <= 0 || py >= h {
                 continue;
             }
@@ -738,14 +838,14 @@ fn paint_dock(shared: &SharedDock) {
                 }
                 let phase = unsafe { GetTickCount() } / 300;
                 let a = if phase % 2 == 0 { 150u32 } else { 40u32 };
-                let rad = rip / 2 + 4 * SS;
+                let rad = rip / 2 + u(4);
                 for ddx in -rad..=rad {
                     for ddy in -rad..=rad {
                         if ddx * ddx + ddy * ddy > rad * rad {
                             continue;
                         }
                         let px2 = cx + ddx;
-                        let py2 = base_y - 2 * SS + (rip / 2) + ddy;
+                        let py2 = base_y - u(2) + (rip / 2) + ddy;
                         if px2 < 0 || px2 >= w || py2 < 0 || py2 >= h {
                             continue;
                         }
@@ -763,11 +863,11 @@ fn paint_dock(shared: &SharedDock) {
             src,
             (rip as f32 * scale) as i32,
             cx,
-            base_y - 2 * SS,
+            base_y - u(2),
         );
         if r.hwnd == shared.fg_hwnd {
-            let dy = base_y + 5 * SS;
-            let rr = 3 * SS;
+            let dy = base_y + u(5);
+            let rr = u(3);
             for ddx in -rr..=rr {
                 for ddy in -rr..=rr {
                     if ddx * ddx + ddy * ddy <= rr * rr {
@@ -963,11 +1063,11 @@ unsafe extern "system" fn dock_wnd_proc(
                                     unsafe {
                                         GetCursorPos(&mut my);
                                     }
-                                    let wa = work_area();
+                                    let env = drag_envelope();
                                     let nx = (st.start_win_x + (x - st.start_mouse_x))
-                                        .clamp(0, wa.right - sh.width);
+                                        .clamp(env.left, env.right - sh.width);
                                     let ny = (st.start_win_y + (my.y - st.start_mouse_y))
-                                        .clamp(0, wa.bottom - sh.height);
+                                        .clamp(env.top, env.bottom - sh.height);
                                     st.start_win_x = nx - (x - st.start_mouse_x);
                                     st.start_win_y = ny - (my.y - st.start_mouse_y);
                                     unsafe {
@@ -1018,46 +1118,62 @@ unsafe extern "system" fn dock_wnd_proc(
                         if let Some(sh) = g.as_mut() {
                             let mut wr = Rect::default();
                             if unsafe { GetWindowRect(sh.hwnd, &mut wr) } != 0 {
-                                let wa = work_area();
+                                // The display the dock landed on becomes its anchor;
+                                // that display's work area drives the snap thresholds.
+                                let mut anchor =
+                                    crate::platform::monitors::from_point(
+                                        (wr.left + wr.right) / 2,
+                                        (wr.top + wr.bottom) / 2,
+                                    )
+                                    .unwrap_or_else(crate::platform::monitors::primary);
+                                // -1 = "follow where the user dropped it". A
+                                // pinned display (settings picker) wins, so the
+                                // dock snaps back to its own screen.
+                                let pinned = crate::dock::load().settings.monitor;
+                                if pinned >= 0 && pinned as usize != anchor.index {
+                                    anchor = crate::platform::monitors::at(pinned);
+                                }
+                                sh.monitor = anchor.index as i32;
+                                sh.scale = anchor.scale();
+                                let wa = Rect {
+                                    left: anchor.work_x,
+                                    top: anchor.work_y,
+                                    right: anchor.work_x + anchor.work_width,
+                                    bottom: anchor.work_y + anchor.work_height,
+                                };
                                 let span = wa.right - wa.left;
                                 let cx = (wr.left + wr.right) / 2;
                                 let center = wa.left + span / 2;
                                 let new_align: &str;
                                 let mut custom_x = -1i32;
-                                if (cx - center).abs() <= 90 {
+                                if (cx - center).abs() <= dpix(90, sh.scale) {
                                     new_align = "center";
-                                } else if cx < wa.left + 140 {
+                                } else if cx < wa.left + dpix(140, sh.scale) {
                                     new_align = "left";
-                                } else if cx > wa.right - 140 {
+                                } else if cx > wa.right - dpix(140, sh.scale) {
                                     new_align = "right";
                                 } else {
                                     new_align = "custom";
-                                    custom_x = wr.left.clamp(0, wa.right - sh.width);
+                                    custom_x = wr
+                                        .left
+                                        .clamp(wa.left, (wa.right - sh.width).max(wa.left));
                                 }
                                 if let Err(e) =
-                                    crate::dock::save_align_x(&new_align, custom_x)
+                                    crate::dock::save_align_x(&new_align, custom_x, sh.monitor)
                                 {
                                     crate::blog(&format!("dock: save_align failed: {e}"));
                                 }
-                                sh.align = new_align.to_string();
-                                sh.custom_x = custom_x;
-                                // The dock paints bottom-anchored — re-dock to
-                                // the work-area bottom after a free drag.
-                                sh.win_top = wa.bottom - sh.height - 4 - sh.y_off;
-                                let nx = align_x(&sh.align, &wa, sh.width, sh.custom_x);
-                                unsafe {
-                                    SetWindowPos(
-                                        sh.hwnd,
-                                        0,
-                                        nx,
-                                        sh.win_top,
-                                        sh.width,
-                                        sh.height,
-                                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                                    );
-                                }
+                                let mut st = crate::dock::load().settings;
+                                st.align = new_align.to_string();
+                                st.custom_x = custom_x;
+                                st.monitor = sh.monitor;
+                                // Different display can mean different DPI, so the
+                                // whole layout is recomputed in the new px space.
+                                apply_layout(sh, &st, sh.scale);
+                                dock_reposition(sh);
                                 crate::blog(&format!(
-                                    "dock: drag ended, align={new_align} x={custom_x}"
+                                    "dock: drag ended, align={new_align} x={custom_x} monitor={} scale={:.2}",
+                                    sh.monitor, sh.scale
                                 ));
                             }
                         }
@@ -1127,6 +1243,14 @@ unsafe extern "system" fn dock_wnd_proc(
             0
         }
         WM_NCHITTEST => HTCLIENT,
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            // Geometry changed under us — re-derive the anchor display, its DPI
+            // and the capsule layout. Safe to lock SHARED here: the frame loop
+            // pumps messages outside its own lock.
+            crate::platform::monitors::invalidate();
+            dock_refresh_from_config();
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -1428,11 +1552,14 @@ fn dock_thread(on: bool) {
     let running = load_running_native();
     let cfg = crate::dock::load();
     let st = cfg.settings.clone();
-    let width = compute_width(st.icon_size, st.icon_spacing, items.len(), running.len());
-    let height = DOCK_H;
-    let wa = work_area();
+    let scale = dock_scale(0);
+    let icon_size = dpix(st.icon_size, scale);
+    let spacing = dpix(st.icon_spacing, scale);
+    let width = compute_width(icon_size, spacing, items.len(), running.len(), scale);
+    let height = dpix(DOCK_H, scale);
+    let wa = work_area_of(0);
     let x = align_x(&st.align, &wa, width, st.custom_x);
-    let y = wa.bottom - height - 4 - st.y_offset;
+    let y = wa.bottom - height - dpix(4, scale) - dpix(st.y_offset, scale);
 
     {
         let mut g = SHARED.lock().unwrap();
@@ -1440,11 +1567,13 @@ fn dock_thread(on: bool) {
             items,
             running,
             custom_x: st.custom_x,
-            icon_size: st.icon_size,
-            spacing: st.icon_spacing,
-            radius: st.corner_radius,
+            icon_size,
+            spacing,
+            radius: dpix(st.corner_radius, scale),
             align: st.align.clone(),
-            y_off: st.y_offset,
+            y_off: dpix(st.y_offset, scale),
+            scale,
+            monitor: st.monitor,
             hover_x: None,
             width,
             height,
@@ -1594,8 +1723,9 @@ fn dock_thread(on: bool) {
                         && GetCursorPos(&mut cur) != 0
                         && ScreenToClient(sh.hwnd, &mut cur) != 0
                     {
-                        in_capsule = cur.y >= DOCK_H - CAP_H - CAP_MARGIN
-                            && cur.y < DOCK_H - CAP_MARGIN;
+                        in_capsule = cur.y
+                            >= sh.height - dpix(CAP_H + CAP_MARGIN, sh.scale)
+                            && cur.y < sh.height - dpix(CAP_MARGIN, sh.scale);
                     }
                     sh.hover_x = if in_capsule { Some(cur.x) } else { None };
                     sh.run_hover = sh
@@ -1635,10 +1765,12 @@ fn dock_thread(on: bool) {
                                     if let Some(run) = sh.running.get(i).cloned() {
                                         let mut rc = Rect::default();
                                         if GetWindowRect(sh.hwnd, &mut rc) != 0 {
+                                            let wa = work_area_of(sh.hwnd);
                                             dock_preview_show(
                                                 &run,
                                                 rc.left + run_icon_center(sh, i),
                                                 rc.top,
+                                                &wa,
                                             );
                                         }
                                     }
@@ -1684,30 +1816,14 @@ fn dock_thread(on: bool) {
                                 }
                             }
                             sh.running = fresh;
-                            let wa = work_area();
                             sh.width = compute_width(
                                 sh.icon_size,
                                 sh.spacing,
                                 sh.items.len(),
                                 sh.running.len(),
+                                sh.scale,
                             );
-                            sh.win_top = wa.bottom - sh.height - 4 - sh.y_off;
-                            let dragging = DOCK_MOVE
-                                .lock()
-                                .map(|m| m.is_some())
-                                .unwrap_or(false);
-                            if sh.hwnd != 0 && !dragging {
-                                let x = align_x(&sh.align, &wa, sh.width, sh.custom_x);
-                                SetWindowPos(
-                                    sh.hwnd,
-                                    0,
-                                    x,
-                                    sh.win_top,
-                                    sh.width,
-                                    sh.height,
-                                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                                );
-                            }
+                            dock_reposition(sh);
                         }
                     }
                 }
@@ -2436,8 +2552,10 @@ fn paint_preview_frame() {
 }
 
 /// Show the preview: position frame + thumb, composite the card, register
-/// the live thumbnail. dock_cx is the screen x of the hovered icon.
-fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32) {
+/// the live thumbnail. `dock_cx` is the screen x of the hovered icon and
+/// `wa` the dock's anchor display work area (the card must not spill onto a
+/// neighbouring screen).
+fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32, wa: &Rect) {
     crate::blog(&format!("dock preview: show src={}", run.hwnd));
     preview_ensure();
     let frame = PREVIEW_FRAME_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
@@ -2450,8 +2568,8 @@ fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32) {
         *g = Some(run.title.clone());
     }
     paint_preview_frame();
-    let (pw, _work_h) = crate::platform::physical_display_and_work_height();
-    let x = (dock_cx - PREVIEW_W / 2).clamp(4, pw - PREVIEW_W - 4);
+    let x = (dock_cx - PREVIEW_W / 2)
+        .clamp(wa.left + 4, (wa.right - PREVIEW_W - 4).max(wa.left + 4));
     // dock_top is passed in by the caller: the dwell handler already runs
     // inside SHARED.lock(), and re-locking it here is a same-thread
     // std::sync::Mutex re-entry — a permanent deadlock that froze the whole
@@ -2507,7 +2625,7 @@ pub fn native_poll_config() {
     static LAST_SIG: Mutex<String> = Mutex::new(String::new());
     let cfg = crate::dock::load();
     let sig: String = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         cfg.items
             .iter()
             .map(|i| i.path.clone())
@@ -2519,6 +2637,8 @@ pub fn native_poll_config() {
         cfg.settings.icon_spacing,
         cfg.settings.corner_radius,
         cfg.settings.y_offset,
+        cfg.settings.custom_x,
+        cfg.settings.monitor,
     );
     let changed = LAST_SIG
         .lock()
@@ -2532,38 +2652,8 @@ pub fn native_poll_config() {
         if let Ok(mut g) = SHARED.lock() {
             if let Some(sh) = g.as_mut() {
                 sh.items = load_native_items();
-                sh.icon_size = cfg.settings.icon_size;
-                sh.spacing = cfg.settings.icon_spacing;
-                sh.radius = cfg.settings.corner_radius;
-                sh.align = cfg.settings.align.clone();
-                sh.y_off = cfg.settings.y_offset;
-                sh.custom_x = cfg.settings.custom_x;
-                sh.width = compute_width(
-                    sh.icon_size,
-                    sh.spacing,
-                    sh.items.len(),
-                    sh.running.len(),
-                );
-                let wa = work_area();
-                sh.win_top = wa.bottom - sh.height - 4 - sh.y_off;
-                let dragging = DOCK_MOVE
-                    .lock()
-                    .map(|m| m.is_some())
-                    .unwrap_or(false);
-                if sh.hwnd != 0 && !dragging {
-                    unsafe {
-                        let x = align_x(&sh.align, &wa, sh.width, sh.custom_x);
-                        SetWindowPos(
-                            sh.hwnd,
-                            0,
-                            x,
-                            sh.win_top,
-                            sh.width,
-                            sh.height,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
-                }
+                apply_layout(sh, &cfg.settings, dock_scale(sh.hwnd));
+                dock_reposition(sh);
             }
         }
     }

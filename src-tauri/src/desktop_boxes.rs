@@ -257,8 +257,33 @@ pub fn create_mapped_box(folder: &str) -> Value {
     };
     let v = serde_json::to_value(&dto).unwrap_or_else(|_| serde_json::json!({}));
     file.boxes.push(dto);
-    save_boxes(&file);
+    let _ = save_boxes(&file);
     v
+}
+
+/// Pull stranded boxes back onto the desktop after a resolution or monitor
+/// change. Box rects are absolute CSS px over the wallpaper window, so a
+/// smaller desktop leaves the right/bottom ones off-screen and unclickable.
+/// Returns the number moved.
+pub fn clamp_to_desktop(width: f64, height: f64) -> usize {
+    if width < 200.0 || height < 200.0 {
+        return 0;
+    }
+    let mut file = load_boxes();
+    let mut moved = 0usize;
+    for b in file.boxes.iter_mut() {
+        let nx = b.x.clamp(0.0, (width - b.w).max(0.0));
+        let ny = b.y.clamp(0.0, (height - b.h).max(0.0));
+        if (nx - b.x).abs() > 0.5 || (ny - b.y).abs() > 0.5 {
+            b.x = nx;
+            b.y = ny;
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        let _ = save_boxes(&file);
+    }
+    moved
 }
 
 pub fn boxes_json() -> Value {

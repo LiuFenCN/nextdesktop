@@ -5,6 +5,12 @@ mod wallpaper_fx;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub mod monitors;
+
+#[cfg(windows)]
+mod display_watch;
+
 mod boxes_layer;
 
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
@@ -21,10 +27,12 @@ pub use windows::set_system_wallpaper;
 pub use windows::weather_occluders_debug;
 #[cfg(windows)]
 pub use windows::{
-    current_wallpaper_path, physical_display_and_work_height, raise_taskbar,
-    set_wallpaper_viewport, taskbar_accent_set, taskbar_autohide_set, wallpaper_rect_debug,
+    current_wallpaper_path, raise_taskbar, set_wallpaper_viewport, taskbar_accent_set,
+    taskbar_autohide_set, wallpaper_rect_debug,
 };
 pub use boxes_layer::{is_enabled, set_enabled, set_override, set_rects, start, HitRect};
+#[cfg(windows)]
+pub use display_watch::start as start_display_watch;
 
 pub fn apply_wallpaper_fill(fill: &str) {
     #[cfg(windows)]

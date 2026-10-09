@@ -17,6 +17,13 @@ pub struct FxConfigDto {
     /// wallpaper | immersive
     #[serde(alias = "overlay_mode")]
     pub overlay_mode: String,
+    /// Special-FX schedule window ("HH:mm", cross-midnight allowed).
+    /// `None` = not stated by this payload, keep what is stored; `Some("")`
+    /// = explicitly cleared. Partial saves (preset only) rely on this.
+    #[serde(alias = "schedule_start")]
+    pub schedule_start: Option<String>,
+    #[serde(alias = "schedule_end")]
+    pub schedule_end: Option<String>,
 }
 
 impl Default for FxConfigDto {
@@ -31,6 +38,21 @@ impl Default for FxConfigDto {
             wind_speed_kmh: 12.0,
             paused: false,
             overlay_mode: "wallpaper".into(),
+            schedule_start: None,
+            schedule_end: None,
+        }
+    }
+}
+
+impl FxConfigDto {
+    /// A payload that omits the schedule keeps the stored one — partial saves
+    /// (weather preset only) must not clear the user's window.
+    pub fn keep_schedule_from(&mut self, current: &Self) {
+        if self.schedule_start.is_none() {
+            self.schedule_start = current.schedule_start.clone();
+        }
+        if self.schedule_end.is_none() {
+            self.schedule_end = current.schedule_end.clone();
         }
     }
 }
@@ -38,7 +60,6 @@ impl Default for FxConfigDto {
 pub struct FxState {
     pub config: FxConfigDto,
 }
-
 impl Default for FxState {
     fn default() -> Self {
         Self {

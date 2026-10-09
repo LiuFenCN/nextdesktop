@@ -254,30 +254,16 @@ extern "system" {
 }
 
 fn work_area() -> Option<(i32, i32, u32, u32)> {
-    let mut rc = Rect {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            &mut rc as *mut Rect as *mut std::ffi::c_void,
-            0,
-        )
-    };
-    if ok == 0 {
+    let m = super::monitors::primary();
+    if m.work_width <= 0 || m.work_height <= 0 {
         return None;
     }
-    let w = (rc.right - rc.left).max(0) as u32;
-    let h = (rc.bottom - rc.top).max(0) as u32;
-    if w == 0 || h == 0 {
-        None
-    } else {
-        Some((rc.left, rc.top, w, h))
-    }
+    Some((
+        m.work_x,
+        m.work_y,
+        m.work_width as u32,
+        m.work_height as u32,
+    ))
 }
 
 // Win11 rounds top-level window corners by default — the wallpaper layer
@@ -941,18 +927,19 @@ pub fn taskbar_accent_set(mode: &str) -> Result<String, String> {
     })
 }
 
-fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
-    // Full physical screen. The rain layer now sits in the NORMAL band
-    // (HWND_TOP), so the topmost band (taskbar) always stays above it —
-    // no more taskbar burial, and the engine window covers the whole
-    // screen with the same cover-scaling the OS wallpaper uses (no seams).
+pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
+    // Full virtual desktop = the bounding box of every display, so a second
+    // monitor gets engine wallpaper instead of black. The rain layer now sits
+    // in the NORMAL band (HWND_TOP), so the topmost band (taskbar) always
+    // stays above it — no more taskbar burial, and the engine window covers
+    // the whole screen with the same cover-scaling the OS wallpaper uses.
     //
-    // OVERFLOW: the red-seam test proved the WebView2 content lags the
-    // window rect by a few px at left/bottom (SPI desktop leaks through and
-    // keeps showing the FIRST wallpaper). Grow the window 24px in every
-    // direction — the overflow is off-screen, and the leak is covered.
-    let (pw, ph) = physical_display();
-    let (px, py, pw2, ph2) = (-48, -48, pw + 96, ph + 96);
+    // OVERFLOW: the red-seam test proved the WebView2 content lags the window
+    // rect by a few px at left/bottom (SPI desktop leaks through and keeps
+    // showing the FIRST wallpaper). Grow the window in every direction — the
+    // overflow is off-screen, and the leak is covered.
+    let (vx, vy, vw, vh) = virtual_display();
+    let (px, py, pw2, ph2) = (vx - 48, vy - 48, vw + 96, vh + 96);
     let _ = app;
     if let Some(hwnd) = hwnd_to_tauri(window) {
         disable_round_corners(hwnd);
@@ -984,13 +971,6 @@ fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
     let _ = window.set_always_on_top(false);
     let _ = window.set_ignore_cursor_events(true);
     raise_taskbar();
-}
-
-/// (full-display width, work-area bottom edge) for dock placement.
-pub fn physical_display_and_work_height() -> (i32, i32) {
-    let (pw, _) = physical_display();
-    let (_, _, _, wh) = work_area_rect();
-    (pw, wh)
 }
 
 /// Strip the Win11 DWM accent border + keep the window out of Alt+Tab.
@@ -1271,11 +1251,13 @@ pub fn weather_layer_start(
     state.rain.lock().unwrap().stop();
     state.compositor.lock().unwrap().stop();
 
-    let (pw, ph) = physical_display();
+    let (vx, vy, vw, vh) = virtual_display();
     let (rw, rh) = match res_key {
         "720p" => (1280, 720),
         "1080p" => (1920, 1080),
-        "native" => (pw as usize, ph as usize),
+        // "native" = one buffer pixel per screen pixel of the whole desk
+        // (all monitors), which is what the overlay gets stretched to.
+        "native" => (vw.max(1) as usize, vh.max(1) as usize),
         _ => (1280, 720), // default: light buffer, scaled to screen
     };
 
@@ -1294,7 +1276,7 @@ pub fn weather_layer_start(
     let mut rain = state.rain.lock().unwrap();
     rain.set_params(params);
     // Native layered window: transparent + click-through, stretched to screen
-    let msg = rain.start_overlay((0, 0, pw, ph), (rw, rh), "NexDesk Weather")?;
+    let msg = rain.start_overlay((vx, vy, vw, vh), (rw, rh), "NexDesk Weather")?;
     // The rain layer is topmost and created after the taskbar — re-assert.
     raise_taskbar();
 
@@ -1369,11 +1351,19 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         if w < 80 || h < 60 {
             return None;
         }
-        // skip only TRUE desktop-covering ghosts (≥95% of the physical
-        // screen). The old 2000x1000 heuristic also swallowed maximized
-        // windows on 2560x1440 — the most common case for edge splash.
-        let (pw, ph) = physical_display();
-        if (w as i64) * (h as i64) * 100 >= (pw as i64) * (ph as i64) * 95 {
+        // skip only TRUE desktop-covering ghosts (≥95% of the display the
+        // window actually sits on). The old 2000x1000 heuristic also
+        // swallowed maximized windows on 2560x1440 — the most common case
+        // for edge splash; comparing against the primary alone would do the
+        // same thing to a full-screen window on a second monitor.
+        let center = super::monitors::from_point(
+            rc.left + w / 2,
+            rc.top + h / 2,
+        )
+        .unwrap_or_else(super::monitors::primary);
+        if (w as i64) * (h as i64) * 100
+            >= (center.width as i64) * (center.height as i64) * 95
+        {
             return None;
         }
         Some(rc)
@@ -1630,62 +1620,19 @@ pub fn weather_layer_stop(_app: &AppHandle, state: &State<'_, AppState>) -> Resu
 }
 
 fn physical_display() -> (i32, i32) {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<(i32, i32)> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            extern "system" {
-                fn GetSystemMetrics(n_index: i32) -> i32;
-            }
-            let w = unsafe { GetSystemMetrics(0) };
-            let h = unsafe { GetSystemMetrics(1) };
-            if w > 0 && h > 0 {
-                return (w, h);
-            }
-        }
-        (1920, 1080)
-    })
+    let m = super::monitors::primary();
+    (m.width, m.height)
+}
+
+/// Bounding box of every display: (x, y, width, height) in physical px.
+/// The wallpaper window spans this so a second screen is covered too.
+pub fn virtual_display() -> (i32, i32, i32, i32) {
+    super::monitors::virtual_bounds()
 }
 
 fn work_area_rect() -> (i32, i32, i32, i32) {
-    #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct Rc {
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-        }
-        extern "system" {
-            fn SystemParametersInfoW(
-                ui_action: u32,
-                ui_param: u32,
-                pv_param: *mut std::ffi::c_void,
-                f_win_ini: u32,
-            ) -> i32;
-        }
-        let mut rc = Rc {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        let ok = unsafe {
-            SystemParametersInfoW(
-                0x0030,
-                0,
-                &mut rc as *mut Rc as *mut std::ffi::c_void,
-                0,
-            )
-        };
-        if ok != 0 && rc.right > rc.left {
-            return (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
-        }
-    }
-    let (w, h) = physical_display();
-    (0, 0, w, h)
+    let m = super::monitors::primary();
+    (m.work_x, m.work_y, m.work_width, m.work_height)
 }
 
 /// Delete leftover wallpaper BMPs to keep disk usage low.
@@ -1907,8 +1854,8 @@ pub fn rain_debug_toplevel(state: &State<'_, AppState>) -> Result<String, String
     };
     let mut rain = state.rain.lock().unwrap();
     rain.set_params(params);
-    let (pw, ph) = physical_display();
-    let msg = rain.start_overlay((0, 0, pw, ph), (1280, 720), "NexDesk GDI Debug")?;
+    let (vx, vy, vw, vh) = virtual_display();
+    let msg = rain.start_overlay((vx, vy, vw, vh), (1280, 720), "NexDesk GDI Debug")?;
     Ok(format!("{msg} | {}", rain.status()))
 }
 

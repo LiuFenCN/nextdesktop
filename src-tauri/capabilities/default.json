@@ -5,10 +5,7 @@
   "windows": [
     "main",
     "wallpaper",
-    "fx",
     "panel",
-    "boxes",
-    "dock",
     "start"
   ],
   "permissions": [

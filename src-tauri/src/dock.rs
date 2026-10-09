@@ -47,6 +47,9 @@ pub struct DockSettings {
     /// Auto-hide the Windows taskbar while the dock runs. Opt-in — the
     /// old always-on behavior surprised users.
     pub autohide_taskbar: bool,
+    /// Display the dock anchors to. -1 = whichever display the dock window
+    /// currently sits on (updated when the user drags it across screens).
+    pub monitor: i32,
 }
 
 impl Default for DockSettings {
@@ -59,6 +62,7 @@ impl Default for DockSettings {
             y_offset: 0,
             custom_x: -1,
             autohide_taskbar: false,
+            monitor: -1,
         }
     }
 }
@@ -101,13 +105,17 @@ pub fn load() -> DockConfig {
 
 /// Persist the horizontal alignment after a dock drag
 /// ("left"|"center"|"right"|"custom" + physical x for custom).
-pub fn save_align_x(align: &str, custom_x: i32) -> Result<(), String> {
+pub fn save_align_x(align: &str, custom_x: i32, monitor: i32) -> Result<(), String> {
     let mut cfg = load();
-    if cfg.settings.align == align && cfg.settings.custom_x == custom_x {
+    if cfg.settings.align == align
+        && cfg.settings.custom_x == custom_x
+        && cfg.settings.monitor == monitor
+    {
         return Ok(());
     }
     cfg.settings.align = align.to_string();
     cfg.settings.custom_x = custom_x;
+    cfg.settings.monitor = monitor;
     save(&cfg)
 }
 

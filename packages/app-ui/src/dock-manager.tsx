@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type React from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
 type DockItem = { name: string; path: string; icon: string };
@@ -30,6 +31,18 @@ type DockSettings = {
   yOffset: number;
   customX?: number;
   autohideTaskbar?: boolean;
+  /** Display the dock anchors to; -1 = whichever display it sits on. */
+  monitor?: number;
+};
+
+type DisplayInfo = {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  dpi: number;
+  scale: number;
+  primary: boolean;
 };
 
 export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
@@ -43,7 +56,9 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     autohideTaskbar: false,
     cornerRadius: 22,
     yOffset: 0,
+    monitor: -1,
   });
+  const [displays, setDisplays] = useState<DisplayInfo[]>([]);
 
   const reload = useCallback(async () => {
     try {
@@ -51,6 +66,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
       setItems(r.items || []);
       setEnabled(r.enabled === true);
       setBlocked((await invoke<string[]>("dock_blocked")) || []);
+      setDisplays((await invoke<DisplayInfo[]>("display_monitors")) || []);
       const s = await invoke<DockSettings>("dock_get_settings");
       if (s && s.iconSize) setSettings(s);
     } catch {
@@ -60,6 +76,11 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
 
   useEffect(() => {
     void reload();
+    // A resolution/monitor change rewrites the picker's option list.
+    const un = listen("nexdesk://display", () => void reload());
+    return () => {
+      void un.then((f) => f());
+    };
   }, [reload]);
 
   const toggle = useCallback(async () => {
@@ -83,6 +104,8 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           iconSpacing: next.iconSpacing,
           cornerRadius: next.cornerRadius,
           yOffset: next.yOffset,
+          autohideTaskbar: next.autohideTaskbar === true,
+          monitor: next.monitor ?? -1,
         });
         onLog("Dock 外观已更新");
       } catch (e) {
@@ -304,6 +327,27 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
             <option value="right">右侧</option>
           </select>
         </label>
+
+        {displays.length > 1 && (
+          <label style={{ display: "block", fontSize: 12, margin: "6px 0" }}>
+            所在屏幕:
+            <select
+              value={settings.monitor ?? -1}
+              onChange={(e) =>
+                void saveSettings({ ...settings, monitor: Number(e.target.value) })
+              }
+              style={{ ...btn, marginLeft: 8 }}
+            >
+              <option value={-1}>跟随拖放(当前屏幕)</option>
+              {displays.map((d) => (
+                <option key={d.index} value={d.index}>
+                  {d.index + 1}. {d.width}×{d.height}
+                  {d.primary ? " 主屏" : ""} {Math.round(d.scale * 100)}%
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
         {[
           { key: "iconSize" as const, label: "图标大小", min: 32, max: 72, step: 2 },

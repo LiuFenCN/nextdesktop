@@ -20,7 +20,8 @@ where npm >nul 2>&1 || (
   echo [nexdesk] ERROR: npm not found on PATH. Install Node.js 20+.
   popd & exit /b 127
 )
-set "NPM_CMD=npm"
+REM npm must be called UNQUOTED: call "npm" resolves npm.cmd through a path
+REM that breaks its own %~dp0 lookup (npm-prefix.js MODULE_NOT_FOUND).
 
 where cargo >nul 2>&1 && set "CARGO_CMD=cargo"
 if not defined CARGO_CMD if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "CARGO_CMD=%USERPROFILE%\.cargo\bin\cargo.exe"
@@ -41,9 +42,9 @@ echo.
 echo ---- [1/3] frontend ----
 if not exist "%ROOT%\node_modules\@tauri-apps\cli" (
   echo    installing dependencies...
-  call "%NPM_CMD%" install --no-audit --no-fund || (echo [nexdesk] npm install failed & popd & exit /b 1)
+  call npm install --no-audit --no-fund || (echo [nexdesk] npm install failed & popd & exit /b 1)
 )
-call "%NPM_CMD%" run build || (echo [nexdesk] frontend build failed & popd & exit /b 1)
+call npm run build || (echo [nexdesk] frontend build failed & popd & exit /b 1)
 
 echo ---- [2/3] rust ----
 cd /d "%ROOT%\src-tauri"
@@ -56,7 +57,7 @@ if not exist "%BUILT%" (
   echo [nexdesk] ERROR: expected output missing: %BUILT%
   popd & exit /b 1
 )
-copy /Y "%BUILT%" "%ROOT%\NexDesk.exe" >nul
+copy /Y "%BUILT%" "%ROOT%\NexDesk.exe" >nul || (echo [nexdesk] ERROR: could not replace NexDesk.exe - it is still running, exit it first. The fresh binary is at %BUILT% & popd & exit /b 1)
 echo.
 echo OK: %ROOT%\NexDesk.exe
 popd

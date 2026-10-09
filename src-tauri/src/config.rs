@@ -150,6 +150,12 @@ pub struct AppConfig {
     pub default_wallpaper_done: bool,
     /// OS wallpaper before NexDesk first touched it — restored on exit.
     pub original_wallpaper: String,
+    /// Special-FX settings, persisted so a restart keeps the preset, the
+    /// intensity and the schedule window the user chose.
+    pub fx: crate::fx::FxConfigDto,
+    /// Taskbar accent picked in the panel. Re-applied at launch; exit still
+    /// restores the stock taskbar, so this is intent, not current state.
+    pub taskbar_accent: String,
 }
 
 impl Default for AppConfig {
@@ -173,6 +179,8 @@ impl Default for AppConfig {
             wallpaper_fill: "fill".into(),
             default_wallpaper_done: false,
             original_wallpaper: String::new(),
+            fx: crate::fx::FxConfigDto::default(),
+            taskbar_accent: "off".into(),
         }
     }
 }

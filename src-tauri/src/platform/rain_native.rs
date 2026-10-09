@@ -149,7 +149,6 @@ extern "system" {
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
-    fn GetSystemMetrics(n: i32) -> i32;
     fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> BOOL;
     fn TranslateMessage(msg: *const Msg) -> BOOL;
     fn DispatchMessageW(msg: *const Msg) -> LRESULT;
@@ -293,6 +292,9 @@ pub struct RainOverlay {
     handle: Option<JoinHandle<()>>,
     hwnd: Option<HWND>,
     last_msg: String,
+    /// Buffer resolution of the live overlay — the display watcher replays it
+    /// against new desktop bounds instead of guessing a quality level.
+    last_render: Option<(usize, usize)>,
 }
 
 impl Default for RainOverlay {
@@ -309,6 +311,7 @@ impl RainOverlay {
             handle: None,
             hwnd: None,
             last_msg: "off".into(),
+            last_render: None,
         }
     }
 
@@ -345,6 +348,7 @@ impl RainOverlay {
             }
         }
         self.hwnd = None;
+        self.last_render = None;
         self.last_msg = "stopped".into();
     }
 
@@ -357,6 +361,7 @@ impl RainOverlay {
         self.stop();
         let (x, y, w, h) = window;
         let (rw, rh) = (render.0.clamp(320, 1920), render.1.clamp(240, 1080));
+        self.last_render = Some((rw, rh));
         let params = self.params.clone();
         let running = self.running.clone();
         running.store(true, Ordering::SeqCst);
@@ -432,11 +437,16 @@ impl RainOverlay {
     }
 
     pub fn start_desktop(&mut self) -> Result<String, String> {
-        let (w, h) = (
-            unsafe { GetSystemMetrics(0) },
-            unsafe { GetSystemMetrics(1) },
-        );
-        self.start_overlay((0, 0, w, h), (960, 540), "desktop")
+        let (x, y, w, h) = super::monitors::virtual_bounds();
+        self.start_overlay((x, y, w, h), (960, 540), "desktop")
+    }
+
+    /// Re-mount the live overlay at `window` (the new virtual desktop bounds),
+    /// keeping the buffer resolution it started with. Only meaningful while
+    /// running — callers check `is_running()` first.
+    pub fn rematch_display(&mut self, window: (i32, i32, i32, i32)) -> Result<String, String> {
+        let render = self.last_render.ok_or("weather overlay not running")?;
+        self.start_overlay(window, render, "rematch")
     }
 }
 

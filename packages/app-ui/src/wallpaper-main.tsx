@@ -56,20 +56,13 @@ function WallpaperView() {
 
   const mediaSrc = useMemo(() => toDisplaySrc(payload.path), [payload.path]);
 
-  /** Special-FX schedule lives in localStorage (shared across windows). */
-  const applySchedule = (c: FxConfig): FxConfig => ({
-    ...c,
-    scheduleStart: localStorage.getItem("nexdesk.fxStart") || "",
-    scheduleEnd: localStorage.getItem("nexdesk.fxEnd") || "",
-  });
-
   useEffect(() => {
     void invoke<WallpaperPayload>("wallpaper_current")
       .then(setPayload)
       .catch(() => undefined);
     void invoke<FxConfig>("fx_get_config")
       .then((c) => {
-        fxConfigRef.current = applySchedule({ ...DEFAULT_FX_CONFIG, ...c });
+        fxConfigRef.current = { ...DEFAULT_FX_CONFIG, ...c };
       })
       .catch(() => undefined);
     void invoke<{ layerEnabled?: boolean }>("boxes_get")
@@ -90,7 +83,7 @@ function WallpaperView() {
       setImgError("");
     });
     const unFx = listen<FxConfig>("fx://config", (e) => {
-      fxConfigRef.current = applySchedule({ ...DEFAULT_FX_CONFIG, ...e.payload });
+      fxConfigRef.current = { ...DEFAULT_FX_CONFIG, ...e.payload };
     });
     const unBoxes = listen<{ layerEnabled?: boolean }>("boxes://state", (e) => {
       setLayerEnabled(e.payload.layerEnabled === true);
