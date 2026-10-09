@@ -4,6 +4,9 @@
 //! never lock long. Hook only sets a flag; a worker thread does the work.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 #[allow(non_camel_case_types)]
 type HWND = isize;
@@ -22,14 +25,32 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WH_MOUSE_LL: i32 = 14;
 const WM_APP_MENU: u32 = 0x8000 + 7; // WM_APP+n
 const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MOUSEMOVE: u32 = 0x0200;
 const HC_ACTION: i32 = 0;
 const WM_HOTKEY: u32 = 0x0312;
+
+/// Hot-corner re-read rate while mouse events stream in.
+const CORNER_INTERVAL: Duration = Duration::from_millis(80);
+/// Safety ticks: long once the hook is proven to fire, short if it never did.
+const HOOKED_TICK: Duration = Duration::from_millis(5000);
+const POLLED_TICK: Duration = Duration::from_millis(250);
 
 static ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static DBLCLICK_PENDING: AtomicBool = AtomicBool::new(false);
 static RCLICK_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOUSE_EVENT_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+
+static WORKER_TX: OnceLock<SyncSender<()>> = OnceLock::new();
+
+/// `try_send` on a 1-slot channel: a queued token already means "wake up",
+/// so a full channel is coalescing, not a dropped event.
+fn wake_worker() {
+    if let Some(tx) = WORKER_TX.get() {
+        let _ = tx.try_send(());
+    }
+}
 
 #[link(name = "user32")]
 extern "system" {
@@ -171,6 +192,13 @@ pub fn icons_hidden() -> bool {
 
 /// Mouse hook: ONLY sets a flag. Work happens on worker thread.
 unsafe extern "system" fn mouse_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if n_code == HC_ACTION && wparam as u32 == WM_MOUSEMOVE {
+        // One wake feeds the hot corner here and the boxes hit-test in
+        // `platform::boxes_layer`; both rate-limit their own real work.
+        MOUSE_EVENT_SEEN.store(true, Ordering::SeqCst);
+        wake_worker();
+        crate::platform::notify_cursor_moved();
+    }
     if n_code == HC_ACTION && wparam as u32 == WM_RBUTTONUP {
         let hook = lparam as *const MsllHook;
         if !hook.is_null() {
@@ -178,6 +206,7 @@ unsafe extern "system" fn mouse_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM
             let hwnd = WindowFromPoint(pt);
             if is_desktop_hwnd(hwnd) {
                 RCLICK_PENDING.store(true, Ordering::SeqCst);
+                wake_worker();
             }
         }
     }
@@ -189,6 +218,7 @@ unsafe extern "system" fn mouse_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM
             let hwnd = WindowFromPoint(pt);
             if is_desktop_hwnd(hwnd) {
                 DBLCLICK_PENDING.store(true, Ordering::SeqCst);
+                wake_worker();
             }
         }
     }
@@ -199,11 +229,34 @@ pub fn install_desktop_dblclick_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let _ = WORKER_TX.set(tx);
     unsafe {
         let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), 0, 0);
     }
     // Worker consumes pending flags — keeps hook free.
-    std::thread::spawn(|| loop {
+    std::thread::Builder::new()
+        .name("nexdesk-shell-worker".into())
+        .spawn(move || shell_worker(rx))
+        .ok();
+}
+
+/// Wakes on hook events instead of polling. The tick only exists so the hot
+/// corner keeps working if the low-level hook is never installed (or is
+/// unbound by Windows after a timeout).
+fn shell_worker(rx: Receiver<()>) {
+    let mut inside = false;
+    let mut next_corner = Instant::now();
+    loop {
+        let tick = if MOUSE_EVENT_SEEN.load(Ordering::SeqCst) {
+            HOOKED_TICK
+        } else {
+            POLLED_TICK
+        };
+        match rx.recv_timeout(tick) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        }
         if DBLCLICK_PENDING.swap(false, Ordering::SeqCst) {
             let hidden = toggle_desktop_icons();
             crate::platform::emit_desktop_icons_event(hidden);
@@ -223,8 +276,17 @@ pub fn install_desktop_dblclick_hook() {
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
-    });
+        if Instant::now() >= next_corner {
+            next_corner = Instant::now() + CORNER_INTERVAL;
+            let now = cursor_in_hot_corner();
+            if now && !inside {
+                inside = true;
+                crate::platform::emit_show_panel_event();
+            } else if !now {
+                inside = false;
+            }
+        }
+    }
 }
 
 pub fn cursor_in_hot_corner() -> bool {
@@ -436,23 +498,6 @@ pub fn spawn_hotkey_thread() {
         }
     });
 }
-
-pub fn spawn_hotcorner_thread() {
-    std::thread::spawn(|| {
-        let mut inside = false;
-        loop {
-            let now = cursor_in_hot_corner();
-            if now && !inside {
-                inside = true;
-                crate::platform::emit_show_panel_event();
-            } else if !now {
-                inside = false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(280));
-        }
-    });
-}
-
 
 /// Write Explorer's HideIcons value directly — spawning powershell per
 /// toggle cost a cold ~1-2s burst on every startup/toggle.

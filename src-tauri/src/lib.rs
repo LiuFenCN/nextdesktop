@@ -568,7 +568,9 @@ fn dock_get() -> serde_json::Value {
 
 #[tauri::command]
 fn dock_add(paths: Vec<String>) -> Result<serde_json::Value, String> {
-    dock::add_items(&paths)
+    let v = dock::add_items(&paths)?;
+    dock_native::native_request_config_reload();
+    Ok(v)
 }
 
 #[tauri::command]
@@ -584,12 +586,16 @@ fn folder_items(path: String, limit: usize) -> serde_json::Value {
 
 #[tauri::command]
 fn dock_remove(index: usize) -> Result<serde_json::Value, String> {
-    dock::remove_item(index)
+    let v = dock::remove_item(index)?;
+    dock_native::native_request_config_reload();
+    Ok(v)
 }
 
 #[tauri::command]
 fn dock_move(from: usize, to: usize) -> Result<serde_json::Value, String> {
-    dock::move_item(from, to)
+    let v = dock::move_item(from, to)?;
+    dock_native::native_request_config_reload();
+    Ok(v)
 }
 
 #[tauri::command]
@@ -634,12 +640,16 @@ fn open_settings() -> Result<(), String> {
 
 #[tauri::command]
 fn dock_block(exe: String) -> Result<usize, String> {
-    dock::block_app(&exe)
+    let n = dock::block_app(&exe)?;
+    dock_native::native_request_config_reload();
+    Ok(n)
 }
 
 #[tauri::command]
 fn dock_unblock(exe: String) -> Result<usize, String> {
-    dock::unblock_app(&exe)
+    let n = dock::unblock_app(&exe)?;
+    dock_native::native_request_config_reload();
+    Ok(n)
 }
 
 #[tauri::command]
@@ -706,6 +716,7 @@ fn dock_set_settings(
     };
     dock::set_settings(settings.clone())?;
     let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
+    dock_native::native_request_config_reload();
     Ok(())
 }
 
@@ -1184,17 +1195,28 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("nexdesk-auto-switch".into())
         .spawn(move || {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let _ = config::SWITCH_WAKE.set(tx);
             let mut last = std::time::Instant::now();
+            // Next wake: 2 s to read the setting once, then sleep to the
+            // deadline. `set_switch_interval` nudges the channel, so a changed
+            // interval applies at once instead of on the next tick; the 5 s cap
+            // self-corrects if a nudge is ever lost.
+            let mut wait = std::time::Duration::from_secs(2);
             loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                let _ = rx.recv_timeout(wait);
                 let sec = config::load().switch_interval_sec;
                 if sec == 0 {
                     last = std::time::Instant::now();
+                    wait = std::time::Duration::from_secs(3600);
                     continue;
                 }
-                if last.elapsed() < std::time::Duration::from_secs(u64::from(sec)) {
+                let period = std::time::Duration::from_secs(u64::from(sec));
+                if last.elapsed() < period {
+                    wait = (period - last.elapsed()).min(std::time::Duration::from_secs(5));
                     continue;
                 }
+                wait = std::time::Duration::from_secs(5);
                 last = std::time::Instant::now();
                 let state = app.state::<AppState>();
                 let mut cfg = config::load();
@@ -1563,7 +1585,6 @@ pub fn run() {
             setup_tray(app)?;
             desktop_shell::install_desktop_dblclick_hook();
             desktop_shell::spawn_hotkey_thread();
-            desktop_shell::spawn_hotcorner_thread();
             restore_boxes_layer(app.handle().clone());
             // Resolution / monitor changes must re-fit the wallpaper window,
             // the weather overlay and the dock instead of needing a restart.
@@ -1589,13 +1610,6 @@ pub fn run() {
             spawn_auto_switch(app.handle().clone());
             // Daily desktop backup (keeps 7).
             desktop_boxes::backup_daily();
-            // Config poll so manager-card edits reach the native dock.
-            tauri::async_runtime::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                    dock_native::native_poll_config();
-                }
-            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1663,17 +1677,27 @@ fn restore_boxes_layer(app: AppHandle) {
     });
 }
 
+/// Debug log (`%TEMP%/nexdesk-boxes-debug.log`), appended then rotated to a
+/// single `.1` generation past ~1 MiB. Appends (O(1)) instead of rewriting
+/// the whole file — this used to be called per Win32 message.
 fn blog(msg: &str) {
     use std::fmt::Write as _;
+    use std::io::Write as _;
     let path = std::env::temp_dir().join("nexdesk-boxes-debug.log");
-    let mut out = std::fs::read_to_string(&path).unwrap_or_default();
+    const MAX_BYTES: u64 = 1024 * 1024;
+    if std::fs::metadata(&path).map(|m| m.len() > MAX_BYTES).unwrap_or(false) {
+        let _ = std::fs::rename(&path, std::env::temp_dir().join("nexdesk-boxes-debug.log.1"));
+    }
+    let mut line = String::with_capacity(msg.len() + 16);
     let _ = writeln!(
-        out,
+        line,
         "[{}] {}",
         chrono::Local::now().format("%H:%M:%S%.3f"),
         msg
     );
-    let _ = std::fs::write(path, out);
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu, MenuItem};

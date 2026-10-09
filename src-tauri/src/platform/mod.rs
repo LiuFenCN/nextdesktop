@@ -30,7 +30,7 @@ pub use windows::{
     current_wallpaper_path, raise_taskbar, set_wallpaper_viewport, taskbar_accent_set,
     taskbar_autohide_set, wallpaper_rect_debug,
 };
-pub use boxes_layer::{is_enabled, set_enabled, set_override, set_rects, start, HitRect};
+pub use boxes_layer::{is_enabled, notify_cursor_moved, set_enabled, set_override, set_rects, start, HitRect};
 #[cfg(windows)]
 pub use display_watch::start as start_display_watch;
 
@@ -441,6 +441,10 @@ static START_SHOWN_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync:
 #[cfg(windows)]
 static START_AUTOHIDE_AT: std::sync::Mutex<Option<std::time::Instant>> =
     std::sync::Mutex::new(None);
+/// Set while the start menu is on screen — the guard only needs tight
+/// polling while it can actually lose focus. Not cfg-gated: the toggle path
+/// that maintains it compiles on every platform.
+static START_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Auto-close the start menu when focus moves elsewhere (click on desktop /
 /// any app / dock). Runs as a plain Win32 poller — no Tauri event-loop
@@ -466,13 +470,22 @@ fn start_focus_guard() {
         .spawn(move || {
             let title: Vec<u16> = "NexDesk Start\0".encode_utf16().collect();
             loop {
-                std::thread::sleep(Duration::from_millis(150));
+                // FindWindowW walks every top-level window, so only do it at
+                // auto-hide granularity while the menu is actually up; closed,
+                // a slow tick is enough (nothing can be lost in between).
+                let tick = if START_OPEN.load(AtomicOrdering::SeqCst) {
+                    Duration::from_millis(150)
+                } else {
+                    Duration::from_millis(2000)
+                };
+                std::thread::sleep(tick);
                 let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
                 if hwnd == 0 {
                     continue;
                 }
                 let visible = unsafe { IsWindowVisible(hwnd) } != 0;
                 if !visible {
+                    START_OPEN.store(false, AtomicOrdering::SeqCst);
                     continue;
                 }
                 let fg = unsafe { GetForegroundWindow() };
@@ -500,6 +513,7 @@ fn start_focus_guard() {
                     unsafe {
                         ShowWindow(hwnd, 0);
                     }
+                    START_OPEN.store(false, AtomicOrdering::SeqCst);
                     let _ = crate::platform::START_AUTOHIDE_AT
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -511,6 +525,7 @@ fn start_focus_guard() {
                 unsafe {
                     ShowWindow(hwnd, 0);
                 }
+                START_OPEN.store(false, AtomicOrdering::SeqCst);
                 START_EVER_FOCUSED.store(false, AtomicOrdering::SeqCst);
                 let _ = crate::platform::START_AUTOHIDE_AT
                     .lock()
@@ -549,9 +564,11 @@ fn toggle_start_menu_on_main(app: &tauri::AppHandle) {
         return;
     };
     if w.is_visible().unwrap_or(false) {
+        START_OPEN.store(false, AtomicOrdering::SeqCst);
         let _ = w.hide();
         return;
     }
+    START_OPEN.store(true, AtomicOrdering::SeqCst);
     let _ = w.show();
     let _ = w.set_focus();
     #[cfg(windows)]

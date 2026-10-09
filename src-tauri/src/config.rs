@@ -1,9 +1,16 @@
 //! Fast file scan: NO image decode. Thumbs are generated later on demand.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::SyncSender;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+/// The rotation thread registers its waker here, so changing the interval
+/// takes effect immediately — it used to re-read the whole config every 2 s
+/// just to find out.
+pub static SWITCH_WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
 
 const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const VID_EXT: &[&str] = &["mp4", "webm", "mov", "mkv", "avi"];
@@ -452,6 +459,9 @@ pub fn set_switch_interval(sec: u32) -> Result<AppConfig, String> {
     let mut cfg = load();
     cfg.switch_interval_sec = sec;
     save(&cfg)?;
+    if let Some(tx) = SWITCH_WAKE.get() {
+        let _ = tx.try_send(());
+    }
     Ok(cfg)
 }
 

@@ -6,10 +6,12 @@
 //   thumbnail (DwmRegisterThumbnail). DWM thumbnails refuse layered
 //   destinations — the previous in-dock preview crashed ntdll for exactly
 //   that reason.
-// - Config sync: items re-read every 1.5s so the manager card stays the
-//   source of truth.
+// - Config sync: the dock-mutating commands post WM_APP_RELOAD, so the dock
+//   thread re-reads the manager card's config on demand (nothing polls disk).
+// - Running apps: a WinEvent hook flags window create/destroy/show/hide, so
+//   the strip reacts immediately instead of waiting for a fixed-interval walk.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 type HWND = isize;
@@ -36,6 +38,10 @@ const WM_NCHITTEST: u32 = 0x0084;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 /// Per-monitor DPI change (sent to the window that is moving/scaling).
 const WM_DPICHANGED: u32 = 0x02E0;
+/// Posted by the dock commands: reload the config from disk. Kept on the dock
+/// thread because a layered window must only be moved/painted by its own
+/// thread, and the caller may already be holding SHARED.
+const WM_APP_RELOAD: u32 = 0x8000 + 3;
 const HTCLIENT: isize = 1;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_NOSIZE: u32 = 0x0001;
@@ -270,6 +276,84 @@ struct SharedDock {
 
 static SHARED: Mutex<Option<SharedDock>> = Mutex::new(None);
 static THREAD_ALIVE: AtomicBool = AtomicBool::new(false);
+/// Mirror of `SHARED.hwnd` for callers that must not touch SHARED — re-locking
+/// it on a thread that already holds it deadlocks the dock and then the app.
+static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Set by the WinEvent hook whenever a top-level window appeared, vanished,
+/// minimized or reordered; the dock thread consumes it.
+static RUNNING_DIRTY: AtomicBool = AtomicBool::new(false);
+static WEVENT_HOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+const EVENT_OBJECT_CREATE: u32 = 0x8000;
+const EVENT_OBJECT_REORDER: u32 = 0x8004;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const OBJID_WINDOW: i32 = 0;
+const CHILDID_SELF: i32 = 0;
+const WINEVENT_OUTOFCONTEXT: u32 = 0;
+const WINEVENT_SKIPOWNPROCESS: u32 = 2;
+
+type WinEventProc = unsafe extern "system" fn(usize, u32, HWND, i32, i32, u32, u32);
+
+extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod: usize,
+        pfn: Option<WinEventProc>,
+        id_process: u32,
+        id_thread: u32,
+        flags: u32,
+    ) -> usize;
+    fn UnhookWinEvent(hook: usize) -> BOOL;
+}
+
+/// Runs on the dock thread from inside its message pump: flag only, no locks,
+/// no allocation — the refresh itself happens in the frame loop.
+unsafe extern "system" fn wevent_proc(
+    _hook: usize,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == 0 {
+        return;
+    }
+    RUNNING_DIRTY.store(true, Ordering::Relaxed);
+}
+
+fn wevent_install() {
+    unsafe {
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let ranges = [
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        ];
+        for (slot, (min, max)) in WEVENT_HOOKS.iter().zip(ranges) {
+            if slot.load(Ordering::SeqCst) != 0 {
+                continue;
+            }
+            slot.store(
+                SetWinEventHook(min, max, 0, Some(wevent_proc), 0, 0, flags),
+                Ordering::SeqCst,
+            );
+        }
+    }
+}
+
+fn wevent_remove() {
+    for slot in WEVENT_HOOKS.iter() {
+        let h = slot.swap(0, Ordering::SeqCst);
+        if h != 0 {
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct DockMoveState {
@@ -1243,6 +1327,10 @@ unsafe extern "system" fn dock_wnd_proc(
             0
         }
         WM_NCHITTEST => HTCLIENT,
+        WM_APP_RELOAD => {
+            dock_reload_config();
+            0
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             // Geometry changed under us — re-derive the anchor display, its DPI
             // and the capsule layout. Safe to lock SHARED here: the frame loop
@@ -1663,6 +1751,10 @@ fn dock_thread(on: bool) {
             return;
         }
         crate::blog(&format!("native dock: hwnd={hwnd}"));
+        DOCK_HWND.store(hwnd, Ordering::SeqCst);
+        // Out-of-context WinEvent hooks are delivered to this thread's queue,
+        // so install them here, where the pump runs.
+        wevent_install();
         if let Ok(mut g) = SHARED.lock() {
             if let Some(sh) = g.as_mut() {
                 sh.hwnd = hwnd;
@@ -1677,7 +1769,8 @@ fn dock_thread(on: bool) {
         let mut frame_last = std::time::Instant::now();
         let frame_dt = std::time::Duration::from_millis(16);
         let mut run_last = std::time::Instant::now();
-        let run_dt = std::time::Duration::from_millis(2000);
+        let run_dt = std::time::Duration::from_millis(4000);
+        let run_min = std::time::Duration::from_millis(120);
         loop {
             let mut msg = Msg {
                 hwnd: 0,
@@ -1785,8 +1878,16 @@ fn dock_thread(on: bool) {
                     }
                 }
             }
-            // Periodic running-window refresh keeps z-order/count fresh.
-            if run_last.elapsed() >= run_dt {
+            // Running-window freshness: the WinEvent hook flags real changes,
+            // so a launch/close/minimize shows up on the next frame instead of
+            // after a fixed interval. The 4s tick is the safety net for
+            // z-order moves no hooked event reports. Rate-limited because a
+            // busy desktop (dragging windows, installers) would otherwise turn
+            // this into a per-frame EnumWindows.
+            let run_elapsed = run_last.elapsed();
+            if run_elapsed >= run_min
+                && (RUNNING_DIRTY.swap(false, Ordering::SeqCst) || run_elapsed >= run_dt)
+            {
                 run_last = std::time::Instant::now();
                 let mut fresh = load_running_native();
                 if let Ok(mut g) = SHARED.lock() {
@@ -1866,6 +1967,8 @@ fn dock_thread(on: bool) {
             }
         }
         dock_preview_hide();
+        DOCK_HWND.store(0, Ordering::SeqCst);
+        wevent_remove();
         THREAD_ALIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -2617,44 +2720,30 @@ fn dock_preview_hide() {
         }
     }
 }
-/// Periodic config poll: reload items when the manager card changes them.
-pub fn native_poll_config() {
-    if !THREAD_ALIVE.load(Ordering::SeqCst) {
+/// Reload items/layout from the on-disk config. Only ever runs on the dock
+/// thread (WM_APP_RELOAD): a layered window must not be moved or painted from
+/// another thread.
+fn dock_reload_config() {
+    let cfg = crate::dock::load();
+    if let Ok(mut g) = SHARED.lock() {
+        if let Some(sh) = g.as_mut() {
+            sh.items = load_native_items();
+            apply_layout(sh, &cfg.settings, dock_scale(sh.hwnd));
+            dock_reposition(sh);
+        }
+    }
+    // The blocked list and the pinned set both feed the running strip.
+    RUNNING_DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// Queue a config reload on the dock thread. Safe to call from any thread and
+/// while SHARED is held: it only posts a message.
+pub fn native_request_config_reload() {
+    let hwnd = DOCK_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 || !THREAD_ALIVE.load(Ordering::SeqCst) {
         return;
     }
-    static LAST_SIG: Mutex<String> = Mutex::new(String::new());
-    let cfg = crate::dock::load();
-    let sig: String = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        cfg.items
-            .iter()
-            .map(|i| i.path.clone())
-            .collect::<Vec<_>>()
-            .join("|"),
-        cfg.blocked.join("|"),
-        cfg.settings.align,
-        cfg.settings.icon_size,
-        cfg.settings.icon_spacing,
-        cfg.settings.corner_radius,
-        cfg.settings.y_offset,
-        cfg.settings.custom_x,
-        cfg.settings.monitor,
-    );
-    let changed = LAST_SIG
-        .lock()
-        .map(|mut g| {
-            let changed = *g != sig;
-            *g = sig;
-            changed
-        })
-        .unwrap_or(false);
-    if changed {
-        if let Ok(mut g) = SHARED.lock() {
-            if let Some(sh) = g.as_mut() {
-                sh.items = load_native_items();
-                apply_layout(sh, &cfg.settings, dock_scale(sh.hwnd));
-                dock_reposition(sh);
-            }
-        }
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_APP_RELOAD, 0, 0);
     }
 }
