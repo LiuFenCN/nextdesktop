@@ -336,10 +336,11 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Running off AC on a machine that actually has a battery. Desktop PCs
-/// report `NO_SYSTEM_BATTERY` and never qualify, so the power-saver toggle
-/// stays harmless on them.
-pub fn on_battery() -> bool {
+/// `(has_battery, percent, on_ac)` — the crate's only `GetSystemPowerStatus`
+/// call site, shared by the dock's system area, its battery command and the
+/// power-saver pause. Desktop PCs report `NO_SYSTEM_BATTERY`, so `has_battery`
+/// is false there and callers skip the battery UI entirely.
+pub fn power_status() -> (bool, u8, bool) {
     extern "system" {
         fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
     }
@@ -354,6 +355,7 @@ pub fn on_battery() -> bool {
     }
     const NO_BATTERY: u8 = 128;
     const ON_AC: u8 = 1;
+    const UNKNOWN_PERCENT: u8 = 255;
     let mut sps = SystemPowerStatus {
         ac_line: 0,
         battery_flag: NO_BATTERY,
@@ -363,9 +365,26 @@ pub fn on_battery() -> bool {
         full_seconds: 0,
     };
     if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
-        return false;
+        return (false, 0, true);
     }
-    sps.battery_flag != NO_BATTERY && sps.ac_line != ON_AC
+    let percent = if sps.battery_percent == UNKNOWN_PERCENT {
+        0
+    } else {
+        sps.battery_percent.min(100)
+    };
+    (
+        sps.battery_flag != NO_BATTERY,
+        percent,
+        sps.ac_line == ON_AC,
+    )
+}
+
+/// Running off AC on a machine that actually has a battery. Desktop PCs
+/// report `NO_SYSTEM_BATTERY` and never qualify, so the power-saver toggle
+/// stays harmless on them.
+pub fn on_battery() -> bool {
+    let (has_battery, _, on_ac) = power_status();
+    has_battery && !on_ac
 }
 
 /// Current OS wallpaper path (HKCU\Control Panel\Desktop\WallPaper).

@@ -29,14 +29,19 @@ pub use windows::set_system_wallpaper;
 pub use windows::weather_occluders_debug;
 #[cfg(windows)]
 pub use windows::{
-    current_wallpaper_path, pid_alive, raise_taskbar, set_wallpaper_viewport, taskbar_accent_set,
-    taskbar_autohide_set, wallpaper_rect_debug,
+    current_wallpaper_path, pid_alive, power_status, raise_taskbar, set_wallpaper_viewport,
+    taskbar_accent_set, taskbar_autohide_set, wallpaper_rect_debug,
 };
 /// Non-Windows has no foreign-process probe, so a leftover run marker is
 /// always treated as a dirty exit — the restore steps are no-ops there.
 #[cfg(not(windows))]
 pub fn pid_alive(_pid: u32) -> bool {
     false
+}
+/// `(has_battery, percent, on_ac)` — no battery on any other platform.
+#[cfg(not(windows))]
+pub fn power_status() -> (bool, u8, bool) {
+    (false, 0, true)
 }
 pub use boxes_layer::{is_enabled, notify_cursor_moved, set_enabled, set_override, set_rects, start, HitRect};
 #[cfg(windows)]

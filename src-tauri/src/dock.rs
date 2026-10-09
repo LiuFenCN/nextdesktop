@@ -50,6 +50,13 @@ pub struct DockSettings {
     /// Display the dock anchors to. -1 = whichever display the dock window
     /// currently sits on (updated when the user drags it across screens).
     pub monitor: i32,
+    /// Clock/battery system area at the right end of the capsule. The WebView
+    /// dock had one; the native dock lost it, so it is opt-out, not opt-in.
+    pub show_clock: bool,
+    /// Add seconds to the time line (wider system area).
+    pub clock_seconds: bool,
+    /// Second line with the date under the time.
+    pub clock_date: bool,
 }
 
 impl Default for DockSettings {
@@ -63,6 +70,9 @@ impl Default for DockSettings {
             custom_x: -1,
             autohide_taskbar: false,
             monitor: -1,
+            show_clock: true,
+            clock_seconds: false,
+            clock_date: true,
         }
     }
 }
@@ -180,6 +190,27 @@ pub fn unblock_app(exe: &str) -> Result<usize, String> {
 pub fn set_settings(s: DockSettings) -> Result<(), String> {
     let mut cfg = load();
     cfg.settings = s;
+    save(&cfg)
+}
+
+/// Flip the clock/battery system-area flags. `None` = leave as-is. The dock's
+/// own right-click menu drives these, and `dock_set_settings` keeps them out
+/// of its payload, so a settings-slider save can never re-enable a hidden clock.
+pub fn set_clock_flags(
+    show: Option<bool>,
+    seconds: Option<bool>,
+    date: Option<bool>,
+) -> Result<(), String> {
+    let mut cfg = load();
+    if let Some(v) = show {
+        cfg.settings.show_clock = v;
+    }
+    if let Some(v) = seconds {
+        cfg.settings.clock_seconds = v;
+    }
+    if let Some(v) = date {
+        cfg.settings.clock_date = v;
+    }
     save(&cfg)
 }
 
@@ -909,40 +940,10 @@ pub fn close_window(_hwnd: isize) -> Result<(), String> {
     Err("仅 Windows".into())
 }
 
-/// Battery / AC status for the dock system area.
-#[cfg(windows)]
+/// Battery / AC status for the dock system area. The probe itself lives in
+/// `platform::power_status` — the dock overlay and the power-saver pause read
+/// the same numbers, so this is just the command-facing shape.
 pub fn battery_status() -> Value {
-    #[repr(C)]
-    struct SystemPowerStatus {
-        ac_line: u8,
-        battery_flag: u8,
-        battery_percent: u8,
-        reserved: u8,
-        battery_seconds: u32,
-        full_seconds: u32,
-    }
-    extern "system" {
-        fn GetSystemPowerStatus(sps: *mut SystemPowerStatus) -> i32;
-    }
-    let mut sps = SystemPowerStatus {
-        ac_line: 0,
-        battery_flag: 0,
-        battery_percent: 0,
-        reserved: 0,
-        battery_seconds: 0,
-        full_seconds: 0,
-    };
-    if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
-        return json!({ "available": false });
-    }
-    json!({
-        "available": sps.battery_flag != 128,
-        "percent": sps.battery_percent,
-        "ac": sps.ac_line == 1,
-    })
-}
-
-#[cfg(not(windows))]
-pub fn battery_status() -> Value {
-    json!({ "available": false })
+    let (available, percent, ac) = crate::platform::power_status();
+    json!({ "available": available, "percent": percent, "ac": ac })
 }

@@ -714,10 +714,27 @@ fn dock_set_settings(
         custom_x: custom_x.unwrap_or(current.custom_x),
         autohide_taskbar: autohide_taskbar.unwrap_or(current.autohide_taskbar),
         monitor: monitor.unwrap_or(current.monitor),
+        show_clock: current.show_clock,
+        clock_seconds: current.clock_seconds,
+        clock_date: current.clock_date,
     };
     dock::set_settings(settings.clone())?;
     let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
     config::set_autohide_forced(settings.autohide_taskbar);
+    dock_native::native_request_config_reload();
+    Ok(())
+}
+
+#[tauri::command]
+fn dock_set_clock_flags(
+    show: Option<bool>,
+    seconds: Option<bool>,
+    date: Option<bool>,
+) -> Result<(), String> {
+    // `None` = leave as-is, so the clock menu toggles one flag at a time and
+    // the settings card can bring the whole area back after a right-click hid
+    // it.
+    dock::set_clock_flags(show, seconds, date)?;
     dock_native::native_request_config_reload();
     Ok(())
 }
@@ -1548,6 +1565,7 @@ pub fn run() {
             dock_unblock,
             dock_blocked,
             dock_set_settings,
+            dock_set_clock_flags,
             dock_get_settings,
             display_monitors,
             user_name,

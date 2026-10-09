@@ -33,6 +33,9 @@ type DockSettings = {
   autohideTaskbar?: boolean;
   /** Display the dock anchors to; -1 = whichever display it sits on. */
   monitor?: number;
+  showClock?: boolean;
+  clockSeconds?: boolean;
+  clockDate?: boolean;
 };
 
 type DisplayInfo = {
@@ -44,6 +47,10 @@ type DisplayInfo = {
   scale: number;
   primary: boolean;
 };
+
+// Clock-area flags, saved through their own command so a slider save never
+// resurrects a hidden clock.
+type ClockKey = "showClock" | "clockSeconds" | "clockDate";
 
 export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
   const [enabled, setEnabled] = useState(false);
@@ -57,6 +64,9 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     cornerRadius: 22,
     yOffset: 0,
     monitor: -1,
+    showClock: true,
+    clockSeconds: false,
+    clockDate: true,
   });
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
 
@@ -108,6 +118,29 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           monitor: next.monitor ?? -1,
         });
         onLog("Dock 外观已更新");
+      } catch (e) {
+        onLog(String(e));
+      }
+    },
+    [onLog],
+  );
+
+  const saveClock = useCallback(
+    async (key: ClockKey, value: boolean) => {
+      setSettings((s) => {
+        const next = { ...s };
+        if (key === "showClock") next.showClock = value;
+        if (key === "clockSeconds") next.clockSeconds = value;
+        if (key === "clockDate") next.clockDate = value;
+        return next;
+      });
+      try {
+        // One flag per call: the Rust command treats null as "leave as-is".
+        await invoke("dock_set_clock_flags", {
+          show: key === "showClock" ? value : null,
+          seconds: key === "clockSeconds" ? value : null,
+          date: key === "clockDate" ? value : null,
+        });
       } catch (e) {
         onLog(String(e));
       }
@@ -374,6 +407,39 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
             <span style={{ width: 34, textAlign: "right", opacity: 0.8 }}>
               {settings[s.key]}
             </span>
+          </label>
+        ))}
+
+        {/* 时钟与电量(Dock 右端) */}
+        <div style={{ fontSize: 12, opacity: 0.7, margin: "14px 0 2px" }}>
+          时钟与电量
+        </div>
+        {(
+          [
+            ["showClock", "在 Dock 右端显示时钟", false],
+            ["clockSeconds", "显示秒", true],
+            ["clockDate", "显示日期", true],
+          ] as const
+        ).map(([key, label, needsClock]) => (
+          <label
+            key={key}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12,
+              margin: "6px 0",
+              cursor: needsClock && settings.showClock !== true ? "default" : "pointer",
+              opacity: needsClock && settings.showClock !== true ? 0.5 : 1,
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={settings[key] === true}
+              disabled={needsClock && settings.showClock !== true}
+              onChange={(e) => void saveClock(key, e.target.checked)}
+            />
+            {label}
           </label>
         ))}
       </div>
