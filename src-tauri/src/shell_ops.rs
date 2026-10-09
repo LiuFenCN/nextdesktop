@@ -293,6 +293,21 @@ pub fn known_desktop_dir() -> String {
     }
 }
 
+/// The all-users desktop (`%PUBLIC%\Desktop`) — where shortcuts installed for
+/// every account live, and what the panel's「公共桌面」button shows.
+pub fn public_desktop_dir() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("PUBLIC")
+            .map(|p| format!("{p}\\Desktop"))
+            .unwrap_or_else(|_| known_desktop_dir())
+    }
+    #[cfg(not(windows))]
+    {
+        known_desktop_dir()
+    }
+}
+
 #[cfg(windows)]
 mod known {
     use std::ffi::OsString;

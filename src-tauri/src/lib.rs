@@ -967,6 +967,11 @@ fn desktop_dir() -> String {
 }
 
 #[tauri::command]
+fn public_desktop_dir() -> String {
+    shell_ops::public_desktop_dir()
+}
+
+#[tauri::command]
 fn organize_preview(desktop_dir: String) -> serde_json::Value {
     desktop_boxes::organize_preview(&desktop_dir)
 }
@@ -1493,6 +1498,7 @@ pub fn run() {
             files_move,
             folder_create,
             desktop_dir,
+            public_desktop_dir,
             folder_list
         ])
         .setup(|app| {

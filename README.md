@@ -1,6 +1,7 @@
 # NexDesk
 
-跨平台桌面美化引擎：壁纸 + 天气特效 + **桌面盒子(DeskBox 式)** + 桌面分区。
+桌面美化引擎：壁纸 + 天气特效 + **桌面盒子(DeskBox 式)** + Dock + 桌面分区。
+当前实现面向 Windows（raw Win32/Shell FFI）；Linux/macOS 仅有窗口层回退，尚未实现。
 
 ## 技术栈
 
@@ -11,16 +12,23 @@
 ## 快速开始
 
 ```powershell
-# 依赖：Node 20+、Rust (rustup)、WebView2 Runtime
+# 依赖：Node 20+、Rust (rustup)、Visual Studio Build Tools(桌面 C++ 工作负载)、WebView2 Runtime
+# 所有脚本用 %~dp0 定位仓库根，不含机器专属绝对路径。
 
 npm install
-npm run build          # 构建前端 dist
-npm run tauri:dev      # 开发运行
+npm run build          # 只构建前端 dist
+npm run tauri:dev      # 开发运行（Vite + Tauri）
 
-# 直接构建 exe（推荐，scripts/build-nexdesk.cmd 会同时拷贝到仓库根目录）
-.\scripts\build-nexdesk.cmd
-.\NexDesk.exe
+.\scripts\build.cmd            # 前端 + Rust，产物拷到仓库根 NexDesk.exe
+.\scripts\build.cmd --release  # release 版本
+.\NexDesk.exe                  # 或 .\scripts\restart.cmd 重启
+.\scripts\check.cmd            # 提交前校验：typecheck + 前端构建 + cargo check
+.\scripts\check.cmd --clippy   # 用 clippy 代替 check
 ```
+
+Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位 `vcvars64.bat`；
+若已在 Developer Command Prompt 中则跳过。另一个 cargo 项目占用包缓存时，
+用 `set NEXDESK_CARGO_TARGET_DIR=...` 指定独立 target 目录。
 
 ## 功能
 

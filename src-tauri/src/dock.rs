@@ -200,7 +200,6 @@ fn fnv1a(s: &str) -> String {
 
 #[cfg(windows)]
 mod imp {
-    use super::*;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
 
@@ -852,8 +851,6 @@ fn icon_for_exe(exe: &str) -> String {
 /// Visible top-level windows (taskbar "running apps" list).
 #[cfg(windows)]
 pub fn running_apps() -> Vec<Value> {
-    use std::os::windows::ffi::OsStringExt as _;
-
     type HWND = isize;
     type LPARAM = isize;
     type BOOL = i32;

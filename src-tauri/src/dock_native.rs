@@ -1067,7 +1067,7 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             if let Ok(mut g) = SHARED.lock() {
                 if let Some(sh) = g.as_mut() {
-                    if let Some((_, idx, moved)) = sh.drag.take() {
+                    if let Some((_, _, moved)) = sh.drag.take() {
                         if moved {
                             let order: Vec<(String, String)> = sh
                                 .items
@@ -1530,9 +1530,7 @@ fn dock_thread(on: bool) {
             }
             crate::blog(&format!(
                 "native dock: CreateWindowExW FAILED err={err} {} w={width} h={height} x={x} y={y}",
-                String::from_utf16_lossy(&msg)
-                    .trim_end()
-
+                String::from_utf16_lossy(&msg).trim_end()
             ));
             THREAD_ALIVE.store(false, Ordering::SeqCst);
             return;

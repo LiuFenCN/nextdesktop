@@ -18,7 +18,7 @@ static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 /// Prime the data root. Idempotent — first call wins, later calls are no-ops.
 /// Pass `None` to use the platform default (derived from env vars).
 pub fn init(root: Option<PathBuf>) -> PathBuf {
-    DATA_ROOT.get_or_init(|| root.unwrap_or_else(default_root))
+    DATA_ROOT.get_or_init(|| root.unwrap_or_else(default_root)).clone()
 }
 
 /// Return the configured root, or the platform default if `init` never ran.

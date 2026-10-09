@@ -280,8 +280,8 @@ fn work_area() -> Option<(i32, i32, u32, u32)> {
     }
 }
 
-/// Win11 rounds top-level window corners by default — the wallpaper layer
-/// must reach the screen corners.
+// Win11 rounds top-level window corners by default — the wallpaper layer
+// must reach the screen corners.
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(
@@ -682,7 +682,7 @@ fn apply_taskbar(tray: HWND, set_wca: SetWCA, mode: &str) -> bool {
         "acrylic" => ACCENT_ENABLE_ACRYLICBLURBEHIND,
         _ => ACCENT_DISABLED,
     };
-    let mut apply = |state: u32| -> i32 {
+    let apply = |state: u32| -> i32 {
         let mut policy = AccentPolicy {
             accent_state: state,
             // TranslucentTB always draws with the full border-flag set.

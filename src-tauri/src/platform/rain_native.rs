@@ -711,9 +711,7 @@ fn rain_loop(
         }
 
         // scale buffer → window (nearest)
-        unsafe {
-            scale_nearest(buf_bits, buf_w, buf_h, dst_bits, dst_w, dst_h);
-        }
+        scale_nearest(buf_bits, buf_w, buf_h, dst_bits, dst_w, dst_h);
 
         let dst = Point { x: ox, y: oy };
         let src = Point { x: 0, y: 0 };
@@ -801,10 +799,6 @@ fn rand() -> f32 {
 
 pub fn describe_desktop() -> String {
     "native_weather".into()
-}
-
-pub fn probe_create_window() -> String {
-    "ok".into()
 }
 
 pub fn rand_f() -> f32 {

@@ -166,7 +166,7 @@ fn pick_random_image(dir: &str) -> Option<String> {
     if !d.is_dir() {
         return None;
     }
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(d)
+    let files: Vec<std::path::PathBuf> = std::fs::read_dir(d)
         .ok()?
         .flatten()
         .map(|e| e.path())

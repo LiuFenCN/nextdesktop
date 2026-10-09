@@ -639,7 +639,7 @@ pub fn box_merge_as_tab(target_id: &str, source_id: &str) -> Result<(), String> 
 }
 
 pub fn box_split_tab(id: &str, folder: &str) -> Result<(), String> {
-    let mut file = load_boxes();
+    let file = load_boxes();
     let Some(box_item) = file.boxes.iter().find(|b| b.id == id).cloned() else {
         return Err("盒子不存在".into());
     };

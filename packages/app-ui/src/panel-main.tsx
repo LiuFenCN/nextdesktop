@@ -17,7 +17,7 @@ function Panel() {
   const zonesRef = useRef<ZoneDto[]>([]);
   const [msg, setMsg] = useState("Ctrl+Shift+F 呼出 · 左下角也可 · 双击桌面隐藏图标");
 
-  const loadFiles = useCallback(async (d?: string) => {
+  const loadFiles = useCallback(async (d: string) => {
     try {
       const r = await invoke<{ items: FileItem[] }>("folder_list", { path: d });
       setItems(r.items || []);
@@ -46,7 +46,7 @@ function Panel() {
         setDir(d);
         void loadFiles(d);
       })
-      .catch(() => void loadFiles());
+      .catch((e) => setMsg(`获取桌面目录失败：${String(e)}`));
     void loadZones();
     const un = listen("desktop://icons", (e) => {
       const p = e.payload as { hidden: boolean };
@@ -152,7 +152,10 @@ function Panel() {
             </button>
             <button
               style={tabBtn(false)}
-              onClick={() => void loadFiles()}
+              onClick={async () => {
+                const d = await invoke<string>("public_desktop_dir");
+                await loadFiles(d);
+              }}
             >
               公共桌面
             </button>

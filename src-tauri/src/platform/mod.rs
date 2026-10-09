@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use crate::AppState;
 
 #[cfg(windows)]
-pub use rain_native::{describe_desktop, probe_create_window, RainOverlay, RainParams, RainPreset};
+pub use rain_native::{describe_desktop, RainOverlay, RainParams, RainPreset};
 #[cfg(windows)]
 pub use wallpaper_fx::WallpaperCompositor;
 #[cfg(windows)]
@@ -108,11 +108,6 @@ pub fn store_app_handle(app: &AppHandle) {
     if let Ok(mut g) = APP_HANDLE.lock() {
         *g = Some(app.clone());
     }
-}
-
-#[cfg(windows)]
-pub mod desktop {
-    pub use super::super::desktop_shell::*;
 }
 
 fn window_hwnd(window: &WebviewWindow) -> Option<isize> {
@@ -627,7 +622,6 @@ fn position_above_dock_raw(start_hwnd: isize) {
 /// whatever is on screen behind the window).
 #[cfg(windows)]
 fn apply_window_acrylic(w: &tauri::WebviewWindow) {
-    use tauri::Manager;
     let Some(hwnd) = w.hwnd().ok().map(|h| h.0 as isize) else {
         return;
     };
