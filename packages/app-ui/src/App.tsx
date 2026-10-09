@@ -36,6 +36,17 @@ type AppConfig = {
   wallpaperFill: string;
   hwAcceler?: boolean;
   taskbarAccent?: string;
+  pauseOnFullscreen?: boolean;
+  pauseOnBattery?: boolean;
+};
+
+const CHECK_ROW: React.CSSProperties = {
+  display: "flex",
+  alignItems: "center",
+  gap: 8,
+  fontSize: 12.5,
+  cursor: "pointer",
+  alignSelf: "center",
 };
 
 const INTERVALS = [
@@ -103,6 +114,9 @@ export default function App() {
     showTitle: true,
   });
   const [hwAccel, setHwAccel] = useState(true);
+  const [pauseFs, setPauseFs] = useState(true);
+  const [pauseBattery, setPauseBattery] = useState(false);
+  const [suspendInfo, setSuspendInfo] = useState("");
   const [rules, setRules] = useState<{ exts: string; boxId: string }[]>([]);
   const [backups, setBackups] = useState<{ id: string; time: number }[]>([]);
 
@@ -131,7 +145,12 @@ export default function App() {
       .then((c) => {
         setHwAccel(c.hwAcceler !== false);
         setTaskbarMode(c.taskbarAccent || "off");
+        setPauseFs(c.pauseOnFullscreen !== false);
+        setPauseBattery(c.pauseOnBattery === true);
       })
+      .catch(() => undefined);
+    void invoke<{ suspended: boolean; reason: string }>("suspend_status")
+      .then((s) => setSuspendInfo(s.suspended ? s.reason : ""))
       .catch(() => undefined);
     void invoke<{ scheduleStart?: string; scheduleEnd?: string }>("fx_get_config")
       .then((c) => {
@@ -139,6 +158,22 @@ export default function App() {
         setFxEnd(c.scheduleEnd || "");
       })
       .catch(() => undefined);
+  }, []);
+
+  // Why the decoration is currently frozen (fullscreen app / battery).
+  useEffect(() => {
+    let disposed = false;
+    let un: (() => void) | undefined;
+    void listen<{ suspended: boolean; reason: string }>("panel://suspend", (e) =>
+      setSuspendInfo(e.payload?.suspended ? e.payload.reason : ""),
+    ).then((f) => {
+      if (disposed) f();
+      else un = f;
+    });
+    return () => {
+      disposed = true;
+      un?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -153,6 +188,24 @@ export default function App() {
       await invoke("hw_accel_set", { enabled: on });
       setHwAccel(on);
       setLog(on ? "已开启硬件加速(重启后生效)" : "已关闭硬件加速(重启后生效)");
+    } catch (e) {
+      setLog(String(e));
+    }
+  };
+
+  const togglePauseFullscreen = async (on: boolean) => {
+    try {
+      await invoke("pause_on_fullscreen_set", { enabled: on });
+      setPauseFs(on);
+    } catch (e) {
+      setLog(String(e));
+    }
+  };
+
+  const togglePauseBattery = async (on: boolean) => {
+    try {
+      await invoke("pause_on_battery_set", { enabled: on });
+      setPauseBattery(on);
     } catch (e) {
       setLog(String(e));
     }
@@ -871,7 +924,28 @@ export default function App() {
                   />
                   硬件加速(关闭可解决渲染异常,重启生效)
                 </label>
+                <label style={CHECK_ROW}>
+                  <input
+                    type="checkbox"
+                    checked={pauseFs}
+                    onChange={(e) => void togglePauseFullscreen(e.target.checked)}
+                  />
+                  全屏/游戏时自动暂停装饰
+                </label>
+                <label style={CHECK_ROW}>
+                  <input
+                    type="checkbox"
+                    checked={pauseBattery}
+                    onChange={(e) => void togglePauseBattery(e.target.checked)}
+                  />
+                  使用电池时暂停(省电)
+                </label>
               </div>
+              {suspendInfo && (
+                <p className="muted" style={{ fontSize: 11 }}>
+                  ⏸ 已暂停天气层与壁纸轮换（{suspendInfo === "fullscreen" ? "全屏应用占用" : "电池供电"}），条件解除后自动恢复。
+                </p>
+              )}
               <p className="hint">
                 双击桌面空白处显示/隐藏桌面图标 · 桌面空白处右键有快捷菜单(创建盒子 /
                 切换图标 / 刷新壁纸)。

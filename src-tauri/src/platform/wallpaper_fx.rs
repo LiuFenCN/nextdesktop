@@ -193,6 +193,13 @@ fn paint_loop(
     let mut frame_i = 0u32;
 
     while running.load(Ordering::SeqCst) {
+        // Suspended (fullscreen app on top, or battery saver): a composited
+        // frame costs a full-buffer copy, a BMP write and an SPI broadcast.
+        // None of it is visible, so idle instead.
+        if crate::platform::suspend::is_suspended() {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         let now = Instant::now();
         let dt = (now - last).as_secs_f32().min(0.08);
         last = now;

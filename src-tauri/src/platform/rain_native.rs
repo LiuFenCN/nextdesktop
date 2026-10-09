@@ -43,6 +43,10 @@ const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const SW_SHOW: i32 = 5;
+const SW_HIDE: i32 = 0;
+/// Show without activating — the overlay is `WS_EX_NOACTIVATE`, and stealing
+/// focus from a fullscreen app on resume would be the worst possible timing.
+const SW_SHOWNA: i32 = 8;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const ULW_ALPHA: u32 = 0x0000_0002;
@@ -545,6 +549,7 @@ fn rain_loop(
     let mut water = 0.0f32;
     let mut occluders = collect_occluders();
     let mut last_occ = Instant::now();
+    let mut hidden = false;
 
     while running.load(Ordering::SeqCst) {
         // Pump messages on THIS thread so the layered window stays alive.
@@ -561,6 +566,19 @@ fn rain_loop(
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
             }
+        }
+
+        // Suspended (fullscreen app on top, or battery saver): hide the layer
+        // once and idle. Painting rain nobody can see was the whole cost.
+        if crate::platform::suspend::is_suspended() != hidden {
+            hidden = !hidden;
+            unsafe {
+                let _ = ShowWindow(hwnd, if hidden { SW_HIDE } else { SW_SHOWNA });
+            }
+        }
+        if hidden {
+            std::thread::sleep(Duration::from_millis(200));
+            continue;
         }
 
         let now = Instant::now();

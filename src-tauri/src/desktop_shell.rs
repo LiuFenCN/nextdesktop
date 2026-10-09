@@ -34,6 +34,9 @@ const CORNER_INTERVAL: Duration = Duration::from_millis(80);
 /// Safety ticks: long once the hook is proven to fire, short if it never did.
 const HOOKED_TICK: Duration = Duration::from_millis(5000);
 const POLLED_TICK: Duration = Duration::from_millis(250);
+/// Fullscreen / battery re-evaluation. Cheap (a handful of Win32 calls) and it
+/// rides this worker's wakes, so it never needs a thread of its own.
+const SUSPEND_INTERVAL: Duration = Duration::from_millis(500);
 
 static ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -247,6 +250,8 @@ pub fn install_desktop_dblclick_hook() {
 fn shell_worker(rx: Receiver<()>) {
     let mut inside = false;
     let mut next_corner = Instant::now();
+    let mut next_suspend = Instant::now();
+    crate::platform::suspend::evaluate();
     loop {
         let tick = if MOUSE_EVENT_SEEN.load(Ordering::SeqCst) {
             HOOKED_TICK
@@ -285,6 +290,10 @@ fn shell_worker(rx: Receiver<()>) {
             } else if !now {
                 inside = false;
             }
+        }
+        if Instant::now() >= next_suspend {
+            next_suspend = Instant::now() + SUSPEND_INTERVAL;
+            crate::platform::suspend::evaluate();
         }
     }
 }

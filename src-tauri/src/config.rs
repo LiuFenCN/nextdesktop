@@ -167,6 +167,12 @@ pub struct AppConfig {
     /// undo what we actually did when restoring — the user's own auto-hide
     /// choice must survive an exit. Persisted, so a crash still restores it.
     pub taskbar_autohide_forced: bool,
+    /// Pause the weather/rain layer, the composited frames and the rotation
+    /// while a fullscreen app or game covers the monitor.
+    #[serde(default = "default_true")]
+    pub pause_on_fullscreen: bool,
+    /// Same pause on battery power (no AC), to save laptop runtime.
+    pub pause_on_battery: bool,
 }
 
 impl Default for AppConfig {
@@ -193,6 +199,8 @@ impl Default for AppConfig {
             fx: crate::fx::FxConfigDto::default(),
             taskbar_accent: "off".into(),
             taskbar_autohide_forced: false,
+            pause_on_fullscreen: true,
+            pause_on_battery: false,
         }
     }
 }
@@ -510,6 +518,24 @@ pub fn set_autohide_forced(on: bool) {
     let _ = save(&cfg);
 }
 
+/// The suspend flags are mirrored into an atomic as they are saved, so the
+/// running loops react to the switch without re-reading the config from disk.
+pub fn set_pause_on_fullscreen(on: bool) -> Result<AppConfig, String> {
+    let mut cfg = load();
+    cfg.pause_on_fullscreen = on;
+    save(&cfg)?;
+    crate::platform::suspend::configure(cfg.pause_on_fullscreen, cfg.pause_on_battery);
+    Ok(cfg)
+}
+
+pub fn set_pause_on_battery(on: bool) -> Result<AppConfig, String> {
+    let mut cfg = load();
+    cfg.pause_on_battery = on;
+    save(&cfg)?;
+    crate::platform::suspend::configure(cfg.pause_on_fullscreen, cfg.pause_on_battery);
+    Ok(cfg)
+}
+
 pub fn set_switch_interval(sec: u32) -> Result<AppConfig, String> {
     let mut cfg = load();
     cfg.switch_interval_sec = sec;
@@ -640,6 +666,14 @@ mod tests {
         assert!(
             !cfg.taskbar_autohide_forced,
             "a config written before the auto-hide flag existed must not claim we hid the taskbar"
+        );
+        assert!(
+            cfg.pause_on_fullscreen,
+            "auto-pause ships on, so an old config must not silently lose it"
+        );
+        assert!(
+            !cfg.pause_on_battery,
+            "battery saver is opt-in; false is the safe default"
         );
 
         save(&cfg).unwrap();

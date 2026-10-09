@@ -336,6 +336,38 @@ pub fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Running off AC on a machine that actually has a battery. Desktop PCs
+/// report `NO_SYSTEM_BATTERY` and never qualify, so the power-saver toggle
+/// stays harmless on them.
+pub fn on_battery() -> bool {
+    extern "system" {
+        fn GetSystemPowerStatus(status: *mut SystemPowerStatus) -> i32;
+    }
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line: u8,
+        battery_flag: u8,
+        battery_percent: u8,
+        reserved: u8,
+        battery_seconds: u32,
+        full_seconds: u32,
+    }
+    const NO_BATTERY: u8 = 128;
+    const ON_AC: u8 = 1;
+    let mut sps = SystemPowerStatus {
+        ac_line: 0,
+        battery_flag: NO_BATTERY,
+        battery_percent: 0,
+        reserved: 0,
+        battery_seconds: 0,
+        full_seconds: 0,
+    };
+    if unsafe { GetSystemPowerStatus(&mut sps) } == 0 {
+        return false;
+    }
+    sps.battery_flag != NO_BATTERY && sps.ac_line != ON_AC
+}
+
 /// Current OS wallpaper path (HKCU\Control Panel\Desktop\WallPaper).
 pub fn current_wallpaper_path() -> Option<String> {
     #[repr(C)]

@@ -1213,6 +1213,14 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
                     wait = std::time::Duration::from_secs(3600);
                     continue;
                 }
+                // Suspended (fullscreen app or battery saver): the switch would
+                // be invisible anyway. Restarting the clock here also means the
+                // wallpaper does not change the second a game closes.
+                if platform::suspend::is_suspended() {
+                    last = std::time::Instant::now();
+                    wait = std::time::Duration::from_secs(2);
+                    continue;
+                }
                 let period = std::time::Duration::from_secs(u64::from(sec));
                 if last.elapsed() < period {
                     wait = (period - last.elapsed()).min(std::time::Duration::from_secs(5));
@@ -1403,6 +1411,25 @@ fn hw_accel_set(enabled: bool) -> Result<(), String> {
     config::set_hw_accel(enabled)
 }
 
+#[tauri::command]
+fn pause_on_fullscreen_set(enabled: bool) -> Result<(), String> {
+    config::set_pause_on_fullscreen(enabled).map(|_| ())
+}
+
+#[tauri::command]
+fn pause_on_battery_set(enabled: bool) -> Result<(), String> {
+    config::set_pause_on_battery(enabled).map(|_| ())
+}
+
+/// Live suspension state, so the panel can explain why the weather is frozen.
+#[tauri::command]
+fn suspend_status() -> serde_json::Value {
+    serde_json::json!({
+        "suspended": platform::suspend::is_suspended(),
+        "reason": platform::suspend::reason_name(platform::suspend::reason()),
+    })
+}
+
 pub fn run() {
     // Resolve the app data root ONCE, before any module reads its config.
     // On a fresh machine this is %APPDATA%\com.nexdesk.app, not the
@@ -1491,6 +1518,9 @@ pub fn run() {
             organize_rules_set,
             organize_execute,
             hw_accel_set,
+            pause_on_fullscreen_set,
+            pause_on_battery_set,
+            suspend_status,
             sequence_shuffle,
             sequence_next,
             sequence_set_index,
@@ -1592,6 +1622,7 @@ pub fn run() {
                 let cfg = config::load();
                 let state = app.state::<AppState>();
                 state.fx.lock().unwrap().config = cfg.fx.clone();
+                platform::suspend::configure(cfg.pause_on_fullscreen, cfg.pause_on_battery);
                 #[cfg(windows)]
                 if !cfg.taskbar_accent.is_empty() && cfg.taskbar_accent != "off" {
                     let _ = platform::taskbar_accent_set(&cfg.taskbar_accent);
@@ -1928,6 +1959,16 @@ fn selftest() {
         "pid_alive: self={} bogus(0x7FFFFFFF)={} (expect true,false)",
         platform::pid_alive(std::process::id()),
         platform::pid_alive(0x7FFF_FFFF)
+    );
+    // Suspension is decided off the mirrored flags, not off the disk config,
+    // so the two must agree here or the toggles are not being applied.
+    let _ = writeln!(
+        out,
+        "auto-suspend: configured(fs={},battery={}) now suspended={} reason={}",
+        cfg.pause_on_fullscreen,
+        cfg.pause_on_battery,
+        platform::suspend::is_suspended(),
+        platform::suspend::reason_name(platform::suspend::reason())
     );
     // Partial saves (weather preset only) must not clear the schedule.
     let mut stored = fx::FxConfigDto::default();

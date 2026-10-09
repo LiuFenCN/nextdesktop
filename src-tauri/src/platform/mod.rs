@@ -13,6 +13,8 @@ mod display_watch;
 
 mod boxes_layer;
 
+pub mod suspend;
+
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 use crate::AppState;
