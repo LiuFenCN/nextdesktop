@@ -3,28 +3,18 @@
 //! Raw FFI only — same policy as platform/windows.rs: no windows-crate
 //! dependency, to avoid version conflicts with Tauri's transitive deps.
 
-use std::path::Path;
-
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
 
-    const FO_MOVE: u32 = 1;
     const FO_DELETE: u32 = 3;
     const FOF_SILENT: u16 = 0x0004;
     const FOF_NOCONFIRMATION: u16 = 0x0010;
     const FOF_ALLOWUNDO: u16 = 0x0040;
     const FOF_NOERRORUI: u16 = 0x0400;
     const SW_SHOWNORMAL: i32 = 1;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
 
     #[repr(C)]
     struct ShFileOpStructW {
@@ -259,21 +249,6 @@ mod imp {
 
 #[cfg(not(windows))]
 pub use imp::*;
-
-/// Unique collision-avoiding folder name for "新建文件夹" chains.
-pub fn next_folder_name(parent: &str, base: &str) -> String {
-    let p = Path::new(parent);
-    if !p.join(base).exists() {
-        return base.to_string();
-    }
-    for i in 2..1000 {
-        let cand = format!("{base} ({i})");
-        if !p.join(&cand).exists() {
-            return cand;
-        }
-    }
-    format!("{base} {}", chrono::Utc::now().timestamp_millis())
-}
 
 /// The user's real Desktop folder (handles OneDrive redirection).
 pub fn known_desktop_dir() -> String {

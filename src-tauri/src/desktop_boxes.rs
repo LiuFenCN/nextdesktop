@@ -306,12 +306,6 @@ pub fn hide_icons_pref() -> bool {
     load_boxes().hide_icons
 }
 
-pub fn set_hide_icons(hide: bool) -> Result<(), String> {
-    let mut file = load_boxes();
-    file.hide_icons = hide;
-    save_boxes(&file)
-}
-
 /// Ensure one box bound to the real desktop folder exists.
 ///
 /// With the boxes layer on, desktop icons are hidden behind the engine

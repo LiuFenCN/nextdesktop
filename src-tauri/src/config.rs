@@ -546,17 +546,6 @@ pub fn set_switch_interval(sec: u32) -> Result<AppConfig, String> {
     Ok(cfg)
 }
 
-/// Update one item's thumb in config after background generation.
-pub fn set_item_thumb(path: &str, thumb: &str) {
-    let mut cfg = load();
-    for it in cfg.sequence.iter_mut() {
-        if it.path == path {
-            it.thumb = thumb.to_string();
-        }
-    }
-    let _ = save(&cfg);
-}
-
 /// Batch-generate thumbs for up to `limit` items missing thumbs. Returns JSON.
 pub fn thumbs_generate_batch(limit: usize) -> Value {
     let mut cfg = load();

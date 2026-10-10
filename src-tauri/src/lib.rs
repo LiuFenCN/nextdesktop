@@ -8,7 +8,6 @@ mod dock_native;
 mod fx;
 mod platform;
 mod shell_ops;
-mod thumb;
 mod wallpaper;
 mod weather;
 mod weather_geo;
@@ -1389,7 +1388,6 @@ fn autostart_set(enabled: bool) -> Result<bool, String> {
     #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(h: isize, sub: *const u16, o: u32, sam: u32, res: *mut isize) -> i32;
-        fn RegQueryValueExW(h: isize, name: *const u16, r: *mut u32, t: *mut u32, d: *mut u8, cb: *mut u32) -> i32;
         fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
         fn RegCloseKey(h: isize) -> i32;
     }

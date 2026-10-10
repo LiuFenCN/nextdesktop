@@ -43,7 +43,6 @@ const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP_RELOAD: u32 = 0x8000 + 3;
 const HTCLIENT: isize = 1;
 const SWP_NOACTIVATE: u32 = 0x10;
-const SWP_NOSIZE: u32 = 0x0001;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const ULW_ALPHA: u32 = 2;
 const AC_SRC_OVER: u8 = 0;
@@ -119,7 +118,7 @@ struct Rect {
     bottom: i32,
 }
 
-pub(crate) fn GetModuleHandleWPtr() -> isize {
+pub(crate) fn get_module_handle_wptr() -> isize {
     extern "system" {
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
@@ -572,17 +571,6 @@ fn dock_reposition(sh: &mut SharedDock) {
         let _ = SetWindowPos(sh.hwnd, 0, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     paint_dock(sh);
-}
-
-/// Display the dock should be on after a change: the one holding the window,
-/// or (before it exists / after it fell off-screen) the persisted index.
-fn anchor_monitor_index(hwnd: isize) -> i32 {
-    if hwnd != 0 {
-        if let Some(m) = crate::platform::monitors::from_hwnd(hwnd) {
-            return m.index as i32;
-        }
-    }
-    crate::platform::monitors::at(crate::dock::load().settings.monitor).index as i32
 }
 
 /// Reload settings and re-place the dock for the current display topology.
@@ -1784,7 +1772,6 @@ extern "system" {
         param: *mut std::ffi::c_void,
     ) -> HWND;
     fn DefWindowProcW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize;
-    fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32) -> i32;
     fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
@@ -2185,7 +2172,7 @@ fn dock_thread(on: bool) {
     }
 
     unsafe {
-        let h_instance = GetModuleHandleWPtr();
+        let h_instance = get_module_handle_wptr();
         let cls = wide(CLASS_NAME);
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -2720,7 +2707,7 @@ unsafe extern "system" fn preview_wnd_proc(
 /// thread's message pump services their WM_PAINT, so no dedicated thread.
 fn preview_window_create() {
     unsafe {
-        let h_instance = GetModuleHandleWPtr();
+        let h_instance = get_module_handle_wptr();
         let cls = wide(PREVIEW_CLASS);
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
@@ -3279,7 +3266,7 @@ fn tip_ensure() -> isize {
             return h;
         }
     }
-    let h_instance = GetModuleHandleWPtr();
+    let h_instance = get_module_handle_wptr();
     let cls = wide(TIP_CLASS);
     let title = wide("NexDesk Dock Label");
     let wc = WndClassExW {

@@ -14,19 +14,11 @@ use std::time::{Duration, Instant};
 #[allow(non_camel_case_types)]
 type HWND = isize;
 #[allow(non_camel_case_types)]
-type LPARAM = isize;
-#[allow(non_camel_case_types)]
 type LRESULT = isize;
 #[allow(non_camel_case_types)]
 type BOOL = i32;
 #[allow(non_camel_case_types)]
 type HINSTANCE = isize;
-#[allow(non_camel_case_types)]
-type HICON = isize;
-#[allow(non_camel_case_types)]
-type HBRUSH = isize;
-#[allow(non_camel_case_types)]
-type HCURSOR = isize;
 #[allow(non_camel_case_types)]
 type HMENU = isize;
 #[allow(non_camel_case_types)]
@@ -62,12 +54,6 @@ use crate::win32::{
 
 #[link(name = "user32")]
 extern "system" {
-    fn FindWindowExW(
-        hwnd_parent: HWND,
-        hwnd_child_after: HWND,
-        lpsz_class: *const u16,
-        lpsz_window: *const u16,
-    ) -> HWND;
     fn GetWindowRect(hwnd: HWND, rect: *mut R) -> BOOL;
     fn GetWindow(hwnd: HWND, ucmd: u32) -> HWND;
     fn GetTopWindow(hwnd: HWND) -> HWND;
@@ -85,7 +71,6 @@ extern "system" {
         flags: u32,
     ) -> BOOL;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
-    fn RegisterClassW(wc: *const WndClass) -> u16;
     fn CreateWindowExW(
         ex: u32,
         class: *const u16,
@@ -101,7 +86,6 @@ extern "system" {
         param: *mut std::ffi::c_void,
     ) -> HWND;
     fn DestroyWindow(hwnd: HWND) -> BOOL;
-    fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> BOOL;
     fn TranslateMessage(msg: *const Msg) -> BOOL;
     fn DispatchMessageW(msg: *const Msg) -> LRESULT;
@@ -129,29 +113,8 @@ struct R {
     bottom: i32,
 }
 
-#[repr(C)]
-struct WndClass {
-    style: u32,
-    lpfn_wnd_proc: Option<unsafe extern "system" fn(HWND, u32, usize, isize) -> LRESULT>,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    h_instance: HINSTANCE,
-    h_icon: HICON,
-    h_cursor: HCURSOR,
-    hbr_background: HBRUSH,
-    lpsz_menu_name: *const u16,
-    lpsz_class_name: *const u16,
-}
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-#[allow(non_camel_case_types)]
-type WPARAM = usize;
-
-unsafe extern "system" fn wnd_proc(_h: HWND, _m: u32, _w: WPARAM, _l: isize) -> LRESULT {
-    0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

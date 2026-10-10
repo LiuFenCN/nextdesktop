@@ -130,6 +130,9 @@ pub fn store_app_handle(app: &AppHandle) {
     }
 }
 
+/// Only read by the non-Windows `attach_desktop` branch, so the Windows
+/// build sees it as unused.
+#[allow(dead_code)]
 fn window_hwnd(window: &WebviewWindow) -> Option<isize> {
     #[cfg(windows)]
     {
@@ -648,66 +651,6 @@ fn position_above_dock_raw(start_hwnd: isize) {
         SetWindowPos(start_hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
     }
 }
-
-/// Win11 system acrylic backdrop behind the start menu (real blur of
-/// whatever is on screen behind the window).
-#[cfg(windows)]
-fn apply_window_acrylic(w: &tauri::WebviewWindow) {
-    let Some(hwnd) = w.hwnd().ok().map(|h| h.0 as isize) else {
-        return;
-    };
-    use crate::win32::DwmSetWindowAttribute;
-    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-    const DWMSBT_TRANSIENTWINDOW: u32 = 3; // acrylic
-    let backdrop: u32 = DWMSBT_TRANSIENTWINDOW;
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const u32 as *const std::ffi::c_void,
-            4,
-        );
-    }
-}
-
-/// Center a popup horizontally over the dock, bottom edge 8px above it.
-#[cfg(windows)]
-fn position_above_dock(w: &tauri::WebviewWindow) {
-    #[repr(C)]
-    struct RectW {
-        l: i32,
-        t: i32,
-        r: i32,
-        b: i32,
-    }
-    extern "system" {
-        fn FindWindowW(cls: *const u16, title: *const u16) -> isize;
-        fn GetWindowRect(h: isize, r: *mut RectW) -> i32;
-    }
-    let cls: Vec<u16> = "NexDeskDockNative"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hwnd = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
-    if hwnd == 0 {
-        return;
-    }
-    let mut r = RectW { l: 0, t: 0, r: 0, b: 0 };
-    if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
-        return;
-    }
-    // outer_size is fresh here: the caller settles 140ms after set_size.
-    let (sw, sh) = match w.outer_size() {
-        Ok(s) => (s.width as i32, s.height as i32),
-        Err(_) => return,
-    };
-    let x = r.l + ((r.r - r.l) - sw) / 2;
-    let y = r.t - sh - 8;
-    let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
-}
-
-#[cfg(not(windows))]
-fn position_above_dock(_w: &tauri::WebviewWindow) {}
 
 #[cfg(not(windows))]
 fn dock_rect() -> Option<()> {

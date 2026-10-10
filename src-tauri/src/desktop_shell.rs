@@ -69,7 +69,6 @@ extern "system" {
     fn WindowFromPoint(point: Point) -> HWND;
     fn GetParent(hwnd: HWND) -> HWND;
     fn GetDesktopWindow() -> HWND;
-    fn GetDoubleClickTime() -> u32;
     fn SetWindowsHookExW(
         id_hook: i32,
         lpfn: Option<unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>,

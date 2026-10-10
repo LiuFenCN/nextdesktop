@@ -115,7 +115,6 @@ export default function App() {
   const [fxEnd, setFxEnd] = useState("");
   const [taskbarMode, setTaskbarMode] = useState("off");
   const [previewing, setPreviewing] = useState(false);
-  const [seamInfo, setSeamInfo] = useState("");
   const [page, setPage] = useState("general");
   const [autoStart, setAutoStart] = useState(false);
   const [boxTheme, setBoxTheme] = useState({
@@ -129,20 +128,6 @@ export default function App() {
   const [suspendInfo, setSuspendInfo] = useState("");
   const [rules, setRules] = useState<{ exts: string; boxId: string }[]>([]);
   const [backups, setBackups] = useState<{ id: string; time: number }[]>([]);
-
-  // Seam diagnosis: show the real wallpaper window rect vs physical screen.
-  useEffect(() => {
-    const pull = async () => {
-      try {
-        setSeamInfo(await invoke<string>("wallpaper_rect_debug"));
-      } catch {
-        /* diagnostic is best-effort */
-      }
-    };
-    void pull();
-    const t = window.setInterval(() => void pull(), 3000);
-    return () => window.clearInterval(t);
-  }, []);
 
   useEffect(() => {
     void invoke<boolean>("autostart_get").then(setAutoStart).catch(() => undefined);
@@ -1005,31 +990,6 @@ export default function App() {
                 双击桌面空白处显示/隐藏桌面图标 · 桌面空白处右键有快捷菜单(创建盒子 /
                 切换图标 / 刷新壁纸)。
               </p>
-              {seamInfo && (
-                <p className="muted" style={{ fontSize: 10.5, opacity: 0.8 }}>
-                  🔍 {seamInfo}
-                  <button
-                    style={{
-                      marginLeft: 8,
-                      border: "1px solid rgba(255,255,255,0.2)",
-                      background: "rgba(255,60,60,0.25)",
-                      color: "#ffd9d9",
-                      borderRadius: 6,
-                      padding: "1px 8px",
-                      cursor: "pointer",
-                      fontSize: 10.5,
-                    }}
-                    onClick={() => {
-                      void invoke("wallpaper_apply_solid", {
-                        color: "#ff2d2d",
-                        restoreMs: 6000,
-                      }).then(() => setLog("红屏检测中(6 秒):边缘变红=窗口已铺满"));
-                    }}
-                  >
-                    红屏检测 6s
-                  </button>
-                </p>
-              )}
             </section>
             <section className="card">
               <h2>日志</h2>

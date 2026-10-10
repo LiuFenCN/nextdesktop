@@ -654,9 +654,7 @@ fn icon_for_exe(exe: &str) -> String {
 /// Visible top-level windows (taskbar "running apps" list).
 #[cfg(windows)]
 pub fn running_apps() -> Vec<Value> {
-    type HWND = isize;
     type LPARAM = isize;
-    type BOOL = i32;
 
     #[link(name = "user32")]
     extern "system" {
@@ -842,67 +840,6 @@ pub fn focus_window(_hwnd: isize) -> Result<(), String> {
 
 /// Politely close a window (WM_CLOSE → app may prompt to save).
 #[cfg(windows)]
-/// Taskbar-standard click behavior: focused -> minimize; otherwise ->
-/// restore/switch to it.
-#[cfg(windows)]
-pub fn toggle_window(hwnd: isize) -> Result<(), String> {
-    extern "system" {
-        fn GetForegroundWindow() -> isize;
-        fn SetForegroundWindow(hwnd: isize) -> i32;
-        fn ShowWindowAsync(hwnd: isize, cmd: i32) -> i32;
-        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
-        fn IsIconic(hwnd: isize) -> i32;
-        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
-        fn GetCurrentThreadId() -> u32;
-        fn AttachThreadInput(this_tid: u32, other_tid: u32, attach: i32) -> i32;
-    }
-    const SW_MINIMIZE: i32 = 6;
-    const SW_RESTORE: i32 = 9;
-    unsafe {
-        if GetForegroundWindow() == hwnd {
-            // Already focused -> minimize. Async so a hung target can't
-            // block our dock thread.
-            ShowWindowAsync(hwnd, SW_MINIMIZE);
-            return Ok(());
-        }
-        // Foreground-lock bypass via input-queue attachment (the standard
-        // taskbar technique). No synthetic keys — those triggered the
-        // menu-bar/Alt UI.
-        let fg = GetForegroundWindow();
-        let mut fg_pid = 0u32;
-        let fg_thread = if fg != 0 {
-            GetWindowThreadProcessId(fg, &mut fg_pid)
-        } else {
-            0
-        };
-        let this_thread = GetCurrentThreadId();
-        let mut tgt_pid = 0u32;
-        let tgt_thread = GetWindowThreadProcessId(hwnd, &mut tgt_pid);
-        if fg_thread != 0 && fg_thread != this_thread {
-            AttachThreadInput(this_thread, fg_thread, 1);
-        }
-        if tgt_thread != 0 && tgt_thread != this_thread && tgt_thread != fg_thread {
-            AttachThreadInput(this_thread, tgt_thread, 1);
-        }
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        SetForegroundWindow(hwnd);
-        if tgt_thread != 0 && tgt_thread != this_thread && tgt_thread != fg_thread {
-            AttachThreadInput(this_thread, tgt_thread, 0);
-        }
-        if fg_thread != 0 && fg_thread != this_thread {
-            AttachThreadInput(this_thread, fg_thread, 0);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-pub fn toggle_window(_hwnd: isize) -> Result<(), String> {
-    Err("仅 Windows".into())
-}
-
 pub fn close_window(hwnd: isize) -> Result<(), String> {
     extern "system" {
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;

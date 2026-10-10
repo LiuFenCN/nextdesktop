@@ -244,8 +244,6 @@ struct Rect {
     bottom: i32,
 }
 
-const SPI_GETWORKAREA: u32 = 0x0030;
-
 #[link(name = "user32")]
 extern "system" {
     fn SystemParametersInfoW(
@@ -382,13 +380,6 @@ pub fn on_battery() -> bool {
 
 /// Current OS wallpaper path (HKCU\Control Panel\Desktop\WallPaper).
 pub fn current_wallpaper_path() -> Option<String> {
-    #[repr(C)]
-    struct Rc {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
     #[link(name = "advapi32")]
     extern "system" {
         fn RegGetValueW(
@@ -691,8 +682,6 @@ struct WindowCompositionAttribData {
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HWND;
     fn GetProcAddress(module: HWND, name: *const u8) -> isize;
-    fn GetLastError() -> u32;
-    fn UpdateWindow(hwnd: HWND) -> i32;
 }
 
 /// Wallpaper-window WebView viewport, reported by the page for diagnostics.
@@ -1033,40 +1022,6 @@ pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
     raise_taskbar();
 }
 
-/// Strip the Win11 DWM accent border + keep the window out of Alt+Tab.
-/// Without this every topmost window shows a white theme-colored outline.
-pub fn strip_window_chrome(hwnd: isize) {
-    const DWMWA_BORDER_COLOR: u32 = 34;
-    const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_TOOLWINDOW: isize = 0x80;
-    unsafe {
-        let no_border = DWMWA_COLOR_NONE;
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &no_border as *const u32 as *const std::ffi::c_void,
-            4,
-        );
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
-    }
-}
-
-pub fn set_window_pos_topmost(hwnd: isize, x: i32, y: i32, w: i32, h: i32) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            w,
-            h,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
 /// Show wallpaper only. Weather FX is drawn inside wallpaper + control preview.
 pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Result<(), String> {
     let system_mode = {
@@ -1337,10 +1292,6 @@ pub fn weather_layer_start(
     spike.fx_hwnd = rain.hwnd();
     spike.message = format!("天气层=原生透明层（非 WebView） {msg}");
     Ok(spike.message.clone())
-}
-
-fn cfg_clear(p: &str) -> bool {
-    p == "clear" || p.is_empty()
 }
 
 /// Z-order walk occluder sampler for immersive rain.
@@ -1680,11 +1631,6 @@ fn physical_display() -> (i32, i32) {
 /// The wallpaper window spans this so a second screen is covered too.
 pub fn virtual_display() -> (i32, i32, i32, i32) {
     super::monitors::virtual_bounds()
-}
-
-fn work_area_rect() -> (i32, i32, i32, i32) {
-    let m = super::monitors::primary();
-    (m.work_x, m.work_y, m.work_width, m.work_height)
 }
 
 /// Delete leftover wallpaper BMPs to keep disk usage low.

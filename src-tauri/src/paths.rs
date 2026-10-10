@@ -62,16 +62,8 @@ pub fn config_path() -> PathBuf {
     root().join("nexdesk-config.json")
 }
 
-pub fn boxes_path() -> PathBuf {
-    root().join("nexdesk-boxes.json")
-}
-
 pub fn zones_path() -> PathBuf {
     root().join("nexdesk-zones.json")
-}
-
-pub fn dock_path() -> PathBuf {
-    root().join("nexdesk-dock.json")
 }
 
 /// Launch marker for dirty-exit detection (see `config::write_run_marker`).
@@ -81,30 +73,6 @@ pub fn run_marker_path() -> PathBuf {
 
 pub fn thumb_dir() -> PathBuf {
     root().join("nexdesk-thumbs")
-}
-
-/// Legacy in-repo config file (pre-migration layout). Relative to CWD so it
-/// keeps working when the app is launched from the repository root.
-pub fn legacy_repo_config() -> PathBuf {
-    PathBuf::from("nexdesk-config.json")
-}
-
-pub fn legacy_repo_boxes() -> PathBuf {
-    PathBuf::from("nexdesk-boxes.json")
-}
-
-pub fn legacy_repo_zones() -> PathBuf {
-    PathBuf::from("nexdesk-zones.json")
-}
-
-/// FNV-1a 64 — stable cache-key hash for thumbnail filenames.
-pub fn hash_name(src: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in src.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}.jpg")
 }
 
 /// Ensure the data root exists on disk (idempotent).
