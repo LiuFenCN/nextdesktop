@@ -31,6 +31,10 @@ const WM_HOTKEY: u32 = 0x0312;
 
 /// Hot-corner re-read rate while mouse events stream in.
 const CORNER_INTERVAL: Duration = Duration::from_millis(80);
+/// How long the pointer has to sit in the corner before the panel toggles. The
+/// corner overlaps the Win11 Start button, so passing through it on the way to
+/// Start must not count as a request.
+const CORNER_DWELL: Duration = Duration::from_millis(500);
 /// Safety ticks: long once the hook is proven to fire, short if it never did.
 const HOOKED_TICK: Duration = Duration::from_millis(5000);
 const POLLED_TICK: Duration = Duration::from_millis(250);
@@ -277,6 +281,8 @@ fn last_error() -> u32 {
 /// unbound by Windows after a timeout).
 fn shell_worker(rx: Receiver<()>) {
     let mut inside = false;
+    let mut corner_since = Instant::now();
+    let mut corner_fired = false;
     let mut next_corner = Instant::now();
     let mut next_suspend = Instant::now();
     crate::platform::suspend::evaluate();
@@ -313,11 +319,17 @@ fn shell_worker(rx: Receiver<()>) {
         if Instant::now() >= next_corner {
             next_corner = Instant::now() + CORNER_INTERVAL;
             let now = cursor_in_hot_corner();
-            if now && !inside {
-                inside = true;
-                crate::platform::show_panel();
-            } else if !now {
+            if now {
+                if !inside {
+                    inside = true;
+                    corner_since = Instant::now();
+                } else if !corner_fired && corner_since.elapsed() >= CORNER_DWELL {
+                    corner_fired = true;
+                    crate::platform::toggle_panel();
+                }
+            } else {
                 inside = false;
+                corner_fired = false;
             }
         }
         if Instant::now() >= next_suspend {

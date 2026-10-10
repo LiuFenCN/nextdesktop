@@ -102,13 +102,38 @@ pub fn emit_desktop_icons_event(hidden: bool) {
 /// Show the compact desktop panel, creating it on first use. Nothing else ever
 /// built this window — the tray item, the hot corner and Ctrl+Alt+F all only
 /// looked for an existing one, so every way of opening the panel silently did
-/// nothing. The callers are worker/hook threads and runtime WebView creation
-/// off the main thread has deadlocked the app before, so the whole operation
-/// runs inside `run_on_main_thread`, exactly like `open_settings_panel`.
+/// nothing.
 pub fn show_panel() {
+    send_panel_request(false);
+}
+
+/// Hot-corner entry point: open the panel, or put it back if it is already up.
+/// The corner overlaps the Win11 Start button, so a plain "always show" turned
+/// every trip toward Start into a panel landing on top of the user's work —
+/// with a toggle, the same gesture that opened it closes it.
+pub fn toggle_panel() {
+    send_panel_request(true);
+}
+
+/// The callers are the hot-corner poller and the raw-input hook thread, neither
+/// of which is the main thread, and runtime WebView creation off the main thread
+/// has deadlocked this app before. So the whole operation, including the
+/// visibility read, happens inside `run_on_main_thread` — like
+/// `open_settings_panel`.
+fn send_panel_request(toggle: bool) {
     let Some(app) = current_app() else { return };
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || {
+        let already_up = app2
+            .get_webview_window("panel")
+            .map(|w| w.is_visible().unwrap_or(false))
+            .unwrap_or(false);
+        if toggle && already_up {
+            if let Some(w) = app2.get_webview_window("panel") {
+                let _ = w.hide();
+            }
+            return;
+        }
         if ensure_panel(&app2).is_err() {
             crate::blog("panel: window creation failed — nothing to show");
             return;
