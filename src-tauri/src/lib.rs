@@ -2042,7 +2042,11 @@ fn selftest() {
             o["topEdges"].as_array().map(|a| a.len()).unwrap_or(0)
         );
     }
-    let _ = writeln!(out, "hot corner + hotkey + dblclick installed on setup");
+    let _ = writeln!(
+        out,
+        "hot corner + hotkey + dblclick: installed by setup, which this probe skips — \
+         see the run log for the install result"
+    );
     let _ = writeln!(
         out,
         "boxes: exe={} png={} pdf={} docx={}",

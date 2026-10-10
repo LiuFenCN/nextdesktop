@@ -1,5 +1,24 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 桌面鼠标钩子与两个热键：失败不再无声
+
+`install_desktop_dblclick_hook` 里是 `let _ = SetWindowsHookExW(WH_MOUSE_LL, ..)`，
+`RegisterHotKey` 两处也是 `let _ =`。这三处失败都没有任何痕迹，而 worker 的
+`POLLED_TICK`(250ms) 兜底让热角继续能用 —— 也就是说钩子没装上时，用户只发现
+"桌面上双击/右键没反应"，日志里却一切正常。这类 bug 排查成本最高，因为唯一的
+证据（日志）在撒谎。
+
+- 钩子：安装结果写进运行日志（成功带句柄值，失败带 `GetLastError`），注释里点明
+  为什么必须写 —— 兜底路径正是失败不可见的原因。
+- 热键：`Ctrl+Alt+D`(隐图标) / `Ctrl+Alt+F`(开面板) 注册失败各写一行，说明面板仍然
+  在宣传这个快捷键。1409 就是被别的应用抢走了，这是最常见的实际原因。
+- `--selftest` 那句 `hot corner + hotkey + dblclick installed on setup` 是**假话**：
+  探针在 `tauri::Builder`/setup 之前就返回了，它压根没安装任何东西。现在改成
+  "由 setup 安装，本探针跳过 —— 安装结果看运行日志"。
+
+顺带加了模块内私有的 `last_error()`：`GetLastError` 必须紧贴失败的那次调用，
+所以只能由各调用点自己取，helper 只负责省掉重复的 `extern` 声明。
+
 ## 2026-10-11 · dock 运行窗口槽位会被"接班人"继承
 
 `run_order_assign` 用「窗口第一次出现」的递增序号给运行窗口定位，这是对的（按 z-order 排

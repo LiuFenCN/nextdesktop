@@ -242,14 +242,34 @@ pub fn install_desktop_dblclick_hook() {
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
     let _ = WORKER_TX.set(tx);
-    unsafe {
-        let _ = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), 0, 0);
+    // A rejected install used to be discarded with `let _ =`, so the run log
+    // still said the hook was in place while double-click/right-click on the
+    // desktop silently stopped working. The worker's polling tick keeps the
+    // hot corner alive either way, which is exactly why the failure is
+    // invisible without a line here.
+    let hook = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), 0, 0) };
+    if hook == 0 {
+        let gle = last_error();
+        crate::blog(&format!(
+            "desktop_shell: WH_MOUSE_LL install failed (GLE={gle}) — dblclick/right-click off, hot corner polling at 250ms"
+        ));
+    } else {
+        crate::blog(&format!("desktop_shell: WH_MOUSE_LL installed ({hook:#010x})"));
     }
     // Worker consumes pending flags — keeps hook free.
     std::thread::Builder::new()
         .name("nexdesk-shell-worker".into())
         .spawn(move || shell_worker(rx))
         .ok();
+}
+
+/// Win32 error tail after a failed call. Nothing else may run between the
+/// failure and this, or the code belongs to some other call.
+fn last_error() -> u32 {
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+    unsafe { GetLastError() }
 }
 
 /// Wakes on hook events instead of polling. The tick only exists so the hot
@@ -501,8 +521,20 @@ pub fn spawn_hotkey_thread() {
                 0,
                 std::ptr::null_mut(),
             );
-            let _ = RegisterHotKey(hwnd, 1, 0x0006, 0x44);
-            let _ = RegisterHotKey(hwnd, 2, 0x0006, 0x46);
+            // Both shortcuts are advertised by the panel, so a rejection (1409
+            // = another app already owns it) has to reach the log.
+            if RegisterHotKey(hwnd, 1, 0x0006, 0x44) == 0 {
+                let gle = last_error();
+                crate::blog(&format!(
+                    "desktop_shell: Ctrl+Alt+D not registered (GLE={gle}) — panel still lists it"
+                ));
+            }
+            if RegisterHotKey(hwnd, 2, 0x0006, 0x46) == 0 {
+                let gle = last_error();
+                crate::blog(&format!(
+                    "desktop_shell: Ctrl+Alt+F not registered (GLE={gle}) — panel still lists it"
+                ));
+            }
             let mut msg = Msg {
                 hwnd: 0,
                 message: 0,
