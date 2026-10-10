@@ -1,5 +1,42 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · IPC 契约全量对账：六类"两边对不上"只有一处真错
+
+`panel` 那类断线的根因是**前端和 Rust 从来没被机器地对过账**，所以这次把 87 个
+`#[tauri::command]` 和 150 个 `invoke()` 调用点全部脚本化对账，六类各扫一遍：
+
+1. **命令存在性**：`invoke("…")` 指向不存在的命令 —— 0 处（上一批删掉的 24 个是最后残留）。
+2. **参数名**：Tauri 默认按 **lowerCamelCase** 取参数（`tauri-macros/wrapper.rs` 的
+   `ArgumentCase::Camel`），脚本把每个发送的 key 反向映射后与签名比对 —— 只有
+   `dock_set_settings` 少发 `custom_x`，而那是**故意**的：`Option<i32>` 缺键在 Tauri 2 里
+   走 `deserialize_option → visit_none`（`tauri/src/ipc/command.rs:134`），命令内部
+   `unwrap_or(current.custom_x)` 保住自由拖拽出来的 x，不是 bug。
+3. **返回结构体字段名**：19 个序列化结构里 16 个 `rename_all = "camelCase"`，另外 3 个
+   （`WeatherSnapshotDto`/`WallpaperPayloadDto`/`RunMarker`）用字段级 `#[serde(rename)]` ——
+   没有任何一个字段是"线上 snake_case、TS 读 camelCase"。
+4. **手写 `json!` 返回的 key**：全部单个词或已经是 camelCase（`byCategory`）—— 0 处不一致。
+5. **命令名与实现是否相符**：35 个短函数体逐个看过，都是薄委托给真实实现，**没有返回假的
+   桩命令**。
+6. **事件 payload 形状**：`panel://suspend{…}`/`wallpaper://changed{kind,path}`/
+   `boxes://state{layerEnabled}`/`wallpaper://video{playing,muted,volume}`/`desktop://icons{hidden}`
+   与 emit 侧逐字段对齐 —— 0 处不一致。
+
+这六类已经固化成 **`scripts/audit-ipc.mjs`**，并且挂在 `scripts/check.cmd` 的**每一种模式**
+最前面（几百毫秒的纯源码解析，不需要构建）：命令存在性、参数名、序列化字段名、`json!` key、
+`emit`↔`listen` 事件名。以后再加一个只有单边存在的 IPC，`check.cmd` 直接红。
+
+真正错的是**第 7 类：同一个系统状态被两个命令用两套规则拥有**。`dock_set_enabled(true)` 会强制把系统任务栏收起来；`dock_set_settings` 却按
+`settings.autohide_taskbar`（默认 false）重新下发 —— 于是"开 dock → 拖一下图标大小滑杆"
+就把任务栏重新放回来，压在 dock 底下。顺带 `dock_set_settings` 还 `let _ =` 吞掉了
+`SHAppBarMessage` 的失败，前端照样显示"Dock 外观已更新"。
+
+现在两条命令共用一条规则：`autohide = 用户勾选 || dock 正在运行`，`taskbar_autohide_forced`
+记的是这个**有效值**，退出还原路径不用改就仍然正确；失败不再静默，按 `dock_set_enabled` 的
+方式回一条消息（设置已保存，只有任务栏那步没成）。
+
+验证：`scripts/check.cmd --test` 全绿、17 个单测通过、0 警告。**这条改动会真的动任务栏**，
+只能真机验：dock 开着改图标大小，任务栏不该冒出来；dock 关掉且没勾"自动隐藏"，任务栏该回来。
+
 ## 2026-10-11 · 左下角热角：半秒驻留 + 开/关，而不是路过就砸出面板
 
 面板刚被修活，热角就暴露出一个新问题：**它压在 Win11 的开始按钮上**。原来的逻辑是

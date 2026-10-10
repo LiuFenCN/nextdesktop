@@ -1,10 +1,12 @@
 @echo off
 setlocal
-REM Fast pre-commit validation: types, frontend bundle, Rust compile + clippy.
+REM Fast pre-commit validation: IPC contract audit, types, frontend bundle, Rust compile + clippy.
 REM   scripts\check.cmd            cargo check
 REM   scripts\check.cmd --clippy   cargo clippy instead of check
 REM   scripts\check.cmd --test     run the Rust unit tests (backend only)
 REM   scripts\check.cmd --backend  skip the frontend build (Rust only)
+REM The IPC audit runs in every mode: a few hundred ms of source parsing that
+REM catches one side referencing a name the other side never defines.
 
 set "RUST_CMD=check"
 if /i "%~1"=="--clippy" set "RUST_CMD=clippy"
@@ -28,6 +30,15 @@ set "FAIL="
 if /i "%~1"=="--backend" set "SKIP_FE=1"
 if /i "%~1"=="--test" set "SKIP_FE=1"
 
+where node >nul 2>&1 && set "NODE_CMD=node"
+
+if not defined FAIL if defined NODE_CMD (
+  echo ==== ipc contract audit ====
+  call %NODE_CMD% "%~dp0audit-ipc.mjs" || set "FAIL=ipc audit"
+)
+if defined FAIL goto :done
+if not defined NODE_CMD echo [nexdesk] NOTE: node not on PATH, ipc audit skipped
+
 if not defined FAIL if not defined SKIP_FE (
   echo ==== typecheck ====
   call npm run typecheck || set "FAIL=typecheck"
@@ -46,6 +57,7 @@ if not defined FAIL (
   )
 )
 
+:done
 popd
 if defined FAIL (
   echo.
