@@ -1,5 +1,43 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 分区编辑器原来没有任何入口 + %TEMP% 烘焙图无限累积
+
+1. **整个 DeskMakeover 分区功能在 UI 里不可达**：`zone-editor.tsx` 有 660+ 行完整实现
+   （画布绘制、半格吸附、拖拽建区/移动/八向缩放、材质与标题样式、预设布局、烘焙应用、
+   一键还原），Rust 侧 5 条命令全部注册（`zones_get/save/capture_snapshot/set_applied/
+   restore` + `wallpaper_apply_baked`），`shared/zones.ts` 的 zone 数学和绘制也齐全 ——
+   但**没有任何文件 import 过 ZoneEditor**。同时 `panel-main.tsx` 自己调 `zones_get`
+   把结果存进 `zones`/`zonesRef`，而这两个 state 从头到尾没有被读取。也就是说后端和
+   算法都在，只差一个入口。
+   现在给面板加了第三个标签「分区」，`wallpaperPath` 用 `wallpaper_current` 取。
+   **取值时机是关键**：烘焙前的快照存的是*路径*不是字节，所以必须在打开标签时才读，
+   不能挂载时读一次 —— 用户可能在同一个面板会话里从「文件」页换过壁纸，快照就会指到
+   旧的上面。顺手删掉面板里那份重复且无人读取的 zones state（ZoneEditor 自己会 load）。
+   验证方式很实在：vite 产物从 55 个模块变 56，`panel-*.js` 从 3.85 kB 涨到 22.08 kB，
+   说明这个组件真的进了面板包，而不是只加了个 import 被 tree-shake 掉。
+   两个待真机确认项（本机 `--selftest` 覆盖不到 webview 渲染）：
+   - 面板 CSP 是 `img-src 'self' data: blob:`，没有列 `asset:`/`http://asset.localhost`，
+     而 ZoneEditor 靠 `convertFileSrc(wallpaperPath)` 把壁纸喂进 canvas。若被 CSP 拦掉，
+     它会走 `img.onerror → 渐变兜底`，表现是**画布显示深色渐变而不是你的壁纸**，
+     此时烘焙出来的就是渐变图。修法是在 `img-src` 里加上 asset 协议（属于放宽安全边界，
+     所以没有顺手改）。
+   - 面板窗口尺寸是否容得下画布 + 工具栏（画布按容器宽度自适应，16:9）。
+2. **每次应用分区都在 `%TEMP%` 留一张全屏 PNG，且永远不删**：`wallpaper_apply_baked`
+   用 `timestamp_millis()` 生成新文件名，单张约 1–5 MB，重度用户点多少次就多几张。
+   现在 `desktop_zones::gc_temp_bakes(3)` 在应用成功后清理，只保留最新 3 张。
+   **两个不能碰的东西**：(a) 最新那张可能就是当前生效壁纸；(b) `zones_restore` 是
+   重新应用快照*路径*，且只判断 `.exists()` —— 如果 GC 把快照那张删了，一键还原会
+   **静默变成空操作还返回成功**，桌面上分区依然在。所以 `protected_name` 传快照的文件名，
+   永远跳过。
+   排序用文件名里嵌的毫秒而不是 mtime（mtime 会因复制而变，文件名不会说谎），
+   非数字后缀的同前缀文件一律视为别人家的、不删。文件名模式从 `lib.rs` 的内联
+   `format!` 挪进 `desktop_zones::temp_bake_path()`，写入者和 GC 共用同一个常量 ——
+   否则两边字面量一旦漂移，GC 就会安静地什么都能不到。
+   GC 逻辑接受 `dir` 参数，因此单测不需要碰真实 `%TEMP%`（顺带发现沙箱里 `%TEMP%`
+   根本不可写，测试目录只能在 `target/` 下）。测试 13 → 15。
+
+## 2026-10-10 · 把「IP 自动定位」做成真功能，并算清免费额度
+
 ## 2026-10-10 · 把「IP 自动定位」做成真功能，并算清免费额度
 
 上一节把 `mode` 的默认值改成 `manual` 是因为当时**根本没有自动解析器**。现在补上，

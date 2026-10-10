@@ -1,11 +1,10 @@
 import { createRoot } from "react-dom/client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { ZoneDto, ZonesFile } from "@nexdesk/shared";
-import { makeZone } from "@nexdesk/shared";
 import { BoxesManager } from "./boxes-manager";
+import { ZoneEditor } from "./zone-editor";
 
 type FileItem = { name: string; path: string; isDir: boolean };
 
@@ -22,12 +21,14 @@ function glyph(it: FileItem): string {
 }
 
 function Panel() {
-  const [tab, setTab] = useState<"files" | "boxes">("files");
+  const [tab, setTab] = useState<"files" | "boxes" | "zones">("files");
   const [dir, setDir] = useState("");
   const [items, setItems] = useState<FileItem[]>([]);
-  const [zones, setZones] = useState<ZoneDto[]>([]);
-  const zonesRef = useRef<ZoneDto[]>([]);
   const [msg, setMsg] = useState("Ctrl+Shift+F 呼出 · 左下角也可 · 双击桌面隐藏图标");
+  // Zones are baked onto whatever is applied right now, and the pre-bake
+  // snapshot stores a path, not bytes — so read it when the tab opens, not at
+  // mount: the user may have applied a different wallpaper from this panel.
+  const [wallpaperPath, setWallpaperPath] = useState("");
 
   const loadFiles = useCallback(async (d: string) => {
     try {
@@ -40,17 +41,6 @@ function Panel() {
     }
   }, []);
 
-  const loadZones = useCallback(async () => {
-    try {
-      const r = await invoke<ZonesFile>("zones_get");
-      const list = r.zones || [];
-      zonesRef.current = list;
-      setZones(list);
-    } catch {
-      /* first run */
-    }
-  }, []);
-
   useEffect(() => {
     // Resolve the user's real desktop at mount — never assume a fixed path.
     invoke<string>("desktop_dir")
@@ -59,7 +49,6 @@ function Panel() {
         void loadFiles(d);
       })
       .catch((e) => setMsg(`获取桌面目录失败：${String(e)}`));
-    void loadZones();
     const un = listen("desktop://icons", (e) => {
       const p = e.payload as { hidden: boolean };
       setMsg(p.hidden ? "桌面图标已隐藏" : "桌面图标已显示");
@@ -69,6 +58,22 @@ function Panel() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const openZones = async () => {
+    try {
+      const v = await invoke<{ kind?: string; path?: string }>("wallpaper_current");
+      setWallpaperPath(v.path || "");
+      setMsg(
+        v.path
+          ? `分区将烘焙到当前壁纸：${v.path}`
+          : "当前没有图片壁纸（视频/渐变）：烘焙前不会生成快照，一键还原将无内容可用"
+      );
+    } catch (e) {
+      setWallpaperPath("");
+      setMsg(`读取当前壁纸失败：${String(e)}`);
+    }
+    setTab("zones");
+  };
 
   const openItem = async (it: FileItem) => {
     if (it.isDir) {
@@ -131,6 +136,9 @@ function Panel() {
           style={tabBtn(tab === "boxes")}
         >
           盒子
+        </button>
+        <button onClick={openZones} style={tabBtn(tab === "zones")}>
+          分区
         </button>
         <button
           onClick={() =>
@@ -228,9 +236,13 @@ function Panel() {
             ))}
           </div>
         </>
-      ) : (
+      ) : tab === "boxes" ? (
         <div style={{ padding: 12, flex: 1, overflow: "auto" }}>
           <BoxesManager onLog={setMsg} />
+        </div>
+      ) : (
+        <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+          <ZoneEditor wallpaperPath={wallpaperPath} onLog={setMsg} />
         </div>
       )}
     </div>
