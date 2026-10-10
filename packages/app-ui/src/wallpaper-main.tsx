@@ -12,7 +12,7 @@ import {
 import { BoxesLayer } from "./boxes-layer";
 
 type WallpaperPayload = {
-  kind: "image" | "video" | "web" | "gradient" | "system_image" | "color";
+  kind: "none" | "image" | "video" | "web" | "gradient" | "system_image" | "color";
   path: string;
 };
 
@@ -43,8 +43,11 @@ function WallpaperView() {
     document.body.style.margin = "0";
     document.body.style.overflow = "hidden";
   }, []);
+  // "none" until wallpaper_current answers: the previous "gradient" default drew
+  // a full-screen blue wash over the user's real desktop for as long as the call
+  // took — and forever if it failed.
   const [payload, setPayload] = useState<WallpaperPayload>({
-    kind: "gradient",
+    kind: "none",
     path: "",
   });
   const [imgError, setImgError] = useState<string>("");
@@ -248,14 +251,16 @@ function WallpaperView() {
         width: "100%",
         height: "100%",
         overflow: "hidden",
-        background: "#0b0f14",
+        background: "transparent",
       }}
     >
       {/* Non-occluding mode: for image wallpapers the OS desktop (SPI) is the
           visible background — desktop icons stay interactive. The engine only
           draws the transparent FX canvas and the boxes. Gradient/color/video
           still render here (they can't be expressed via SPI). */}
-      {payload.kind === "image" || payload.kind === "system_image" ? null : payload.kind === "color" ? (
+      {payload.kind === "none" ||
+      payload.kind === "image" ||
+      payload.kind === "system_image" ? null : payload.kind === "color" ? (
         // Seam-detection solid fill — edges turning red proves full coverage.
         <div
           style={{

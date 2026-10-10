@@ -1,5 +1,32 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 引擎壁纸窗把用户的桌面盖成了黑底
+
+真机截图：启动后整个桌面是纯黑的，盒子还在，壁纸没了。而代码自己的注释写着
+（wallpaper-main.tsx:139）**"Transparent mode — the OS shows the wallpaper, nothing to sample"**
+—— image 模式下这个全屏窗口本来就该是透明的，只承载 FX 画布和盒子层。窗口建出来确实
+`.transparent(true)` + `always_on_bottom(true)`，可是页面里有**两层不透明底色**盖在上面：
+
+1. `wallpaper.html` 的内联样式 `html, body, #root { background: #000; }`；
+2. 页面根 div 的 `background: "#0b0f14"`。
+
+`kind` 是 `image`/`system_image` 时中间那层媒体渲染的是 `null`，于是露出的就是这两层黑。
+透明窗口 + 不透明页面 = 一块结结实实的黑板压在 OS 壁纸上。
+
+改法：两处都换成 `transparent`。另外把页面的**初始** payload 从 `{kind:"gradient"}` 换成
+`{kind:"none"}`（新增到本地类型联合里，渲染时和 image 一样画 null）—— 原来在
+`wallpaper_current` 返回之前会先刷一层蓝色渐变盖住桌面，而这个调用是 `.catch(() => undefined)`
+的，一旦失败那层渐变就**永久**留在桌面上。现在"没被告知要画什么"就等于"不画"。
+
+顺带确认了两件相关的事：`payload.kind` 为 `gradient` 且 `path` 为空既是用户主动选的渐变、
+也是没应用过任何东西时的默认值（`WallpaperPayloadDto::default()`），两者在线上无法区分，
+所以不能拿它当"别遮挡"的信号 —— 只能用页面初始态；另外退出还原路径
+（`restore_system_state`）确实会用 `cfg.original_wallpaper` 把 OS 壁纸换回去，这块没坏。
+
+验证：`scripts/check.cmd` 全绿（typecheck + vite：`wallpaper.html` 0.62→0.78 kB、
+`wallpaper-*.js` 5.44→5.45 kB，说明改动真的进了产物）。**只能真机看**：启动后应该直接看见
+自己的桌面，盒子浮在上面；只有主动选了渐变/颜色/视频时桌面才被换掉。
+
 ## 2026-10-11 · IPC 契约全量对账：六类"两边对不上"只有一处真错
 
 `panel` 那类断线的根因是**前端和 Rust 从来没被机器地对过账**，所以这次把 87 个
