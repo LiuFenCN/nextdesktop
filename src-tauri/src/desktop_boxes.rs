@@ -226,7 +226,12 @@ pub fn save_boxes(file: &BoxesFile) -> Result<(), String> {
     if let Some(parent) = boxes_path().parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(boxes_path(), s).map_err(|e| e.to_string())
+    std::fs::write(boxes_path(), s).map_err(|e| e.to_string())?;
+    // The folder-watch thread arms one handle per mapped directory; a box that
+    // was just added/removed/renamed needs that set rebuilt right now.
+    #[cfg(windows)]
+    crate::box_watch::request_rebuild();
+    Ok(())
 }
 
 /// Create a folder-mapped box (start menu / context menu entry).

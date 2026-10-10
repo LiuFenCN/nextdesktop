@@ -29,10 +29,10 @@ const NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
 
 /// `WaitForMultipleObjects` accepts at most 63 handles; keep a margin.
 const MAX_FOLDERS: usize = 60;
-/// The handle set is rebuilt this often even when nothing fires — that is how
-/// a box added from the panel, a renamed folder or a deleted box is picked up.
-/// Rebuilding is one `exists()` plus one kernel call per folder, not a listing.
-const REBUILD_EVERY: Duration = Duration::from_millis(2000);
+/// Safety net only: a save/repair that happens while no notification and no
+/// `request_rebuild()` lands would otherwise never be picked up. Rebuilding is
+/// one `exists()` plus one kernel call per folder, not a listing.
+const FALLBACK_REBUILD: Duration = Duration::from_millis(20_000);
 /// Copying 200 photos signals once per file; one refresh per second is enough.
 const EMIT_DEBOUNCE: Duration = Duration::from_millis(700);
 
@@ -43,6 +43,33 @@ extern "system" {
     fn FindCloseChangeNotification(handle: Handle) -> i32;
     fn WaitForMultipleObjects(count: u32, handles: *const Handle, wait_all: i32, ms: u32) -> u32;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn CreateEventW(sa: *mut c_void, manual_reset: i32, initial: i32, name: *const u16) -> Handle;
+    fn SetEvent(handle: Handle) -> i32;
+}
+
+/// Auto-reset event carried in the same wait set as the folder handles, so
+/// `boxes_save` can make the thread re-arm immediately instead of the loop
+/// re-reading the boxes config on a timer. Stored as isize so the static stays
+/// `Sync` (a raw pointer is not).
+static WAKE: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+fn wake_handle() -> Handle {
+    let raw = *WAKE.get_or_init(|| {
+        let h = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null()) } as isize;
+        if h == 0 || h == -1 {
+            crate::blog("box_watch: CreateEventW failed — rebuild falls back to the 20s timer");
+        }
+        h
+    });
+    raw as Handle
+}
+
+/// Called after every successful boxes-config write.
+pub fn request_rebuild() {
+    let h = wake_handle();
+    if !h.is_null() && h != INVALID {
+        unsafe { SetEvent(h) };
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -93,11 +120,17 @@ fn emit_refresh(last: &mut Instant) {
 
 pub fn start() {
     std::thread::spawn(|| {
+        let wake = wake_handle();
+        let wake_usable = !wake.is_null() && wake != INVALID;
         let mut last_emit = Instant::now() - EMIT_DEBOUNCE;
         loop {
-            let handles = open_notifications(&box_folders());
+            let mut handles = open_notifications(&box_folders());
+            let folders = handles.len();
+            if wake_usable {
+                handles.push(wake);
+            }
             if handles.is_empty() {
-                std::thread::sleep(REBUILD_EVERY);
+                std::thread::sleep(FALLBACK_REBUILD);
                 continue;
             }
             loop {
@@ -106,21 +139,25 @@ pub fn start() {
                         handles.len() as u32,
                         handles.as_ptr(),
                         0,
-                        REBUILD_EVERY.as_millis() as u32,
+                        FALLBACK_REBUILD.as_millis() as u32,
                     )
-                };
-                if wait == WAIT_TIMEOUT {
-                    break;
+                } as usize;
+                if wait == WAIT_TIMEOUT as usize {
+                    break; // fallback re-read
                 }
-                if wait < WAIT_OBJECT_0 + handles.len() as u32 {
-                    unsafe { FindNextChangeNotification(handles[wait as usize]) };
+                if wake_usable && wait == handles.len() - 1 {
+                    break; // boxes_save: re-arm on the new folder set now
+                }
+                if wait < folders {
+                    unsafe { FindNextChangeNotification(handles[wait]) };
                     emit_refresh(&mut last_emit);
                 } else {
                     // WAIT_FAILED / abandoned handle: drop the set and rebuild.
                     break;
                 }
             }
-            for h in handles {
+            // The wake event outlives the round; only folder handles are closed.
+            for h in handles.drain(..folders) {
                 unsafe { FindCloseChangeNotification(h) };
             }
         }
@@ -128,9 +165,11 @@ pub fn start() {
 }
 
 /// Read-only probe for `--selftest`: arm a notification on `dir`, write a file
-/// into it, and report whether the kernel signals within 2 s. This is the only
-/// way to check the mechanism without launching the engine (which would change
-/// the live desktop).
+/// into it, and report whether the kernel signals within 2 s. Also checks that
+/// the rebuild event can be created and set — `--selftest` returns before
+/// `setup()`, so the watch thread itself never runs here. This is the only way
+/// to check the mechanism without launching the engine (which would change the
+/// live desktop).
 pub fn probe(dir: &std::path::Path) -> String {
     let handles = open_notifications(&[dir.to_string_lossy().to_string()]);
     let Some(&h) = handles.first() else {
@@ -141,5 +180,13 @@ pub fn probe(dir: &std::path::Path) -> String {
     let wait = unsafe { WaitForSingleObject(h, 2000) };
     unsafe { FindCloseChangeNotification(h) };
     let _ = std::fs::remove_file(&file);
-    format!("write={wrote} wait={wait} signalled={}", wait == WAIT_OBJECT_0)
+    let wake = wake_handle();
+    let wake_ok = !wake.is_null()
+        && wake != INVALID
+        && unsafe { SetEvent(wake) } != 0
+        && unsafe { WaitForSingleObject(wake, 0) } == WAIT_OBJECT_0;
+    format!(
+        "write={wrote} wait={wait} signalled={} wake_event={wake_ok}",
+        wait == WAIT_OBJECT_0
+    )
 }
