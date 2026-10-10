@@ -2030,6 +2030,25 @@ fn selftest() {
             dock_cfg.settings.y_offset,
             dock_cfg.settings.custom_x
         );
+        // The dock's right-hand system area is drawn natively, so the only way
+        // to check it without launching the engine is to print the same inputs
+        // the paint path reads. `now_playing` is the riskiest of them: the track
+        // name comes from a window title, so "none" here means the machine has
+        // no known player open — not that the widget is broken.
+        let st = &dock_cfg.settings;
+        let _ = writeln!(
+            out,
+            "dock system area: clock={} seconds={} date={} weather={} media={}",
+            st.show_clock, st.clock_seconds, st.clock_date, st.show_weather, st.show_media
+        );
+        let _ = writeln!(
+            out,
+            "now playing: {}",
+            match platform::now_playing() {
+                Some((label, app)) => format!("{app} — {label}"),
+                None => "none (no window title matched a known player)".into(),
+            }
+        );
         // The boxes layer no longer polls disk on a timer; it reacts to the
         // kernel notification, so prove the mechanism here rather than
         // requiring a GUI session.

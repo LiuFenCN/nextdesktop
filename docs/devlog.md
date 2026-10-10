@@ -104,7 +104,10 @@ Media Player）后台也认这条消息；**浏览器和商店应用不认** —
 调滑块不会把媒体块弄没。
 
 验证：`cargo test` 22/22（新增 3 个 `media_tests`：尾巴剥离、只认已知应用、未知命令被拒），
-`scripts/check.cmd` 全绿。**真机判据**：开着 foobar/VLC 时打开开关，dock 右端出现三颗键和曲名；
+`scripts/check.cmd` 全绿。`--selftest` 现在还打印 dock 系统区域的五个开关和一次
+`now_playing` 探测结果，所以不用启动引擎就能确认这台机器上标题猜测到底取没取到：
+`now playing: mozilla firefox — Download for Windows — Godot Engine`。
+**真机判据**：开着 foobar/VLC 时打开开关，dock 右端出现三颗键和曲名；
 点中间那颗能播放/暂停，左右切歌；点⏮⏭对浏览器里的 YouTube 无效是**预期**；关掉开关后整段宽度收回。
 
 ## 2026-10-11 · dock 拖不动：能拖的位置只有一圈 16px 的边
