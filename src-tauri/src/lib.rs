@@ -533,11 +533,13 @@ fn dock_remove(index: usize) -> Result<serde_json::Value, String> {
 fn dock_set_enabled(enabled: bool) -> Result<String, String> {
     dock::set_enabled(enabled)?;
     let msg = dock_native::native_set_enabled(enabled)?;
-    // Dock replaces the taskbar: tuck the system bar away automatically.
-    let autohide = platform::taskbar_autohide_set(enabled);
-    config::set_autohide_forced(enabled);
+    // One rule for both dock commands: the dock hides the system bar while it
+    // runs, and an explicit `autohideTaskbar` keeps it hidden after it stops.
+    let want = dock::load().settings.autohide_taskbar || enabled;
+    let autohide = platform::taskbar_autohide_set(want);
+    config::set_autohide_forced(want);
     Ok(match autohide {
-        Ok(()) => format!("{msg}(系统任务栏已{})", if enabled { "自动隐藏" } else { "恢复" }),
+        Ok(()) => format!("{msg}(系统任务栏已{})", if want { "自动隐藏" } else { "恢复" }),
         Err(e) => format!("{msg}(系统任务栏自动隐藏失败:{e})"),
     })
 }
@@ -616,7 +618,9 @@ fn dock_set_settings(
     autohide_taskbar: Option<bool>,
     monitor: Option<i32>,
 ) -> Result<(), String> {
-    let current = dock::load().settings;
+    let dock_cfg = dock::load();
+    let dock_on = dock_cfg.enabled;
+    let current = dock_cfg.settings;
     let settings = dock::DockSettings {
         align,
         icon_size,
@@ -634,10 +638,16 @@ fn dock_set_settings(
         show_weather: current.show_weather,
     };
     dock::set_settings(settings.clone())?;
-    let _ = crate::platform::taskbar_autohide_set(settings.autohide_taskbar);
-    config::set_autohide_forced(settings.autohide_taskbar);
+    // `dock_set_enabled(true)` already tucked the system bar away, so an
+    // appearance tweak must not push it back: while the dock runs, NexDesk owns
+    // that state. The checkbox itself still records only what the user chose.
+    let autohide = settings.autohide_taskbar || dock_on;
+    let applied = crate::platform::taskbar_autohide_set(autohide);
+    config::set_autohide_forced(autohide);
     dock_native::native_request_config_reload();
-    Ok(())
+    // The settings are saved at this point, so report the failure the way
+    // `dock_set_enabled` does (a message) instead of swallowing it.
+    applied.map_err(|e| format!("设置已保存，但任务栏未能自动隐藏：{e}"))
 }
 
 #[tauri::command]
