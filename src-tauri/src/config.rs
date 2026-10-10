@@ -170,6 +170,9 @@ pub struct AppConfig {
     pub sequence_index: usize,
     pub current_index: usize,
     pub switch_interval_sec: u32,
+    /// Rotate in shuffled order instead of walking the list front to back, so a
+    /// 500-picture album actually reaches every picture.
+    pub sequence_random: bool,
     pub wallpaper_fill: String,
     /// WebView2 hardware acceleration (default on; needs restart).
     #[serde(default = "default_true")]
@@ -207,6 +210,7 @@ impl Default for AppConfig {
             current_index: 0,
             hw_accel: true,
             switch_interval_sec: 0,
+            sequence_random: false,
             wallpaper_fill: "fill".into(),
             default_wallpaper_done: false,
             original_wallpaper: String::new(),
@@ -302,35 +306,152 @@ pub fn scan_dir(dir: &str, kind: &str) -> Vec<SequenceItem> {
         return out;
     }
     let allowed = if kind == "image" { IMG_EXT } else { VID_EXT };
-    let Ok(rd) = std::fs::read_dir(d) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let path = e.path();
-        if !path.is_file() {
-            continue;
+    // Wallpaper albums live in sub-folders, and the old one-level scan silently
+    // dropped every file inside them — those pictures could then never be
+    // picked by the rotation. Walk down, but bounded: a wallpaper directory must
+    // never turn into a whole-disk scan.
+    const MAX_DEPTH: usize = 3;
+    const MAX_ITEMS: usize = 3000;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(d.to_path_buf(), 0)];
+    while let Some((current, depth)) = stack.pop() {
+        if out.len() >= MAX_ITEMS {
+            break;
         }
-        let ext = ext_of(&path);
-        if !allowed.contains(&ext.as_str()) {
+        let Ok(rd) = std::fs::read_dir(&current) else {
             continue;
+        };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                if depth < MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let ext = ext_of(&path);
+            if !allowed.contains(&ext.as_str()) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let full = path.to_string_lossy().to_string();
+            // reuse cached thumb if present — NEVER decode here
+            let thumb = existing_thumb(&full).unwrap_or_default();
+            out.push(SequenceItem {
+                id: format!("{kind}:{full}"),
+                kind: kind.to_string(),
+                path: full,
+                name,
+                thumb,
+            });
+            if out.len() >= MAX_ITEMS {
+                break;
+            }
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let full = path.to_string_lossy().to_string();
-        // reuse cached thumb if present — NEVER decode here
-        let thumb = existing_thumb(&full).unwrap_or_default();
-        out.push(SequenceItem {
-            id: format!("{kind}:{full}"),
-            kind: kind.to_string(),
-            path: full,
-            name,
-            thumb,
-        });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    // Group by album: a plain path sort puts every folder's files together and
+    // orders them by name inside it.
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    fn touch(path: &Path) {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    /// The old one-level scan silently dropped everything inside a sub-folder,
+    /// so an album on disk never reached the rotation.
+    #[test]
+    fn scan_dir_reaches_into_subfolders_and_groups_by_album() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("nexdesk-scan-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let wallpapers = root.join("wallpapers");
+        touch(&wallpapers.join("top.png"));
+        touch(&wallpapers.join("album-b").join("inner.jpg"));
+        touch(&wallpapers.join("album-a").join("deep").join("nested.jpeg"));
+        // Must be ignored: wrong kind and too deep.
+        touch(&wallpapers.join("notes.txt"));
+        touch(
+            &wallpapers
+                .join("x1")
+                .join("x2")
+                .join("x3")
+                .join("x4")
+                .join("far.png"),
+        );
+
+        let found = scan_dir(&wallpapers.to_string_lossy(), "image");
+        let names: Vec<&str> = found.iter().map(|i| i.name.as_str()).collect();
+        assert!(
+            names.contains(&"inner.jpg") && names.contains(&"nested.jpeg"),
+            "sub-folder pictures must join the sequence, got {names:?}"
+        );
+        assert!(!names.contains(&"notes.txt"), "non-wallpaper extension leaks in");
+        assert!(
+            !names.contains(&"far.png"),
+            "the depth cap must stop a whole-disk walk"
+        );
+        let paths: Vec<&str> = found.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            {
+                let mut s = paths.clone();
+                s.sort();
+                s
+            },
+            "albums must stay grouped, not interleaved"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Sequential rotation walks the list one step at a time; random rotation
+    /// must jump around and must never repeat the picture already up.
+    #[test]
+    fn sequence_random_jumps_around_without_repeating() {
+        let mut cfg = AppConfig::default();
+        cfg.sequence = (0..12)
+            .map(|i| SequenceItem {
+                id: format!("image:{i}"),
+                kind: "image".into(),
+                path: format!("c{i}"),
+                name: format!("c{i}"),
+                thumb: String::new(),
+            })
+            .collect();
+        cfg.sequence_random = true;
+        cfg.current_index = 0;
+        let mut last = String::from("c0");
+        let mut jumped = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let item = next_item(&mut cfg).expect("sequence has items");
+            assert_ne!(item.path, last, "the visible picture must not repeat");
+            let prev: usize = last[1..].parse().unwrap_or(usize::MAX);
+            let now: usize = item.path[1..].parse().unwrap();
+            if now != (prev + 1) % 12 {
+                jumped += 1;
+            }
+            seen.insert(item.path.clone());
+            last = item.path;
+        }
+        assert!(jumped > 20, "random mode never left the neighbour, jumped {jumped}");
+        assert!(
+            seen.len() >= 8,
+            "200 draws must cover the album, saw {:?}",
+            seen.len()
+        );
+    }
 }
 
 pub fn rebuild_sequence(cfg: &mut AppConfig) {
@@ -400,7 +521,17 @@ pub fn next_item(cfg: &mut AppConfig) -> Option<SequenceItem> {
     if cfg.sequence_index >= cfg.sequence.len() {
         cfg.sequence_index = 0;
     }
-    let idx = cfg.sequence_index;
+    let idx = if cfg.sequence_random && cfg.sequence.len() > 1 {
+        // Never repeat the picture that is already up.
+        loop {
+            let r = (rand_u32() as usize) % cfg.sequence.len();
+            if r != cfg.current_index {
+                break r;
+            }
+        }
+    } else {
+        cfg.sequence_index
+    };
     let mut item = cfg.sequence[idx].clone();
     if item.thumb.is_empty() {
         item.thumb = existing_thumb(&item.path).unwrap_or_default();
@@ -557,6 +688,13 @@ pub fn set_switch_interval(sec: u32) -> Result<AppConfig, String> {
     if let Some(tx) = SWITCH_WAKE.get() {
         let _ = tx.try_send(());
     }
+    Ok(cfg)
+}
+
+pub fn set_sequence_random(on: bool) -> Result<AppConfig, String> {
+    let mut cfg = load();
+    cfg.sequence_random = on;
+    save(&cfg)?;
     Ok(cfg)
 }
 

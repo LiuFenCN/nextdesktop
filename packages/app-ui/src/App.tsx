@@ -33,6 +33,7 @@ type AppConfig = {
   sequenceIndex: number;
   currentIndex: number;
   switchIntervalSec: number;
+  sequenceRandom?: boolean;
   wallpaperFill: string;
   hwAcceler?: boolean;
   taskbarAccent?: string;
@@ -96,7 +97,6 @@ export default function App() {
   const [overlayMode, setOverlayMode] = useState<"wallpaper" | "immersive">(
     "wallpaper",
   );
-  const [visibleCount, setVisibleCount] = useState(24);
   const [lastWeather, setLastWeather] = useState("");
   // What the background gadget refresher last pulled — read-only, no network.
   const [cachedWeather, setCachedWeather] = useState<WeatherSnapshot | null>(null);
@@ -557,6 +557,19 @@ export default function App() {
       setLog(`已应用 #${r.currentIndex + 1}`);
       // The clip changed, so playback state reset to defaults in Rust.
       await reloadVideoRow();
+    } catch (e) {
+      setLog(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const setSequenceRandom = async (on: boolean) => {
+    setBusy(true);
+    try {
+      const c = await invoke<AppConfig>("sequence_random_set", { on });
+      setCfg(c);
+      setLog(on ? "自动切换改为随机顺序" : "自动切换按列表顺序推进");
     } catch (e) {
       setLog(String(e));
     } finally {
@@ -1063,9 +1076,20 @@ export default function App() {
                   <option value="tile">平铺</option>
                 </select>
               </label>
+              <label className="field" style={CHECK_ROW}>
+                <input
+                  type="checkbox"
+                  checked={cfg.sequenceRandom === true}
+                  onChange={(e) => void setSequenceRandom(e.target.checked)}
+                />
+                随机顺序
+              </label>
+              <span className="hint">
+                序列共 {cfg.sequence.length} 张 · 子目录里的壁纸已一并计入
+              </span>
             </div>
             <div className="seq">
-              {cfg.sequence.slice(0, visibleCount).map((it, i) => (
+              {cfg.sequence.map((it, i) => (
                 <div key={it.id} className={`seq-card ${i === cfg.currentIndex ? "on" : ""}`}>
                   <button className="thumb-btn" onClick={() => applyIndex(i)} title={it.path}>
                     {it.thumb ? (
@@ -1089,11 +1113,6 @@ export default function App() {
                 </div>
               ))}
             </div>
-            {cfg.sequence.length > visibleCount && (
-              <button style={{ marginTop: 8 }} onClick={() => setVisibleCount((n) => n + 24)}>
-                显示更多({cfg.sequence.length - visibleCount})
-              </button>
-            )}
             {video.isVideo && (
               <div className="row" style={{ alignItems: "center", marginTop: 10 }}>
                 <button onClick={() => void patchVideo({ playing: !video.playing })}>

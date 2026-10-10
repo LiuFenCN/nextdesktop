@@ -437,6 +437,12 @@ fn switch_interval_set(sec: u32) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+fn sequence_random_set(on: bool) -> Result<serde_json::Value, String> {
+    let cfg = config::set_sequence_random(on)?;
+    Ok(serde_json::to_value(&cfg).unwrap_or_default())
+}
+
+#[tauri::command]
 fn wallpaper_import(src: String) -> Result<serde_json::Value, String> {
     let item = config::import_file(&src)?;
     Ok(serde_json::json!({ "item": item }))
@@ -1458,6 +1464,7 @@ pub fn run() {
             sequence_set_index,
             wallpaper_fill_set,
             switch_interval_set,
+            sequence_random_set,
             wallpaper_import,
             wallpaper_delete,
             weather_geo_ip,

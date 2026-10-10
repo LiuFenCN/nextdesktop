@@ -1,5 +1,32 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 壁纸序列：子目录真的进得来，折叠的不会被切掉，也能随机
+
+真机反馈"默认没完全显示，有很多折叠的好像也不会随机到"，拆成三个各自独立的 bug：
+
+1. **扫不到子目录。** `scan_dir` 是单层 `read_dir`，用户把壁纸按相册分文件夹放着，
+   序列里就只有根目录那几张 —— 所谓"折叠的不会随机到"，是它们**从来没进过序列**。
+   改成有界 DFS（栈迭代，不递归，`MAX_DEPTH = 3`、`MAX_ITEMS = 3000` 两个上限兜住
+   误选 `C:\Users` 这种目录），遇到目录只入栈不计项；非图片扩展名照旧跳过。
+   排序用**整条 path 字典序**而不是文件名：这样同一相册的文件天然聚在一起，
+   组内又按名排序，顺序浏览时不会出现"跨相册乱跳"。
+2. **前端把列表切了。** `cfg.sequence.slice(0, visibleCount)` + "显示更多"按钮，
+   默认 24 张，用户看到的"没显示全"就是这个 `slice`。删掉切片和按钮改全量渲染，
+   预览开销不靠"少渲染几条数据"来省，而是给 `.seq-card` 加
+   `content-visibility: auto` + `contain-intrinsic-size: 112px 104px` ——
+   屏外的卡片直接跳过 layout 和 paint，占位尺寸写死所以滚动条不抖。几千张也扛得住。
+3. **没有随机。** `AppConfig` 加 `sequence_random`（默认 false，保持旧行为），
+   `next_item` 在开启且长度 > 1 时随机取，并重取直到不等于当前 index（避免"随机到同一张"
+   的体感 bug）；新增 `sequence_random_set` 命令走 IPC 契约对账，前端在"填充方式"那行加复选框，
+   并把"序列共 N 张 · 子目录里的壁纸已一并计入"写进 hint，让数量当场可见 —— 上一条 bug
+   之所以难被发现，就是因为界面上说不出序列到底有多少张。
+
+两条新单测（共 19 个，全部 `--test-threads=1`，因为 `paths::init` 是进程级 `OnceLock`）：
+`scan_dir_reaches_into_subfolders_and_groups_by_album` 用 `target/nexdesk-scan-test` 下
+构造的嵌套目录断言深度上限、非图片过滤和相册聚合；
+`sequence_random_jumps_around_without_repeating` 拿 12 项连抽 200 次，断言跳转次数 > 20
+且覆盖 ≥ 8 项。验证：`scripts/check.cmd`（bare，含前端）全绿。
+
 ## 2026-10-11 · 共享样式建了玻璃层：只有主窗口被样式管到过
 
 "优化盒子的滚动条"这件事查下去发现范围比预期大：**`styles.css` 只被 `main.tsx` import**，
