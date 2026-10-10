@@ -1,5 +1,36 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 共享样式建了玻璃层：只有主窗口被样式管到过
+
+"优化盒子的滚动条"这件事查下去发现范围比预期大：**`styles.css` 只被 `main.tsx` import**，
+而 vite 是多入口（index / wallpaper / panel / start）。CSS 是按入口打包的，所以盒子层
+（跑在 wallpaper 窗里）、面板、开始菜单三个窗口从来没吃过这份样式 —— 用的是系统粗白条和
+浏览器默认控件，这才是"滚动条难看"的真正原因，而不只是宽度问题。
+
+改法是把**透明窗口能安全共用**的那一层单独拆成 `glass.css`：字体与 `box-sizing`、玻璃圆角
+滚动条、以及 200 多行控件样式（`button/select/.input/.seq-card/.thumb…`）从 `styles.css`
+原样搬过去，四个入口全部 import；`styles.css` 只留主窗口的深色底（`#0b0f14` + 渐变 body）。
+拆分的判据写在文件头注释里：**glass 层刻意不设任何 background** —— 主窗的实色底一旦混进共享
+层，透明窗口就会重演"盖黑桌面"那个 bug。
+
+滚动条本身三个坑：
+
+1. `::-webkit-scrollbar` 只作用于**真正拥有滚动条的那个元素**，类加在父容器上完全无效，
+   所以 `overflowY:"auto"` 的那个 body div 才是挂类名的地方。
+2. 一旦设了 `scrollbar-color`/`scrollbar-width`（标准属性），webkit 伪元素规则会被**整体忽略**，
+   两边不能混用 —— 只留 webkit 那套。
+3. thumb 用 `border:3px transparent` + `background-clip:padding-box` 做出悬浮细条的呼吸感，
+   `min-height:32px` 防止短列表时滑块缩成点；轨道和 corner 保持透明，玻璃底才露得出来。
+
+浅色壁纸下的盒子会翻成白玻璃，白条在上面等于隐身，于是加了 `.scroll-light` 变体（深灰滑块），
+由 `boxes-layer.tsx` 按主题挂类。顺带回答"盒子能不能调透明/模糊"：设置中心早就有 opacity/blur
+滑杆；但 `backdrop-filter` **只能模糊同一个页面里的内容**，透明 WebView2 窗口背后的 OS 壁纸
+它够不着 —— 这是平台限制，不是没做。
+
+验证：`scripts/check.cmd` 全绿，产物里多出 `assets/glass-*.css 4.14 kB`，主窗口的
+`main-*.css` 只剩 2.51 kB，说明控件样式确实搬进了共享 chunk 并被各入口引用。**真机判据**：盒子、
+面板、开始菜单三个窗口的滚动条都应是细圆角玻璃条，浅色壁纸的盒子应是深灰滑块。
+
 ## 2026-10-11 · CSP 从来没放行 asset origin，图标和预览图集体消失
 
 真机反馈"盒子里的图标看不到""壁纸预览完全看不到""分区画布空白"三个症状，根因是**同一个**：

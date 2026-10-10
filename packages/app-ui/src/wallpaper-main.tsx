@@ -10,6 +10,7 @@ import {
   type OccluderRect,
 } from "@nexdesk/shared";
 import { BoxesLayer } from "./boxes-layer";
+import "./glass.css";
 
 type WallpaperPayload = {
   kind: "none" | "image" | "video" | "web" | "gradient" | "system_image" | "color";

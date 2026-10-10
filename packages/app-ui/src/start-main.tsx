@@ -4,6 +4,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { FileIcon } from "./boxes-layer";
+import "./glass.css";
 
 void invoke("page_log", { msg: "module executed" }).catch(() => {});
 window.onerror = (m, src2, line) => {

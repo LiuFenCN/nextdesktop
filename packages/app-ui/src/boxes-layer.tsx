@@ -1100,6 +1100,7 @@ function BoxView(props: BoxViewProps) {
 
       {/* Body */}
       <div
+        className={light ? "scroll-light" : undefined}
         style={{
           flex: 1,
           minHeight: 0,
