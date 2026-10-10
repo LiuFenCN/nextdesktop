@@ -289,23 +289,21 @@ export default function App() {
     setBusy(true);
     try {
       if (previewing) {
-        const w = await invoke<WeatherSnapshot>("weather_fetch", {
-          lat: cfg.weather.lat,
-          lon: cfg.weather.lon,
-        });
-        const preset: FxPreset =
-          w.intensity > 0.05 ||
-          ["rain", "drizzle", "shower", "snow", "thunder"].includes(w.fx)
-            ? (w.fx as FxPreset)
-            : "rain";
+        // Back to the real thing: read the cached snapshot instead of spending
+        // another quota-limited request just to undo a preview.
+        const w =
+          (await invoke<WeatherSnapshot | null>("weather_last")) ??
+          (await invoke<WeatherSnapshot>("weather_fetch", {
+            lat: cfg.weather.lat,
+            lon: cfg.weather.lon,
+          }));
+        // The old code forced `rain` at 0.7 whenever the real weather had no
+        // precipitation, so "返回真实天气" kept raining — it looked exactly like
+        // the preview it claimed to leave.
         await invoke("fx_set_config", {
           config: {
-            preset,
-            intensity: Math.max(
-              w.intensity,
-              preset === "clear" ? 0 : 0.7,
-              demoIntensityFor(preset),
-            ),
+            preset: (w.fx || "clear") as FxPreset,
+            intensity: Math.max(0, Math.min(1, w.intensity)),
             quality: "balanced",
             windDeg: w.windDirectionDeg || 200,
             windSpeedKmh: w.windSpeedKmh || 12,
@@ -315,7 +313,9 @@ export default function App() {
         });
         setPreviewing(false);
         setLog(
-          `已返回真实天气 · ${cfg.weather.city} ${w.temperatureC.toFixed(1)}°C ${fxFromWmo(w.weatherCode)}`,
+          `已返回真实天气 · ${cfg.weather.city} ${w.temperatureC.toFixed(1)}°C ` +
+            `${w.fx || fxFromWmo(w.weatherCode)}` +
+            (w.intensity > 0.05 ? "" : " · 无降水,特效已停"),
         );
       } else {
         const intensity = Math.max(demoIntensityFor(fxPreset), 0.45);

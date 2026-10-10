@@ -967,8 +967,10 @@ pub fn apply_image_as_system_wallpaper(
     Ok(spike.message.clone())
 }
 
-/// Weather layer = independent transparent WebView canvas (NOT composited into wallpaper).
-/// Same renderer as the control-panel preview (GPU/WebView, much faster than GDI ULW).
+/// Weather layer = native layered window (rain_native), NOT a WebView: on Windows
+/// a transparent FX WebView often paints an opaque white rectangle. The 0.7
+/// intensity floor here is deliberate — the user just asked to see weather FX,
+/// and `clear`/`paused` still short-circuit inside the overlay thread.
 pub fn weather_layer_start(
     _app: &AppHandle,
     state: &State<'_, AppState>,

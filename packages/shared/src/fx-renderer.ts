@@ -422,19 +422,16 @@ export function drawFxFrame(
   const occluders = (cfg.occluders ?? []).filter(
     (r) => !r.kind || r.kind === "window" || r.kind === "box",
   );
-  const hasWindows = immersive && occluders.length > 0;
+  // Boxes live in THIS window, painted above the canvas: digging holes for them
+  // would leave rain-free rectangles showing through their own glass. Only real
+  // app windows get clipped out; boxes still get splashes and bounces.
+  const windowRects = occluders.filter((r) => r.kind !== "box");
+  const hasSplashTargets = immersive && occluders.length > 0;
 
   const pool = drawTaskbarPuddle(ctx, state, cfg, dt, now, w, h);
 
-  if (hasWindows) {
+  if (hasSplashTargets) {
     drawImmersiveEdges(ctx, state, cfg, dt, w, h, occluders);
-  }
-
-  // Immersive: never full-screen free-fall when topmost — that covers windows.
-  // Edges + puddle only until (and even after) occluders load.
-  if (immersive && !hasWindows) {
-    state.particles = [];
-    return;
   }
 
   if (intensity <= 0.01) {
@@ -456,9 +453,8 @@ export function drawFxFrame(
   }
 
   ctx.save();
-  if (hasWindows) {
-    // Immersive + known windows: free-fall only on wallpaper (holes for windows).
-    clipOutWindows(ctx, w, h, occluders);
+  if (windowRects.length > 0) {
+    clipOutWindows(ctx, w, h, windowRects);
   }
 
   const preset = cfg.preset;
@@ -481,7 +477,7 @@ export function drawFxFrame(
   // Atmospheric / special FX — always visible enough on desktop
   if (preset === "fog" || preset === "frost") {
     ctx.save();
-    if (hasWindows) clipOutWindows(ctx, w, h, occluders);
+    if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
     if (preset === "frost") {
       const a = 0.18 + intensity * 0.12;
       ctx.fillStyle = `rgba(200, 210, 220, ${a})`;
@@ -518,7 +514,7 @@ export function drawFxFrame(
 
   if (preset === "cloudy") {
     ctx.save();
-    if (hasWindows) clipOutWindows(ctx, w, h, occluders);
+    if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
     for (let i = 0; i < 9; i += 1) {
       const cx = ((i * 197 + now * 0.012 * (8 + i)) % (w + 340)) - 170;
       const cy = h * (0.05 + (i % 4) * 0.13);
@@ -543,7 +539,7 @@ export function drawFxFrame(
 
   if (preset === "aurora") {
     ctx.save();
-    if (hasWindows) clipOutWindows(ctx, w, h, occluders);
+    if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
     for (let i = 0; i < 6; i += 1) {
       const y0 = h * (0.05 + i * 0.06);
       ctx.beginPath();
@@ -564,7 +560,7 @@ export function drawFxFrame(
 
   if (preset === "rainbow") {
     ctx.save();
-    if (hasWindows) clipOutWindows(ctx, w, h, occluders);
+    if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
     const cx = w * 0.5;
     const cy = h * 1.02;
     const r0 = Math.min(w, h) * 0.5;
@@ -589,7 +585,7 @@ export function drawFxFrame(
     preset === "hail"
   ) {
     ctx.save();
-    if (hasWindows) clipOutWindows(ctx, w, h, occluders);
+    if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
     const n = Math.floor(80 + intensity * 220);
     for (let i = 0; i < n; i += 1) {
       const t = now / 1000;
@@ -645,12 +641,10 @@ export function drawFxFrame(
       ? 0.65 + 0.35 * Math.sin(now / 400)
       : 1;
 
-  // Policy:
-  // - wallpaper mode: full-screen free rain (window is HWND_BOTTOM → apps cover rain)
-  // - immersive + windows: free rain clipped out of window bodies
-  // - immersive without windows: NO full-screen rain (only edges/puddle) —
-  //   prevents topmost overlay from covering all window content.
-  const drawFreeFall = !immersive || hasWindows;
+  // The curtain always falls: this canvas sits at HWND_BOTTOM, so it can never
+  // cover a window. Immersive only adds the window-edge detail on top — and
+  // when app windows are known, their bodies are cut out to save the fill rate.
+  const drawFreeFall = true;
 
   // Thunderstorm: occasional full-screen flashes with decay (double-strike
   // when lucky). Flashes composite over everything, below rain strokes.
@@ -693,7 +687,7 @@ export function drawFxFrame(
         p.x = Math.random() * w;
       }
 
-      if (hasWindows) {
+      if (hasSplashTargets) {
         let bounced = false;
         for (const r of occluders) {
           if (r.w < 8 || r.h < 8) continue;

@@ -1,9 +1,11 @@
 //! Lightweight native weather overlay (no WebView).
 //!
 //! Performance rules:
-//! - max ~350 particles, 30fps
+//! - max ~480 particles (drizzle 220 / snow 320 / rain 480), 30fps
 //! - never full-screen CPU flash fills
-//! - immersive mode: ONLY window-edge splashes + bottom drips + taskbar puddle
+//! - immersive adds window-edge splashes, bottom drips and a taskbar puddle on
+//!   top of the fall — the fall itself is drawn in both modes, because this
+//!   overlay is the only rain painter while the OS wallpaper is showing
 //! - occluders sampled every 400ms (cheap), not per-frame
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,7 +171,7 @@ pub struct RainParams {
     pub wind_deg: f32,
     pub wind_kmh: f32,
     pub paused: bool,
-    /// true = immersive (edge effects only, no full-screen rain)
+    /// true = also draw window-edge splashes, drips and the taskbar puddle
     pub immersive: bool,
 }
 
@@ -523,7 +525,8 @@ fn rain_loop(
 
         if active {
             if cfg.immersive {
-                // Edge-only: splashes + drips, NO full-screen fall
+                // Immersive extra: splashes on window top edges + drips off
+                // their bottom edges.
                 for r in occluders.iter().take(12) {
                     let (rx, ry, rw, rh) = (
                         (r.left as f32 * sx),
@@ -581,8 +584,11 @@ fn rain_loop(
                     }
                 }
                 drips.retain(|d| d.y < h + 20.0);
-            } else {
-                // wallpaper mode: light free-fall
+            }
+            {
+                // Free-fall runs in both modes: this overlay only paints in
+                // system-wallpaper mode, where it is the ONLY painter, so an
+                // immersive pass without a curtain read as "the rain stopped".
                 let target = match cfg.preset {
                     RainPreset::Snow | RainPreset::SnowShower => 320,
                     RainPreset::Drizzle => 220,
