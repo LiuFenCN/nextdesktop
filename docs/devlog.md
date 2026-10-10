@@ -1,5 +1,67 @@
 # NexDesk 开发日志
 
+## 2026-10-10 · 盒子层三处真实缺陷
+
+代码审计（两个 Explore 子代理）在这三处给出证据后我逐条看过源码才动手：
+
+1. **进子目录/切标签后列表还是旧目录**：`refreshFiles` 的触发条件是
+   `filesMap[id] === undefined`，而这个 map 只按盒子 id 存 —— 目录一变，条目
+   已存在就不再重列。改成用 `cwd[id] !== b.folder` 判断（`cwd` 本来就是
+   「这批文件来自哪个目录」），一次事件也不会重复拉盘（effect 依赖仍是 folderKey）。
+2. **面板调主题，桌面不生效**：`boxes_theme_set` 写完盘只发 `boxes://changed`，
+   而盒子层的这个 handler 只重读 `boxes`，`settings` 只有 `load()` 会读 —— 于
+   是透明度/模糊/标题栏要等到下一次目录变更（或壁纸窗口重启）才反映出来。
+   handler 里补 `setTheme({ ...DEFAULT_THEME, ...r.settings })`。
+3. **降序把文件夹也翻到底部**：`sortItems` 先在比较器里做「目录优先」，再对整
+   个结果 `reverse()`，方向因此也作用在分组上。把方向移进比较器
+   （`dir * cmpKey(a, b)`），目录优先无条件保留。
+
+**审计可靠性教训**：两份报告都有编造的标识符（`dock_settings` 命令、
+`theme_overridden`、`keep_awake`、`nexdesk://weather-refresh`、`organize_execute`
+扫用户目录、`theme/` 目录、`legacy-store.ts`、`wallpaper-anim.tsx`），实际都不
+存在；`DockSettings` 的 11 个字段全被消费（原生 dock 右键菜单 +
+`dock-manager.tsx` 的外观卡片，保存后 `native_request_config_reload()` 立即生
+效），`organize_by_rules` 用的是 `known_desktop_dir()`。
+自己也差点把一次 grep 漏判写进结论：`platform::is_enabled()` 其实存在，它在
+`platform/boxes_layer.rs:64` 返回盒子层开关（不在 `platform/mod.rs`，只 grep 一
+个文件就下「编造」的结论是错的）。
+**规矩：子代理给的每条结论，要按名字在全仓 grep + 读到定义行，才能进代码或进日志。**
+
+复核后确认还真实存在、留待处理：`panel-main.tsx:61-77` 文件页对任何非目录项
+一律 `wallpaper_apply`（点 PDF 去设壁纸）；`zone-editor.tsx` 的 `ZoneEditor`
+全仓无引用（分区功能前端没有入口，Rust 侧只在 `wallpaper_apply_baked`
+lib.rs:1135/1161 与 `zones_restore` 里自用）；`wallpaper-main.tsx:308-326` 的
+`preset · intensity · fps` 调试条无条件常开。
+
+## 2026-10-10 · 盒子目录改内核通知驱动 + release 构建配置
+
+1. **`box_watch`：5 秒轮询 → `FindFirstChangeNotificationW`**。原来盒子层在
+   WebView 里 `setInterval(5000)` 逐个 `folder_list`：每 tick N 次 IPC + 一轮磁盘
+   遍历，永不停歇，而 Explorer 拖进来的文件还是要等最多 5 秒才出现。现在 Rust 侧
+   一个线程为每个盒子目录（含 tabs 的目录，去重、上限 60 —— `WaitForMultipleObjects`
+   只吃 63 个句柄）开一个变更通知，`WaitForMultipleObjects` 等待任一命中就复用已有
+   的 `nexdesk://boxes-refresh` 事件；700ms 去抖（拷 200 张照片只刷一次），2 秒重建
+   句柄集（这是新增/删除盒子、重命名目录的纳管路径，重建只是 `exists()` + 一次内核
+   调用，不是列目录）。只监听直接子项（`subtree=0`）：盒子列的就是这一层，递归进
+   Pictures 会被每个子目录刷屏。
+2. **前端**：删掉 `setInterval` 那个 effect，监听里改成 `load()` 返回盒子列表后
+   再逐个 `refreshFiles` —— 不在 `setState` updater 里发 IPC（StrictMode 双调用会
+   重复拉盘），并保留 `enabled` 门槛：盒子层关闭时不再因为目录写入白做 IPC 往返。
+3. **非 GUI 验证**：`--selftest` 增加 `folder watch probe`（临时目录挂通知 → 写
+   文件 → `WaitForSingleObject(2000)`），本机实测
+   `write=true wait=0 signalled=true`；机制闭环，端到端延迟需真机拖一次文件复核。
+4. **踩坑（重要）**：`scripts/check.cmd --test` 会 `SKIP_FE=1`，**不跑 typecheck**。
+   这次就是被它骗过：`refreshFiles` 用在声明之前（TS2448/TS2454）只有完整
+   `check.cmd` 才报。约定：**提交前跑不带 flag 的 `scripts/check.cmd`**，
+   `--test` 只用于纯 Rust 迭代的快速回路。
+5. **release 配置**：`opt-level=3` + `lto="fat"` + `codegen-units=1` +
+   `strip="symbols"`（首次 release 6m25s，产物 14.4MB）。`panic="unwind"` 是刻意
+   保留的 —— `lib.rs` 里的 `set_hook` 要靠展开栈把崩溃写进日志，改 `abort` 就只剩
+   一个静默退出码。
+6. **README** 补「诊断」（`--selftest`、`%TEMP%\nexdesk-selftest.log` /
+   `nexdesk-boxes-debug.log`）与「系统行为」（多屏+DPI/分辨率变更响应、自动暂停、
+   单实例、开机自启 HKCU Run、脏退出自动修复、%APPDATA% 配置）。
+
 ## 2026-10-10 · 警告清零 + `--selftest` 成为多屏/DPI 体检入口
 
 1. **cargo 警告 84 → 0**：先把 23 处签名冲突的 Win32 声明收敛到
@@ -608,7 +670,8 @@ EnumWindows 是唯一稳定的顶层窗口枚举 API。
 ### 已知限制
 
 - 光标移出盒子后有 ≤40ms 的轮询间隙,期间点击会被 WebView 吞掉(不落桌面)
-- Explorer→盒子拖放依赖 Shell 写盘后的定时刷新(2~5s 内出现)
+- Explorer→盒子拖放依赖 Shell 写盘后的定时刷新(2~5s 内出现)——**已解决**，见
+  2026-10-10「盒子目录改内核通知驱动」
 - 盒子标题中文经 PowerShell ANSI 误读会乱码(仅测试脚本问题;UI 内重命名正常)
 
 ---
