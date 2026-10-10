@@ -263,8 +263,13 @@ export default function App() {
   const runOrganize = async () => {
     setBusy(true);
     try {
-      const r = await invoke<{ moved: number; skipped: number }>("organize_execute");
-      setLog(`整理完成:移动 ${r.moved} 个,跳过 ${r.skipped} 个`);
+      const r = await invoke<{ moved: number; skipped: number; failed: number }>(
+        "organize_execute"
+      );
+      setLog(
+        `整理完成：移动 ${r.moved} 个，留在桌面 ${r.skipped} 个` +
+          (r.failed ? `，${r.failed} 个没能移动（规则或权限问题，详见日志）` : "")
+      );
     } catch (e) {
       setLog(String(e));
     } finally {

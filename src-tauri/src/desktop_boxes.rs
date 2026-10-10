@@ -718,15 +718,21 @@ fn notify_boxes_changed() {
 // Custom tidy: move desktop files matching rule suffixes into boxes.
 // ---------------------------------------------------------------------------
 
-pub fn organize_by_rules() -> Result<(usize, usize), String> {
+/// Returns `(moved, left_on_desktop, failed)`. `failed` is kept separate from
+/// `left_on_desktop` on purpose: a file that matched a rule and then could not
+/// be moved is an error the user must see, not the same thing as a file no rule
+/// claimed. `organize_desktop` already reports per-file errors; this used to
+/// fold all three outcomes into one counter.
+pub fn organize_by_rules() -> Result<(usize, usize, usize), String> {
     let file = load_boxes();
     if file.organize_rules.is_empty() {
-        return Ok((0, 0));
+        return Ok((0, 0, 0));
     }
     let desktop = crate::shell_ops::known_desktop_dir();
     let rd = std::fs::read_dir(&desktop).map_err(|e| e.to_string())?;
     let mut moved = 0usize;
     let mut skipped = 0usize;
+    let mut failed = 0usize;
     for entry in rd.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -757,38 +763,47 @@ pub fn organize_by_rules() -> Result<(usize, usize), String> {
             continue;
         };
         let Some(target) = file.boxes.iter().find(|b| b.id == rule.box_id) else {
-            skipped += 1;
+            crate::blog(&format!(
+                "organize: rule {:?} points at box {} which no longer exists — {} left alone",
+                rule.exts, rule.box_id, name
+            ));
+            failed += 1;
             continue;
         };
-        if !target.folder.is_empty() {
-            let mut dest = std::path::PathBuf::from(&target.folder);
-            dest.push(&name);
-            // Don't overwrite: add a numeric suffix when it exists.
-            let mut bump = 1;
-            while dest.exists() {
-                let stem = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let extension = path
-                    .extension()
-                    .map(|s| format!(".{}", s.to_string_lossy()))
-                    .unwrap_or_default();
-                dest = std::path::PathBuf::from(&target.folder)
-                    .join(format!("{stem} ({bump}){extension}"));
-                bump += 1;
-            }
-            if std::fs::rename(&path, &dest).is_ok() {
-                moved += 1;
-            } else {
-                skipped += 1;
-            }
+        if target.folder.is_empty() {
+            crate::blog(&format!(
+                "organize: box {} has no folder, rule {:?} cannot move {} — set its directory first",
+                target.id, rule.exts, name
+            ));
+            failed += 1;
+            continue;
+        }
+        let mut dest = std::path::PathBuf::from(&target.folder);
+        dest.push(&name);
+        // Don't overwrite: add a numeric suffix when it exists.
+        let mut bump = 1;
+        while dest.exists() {
+            let stem = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let extension = path
+                .extension()
+                .map(|s| format!(".{}", s.to_string_lossy()))
+                .unwrap_or_default();
+            dest = std::path::PathBuf::from(&target.folder)
+                .join(format!("{stem} ({bump}){extension}"));
+            bump += 1;
+        }
+        if let Err(e) = std::fs::rename(&path, &dest) {
+            crate::blog(&format!("organize: cannot move {name} into {:?}: {e}", target.folder));
+            failed += 1;
         } else {
-            skipped += 1;
+            moved += 1;
         }
     }
     if moved > 0 {
         notify_boxes_changed();
     }
-    Ok((moved, skipped))
+    Ok((moved, skipped, failed))
 }

@@ -1546,8 +1546,8 @@ fn organize_rules_set(rules: Vec<desktop_boxes::OrganizeRule>) -> Result<(), Str
 
 #[tauri::command]
 fn organize_execute() -> Result<serde_json::Value, String> {
-    let (moved, skipped) = desktop_boxes::organize_by_rules()?;
-    Ok(serde_json::json!({ "moved": moved, "skipped": skipped }))
+    let (moved, skipped, failed) = desktop_boxes::organize_by_rules()?;
+    Ok(serde_json::json!({ "moved": moved, "skipped": skipped, "failed": failed }))
 }
 
 #[tauri::command]
