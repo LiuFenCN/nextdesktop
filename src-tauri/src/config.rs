@@ -106,7 +106,7 @@ pub fn existing_thumb(src: &str) -> Option<String> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WeatherConfig {
     pub enabled: bool,
@@ -115,6 +115,25 @@ pub struct WeatherConfig {
     pub lon: f64,
     pub city: String,
     pub country: String,
+}
+
+impl Default for WeatherConfig {
+    /// `#[serde(default)]` on the container consults *this* impl, so it has to
+    /// be the sane fallback rather than the derived all-zeros one: a config
+    /// file carrying a partial `weather` object used to land on lat 0/lon 0
+    /// (Null Island) with an empty city, and the fetch still reported success.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            // Nothing re-geolocates on its own, so "manual" (= only moves when
+            // the user acts) is the truthful label; "auto" would promise a resolver.
+            mode: "manual".into(),
+            lat: 39.9042,
+            lon: 116.4074,
+            city: "北京".into(),
+            country: "CN".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,14 +199,7 @@ impl Default for AppConfig {
         Self {
             image_dir: String::new(),
             video_dir: String::new(),
-            weather: WeatherConfig {
-                enabled: false,
-                mode: "auto".into(),
-                lat: 39.9042,
-                lon: 116.4074,
-                city: "北京".into(),
-                country: "CN".into(),
-            },
+            weather: WeatherConfig::default(),
             sequence: Vec::new(),
             sequence_index: 0,
             current_index: 0,
@@ -672,5 +684,26 @@ mod tests {
             "new fields must be persisted, not just defaulted: {on_disk}"
         );
         assert!(!load().taskbar_autohide_forced);
+    }
+
+    /// A partial `weather` object used to fall through to the *derived*
+    /// all-zeros default — lat 0, lon 0, i.e. Null Island in the Gulf of
+    /// Guinea — and the fetch still came back reporting success.
+    #[test]
+    fn partial_weather_object_never_lands_on_null_island() {
+        let w: WeatherConfig = serde_json::from_str(r#"{"city":"上海"}"#).unwrap();
+        assert_eq!(w.city, "上海");
+        assert!(
+            w.lat.abs() > 0.1 && w.lon.abs() > 0.1,
+            "coordinates fell back to the derived 0,0: {w:?}"
+        );
+        assert_eq!(
+            w.mode, "manual",
+            "nothing auto-resolves, so a fallback location must not claim otherwise"
+        );
+
+        let empty: WeatherConfig = serde_json::from_str("{}").unwrap();
+        assert!(!empty.enabled);
+        assert_eq!(empty.city, WeatherConfig::default().city);
     }
 }

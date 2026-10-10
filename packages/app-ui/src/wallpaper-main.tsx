@@ -305,25 +305,30 @@ function WallpaperView() {
 
       <BoxesLayer enabled={layerEnabled} light={lightWallpaper} />
 
-      <div
-        style={{
-          position: "absolute",
-          left: 12,
-          top: 12,
-          maxWidth: "70%",
-          padding: "6px 10px",
-          borderRadius: 8,
-          background: "rgba(0,0,0,0.45)",
-          color: "#d7e6ff",
-          font: "12px/1.4 ui-monospace, Consolas, monospace",
-          pointerEvents: "none",
-          zIndex: 2,
-        }}
-      >
-        {fxInfo}
-        {payload.kind !== "gradient" ? ` · ${payload.kind}` : " · gradient"}
-        {imgError ? ` · ${imgError}` : payload.path ? ` · ok` : ""}
-      </div>
+      {/* 左上角常驻调试条换成「只在失败时出现」的错误条：fps/preset/遮挡物这些
+          数字现在由 `--selftest` 和 %TEMP%\nexdesk-boxes-debug.log 提供，桌面上
+          不该长期挂着开发读数；但壁纸加载失败必须让用户看见。 */}
+      {imgError ? (
+        <div
+          role="status"
+          style={{
+            position: "absolute",
+            left: 12,
+            top: 12,
+            maxWidth: "70%",
+            padding: "6px 10px",
+            borderRadius: 8,
+            background: "rgba(60,0,0,0.62)",
+            color: "#ffd9d9",
+            font: "12px/1.4 ui-monospace, Consolas, monospace",
+            pointerEvents: "none",
+            zIndex: 2,
+          }}
+        >
+          壁纸加载失败：{imgError}
+          <div style={{ opacity: 0.75 }}>{fxInfo}</div>
+        </div>
+      ) : null}
     </div>
   );
 }

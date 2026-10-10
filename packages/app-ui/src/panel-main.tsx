@@ -9,6 +9,18 @@ import { BoxesManager } from "./boxes-manager";
 
 type FileItem = { name: string; path: string; isDir: boolean };
 
+const VIDEO_EXT = /\.(mp4|webm|mov|mkv)$/i;
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif|ico)$/i;
+/// 只有这两类能当壁纸；文件页是通用浏览器，其余类型必须交给系统默认程序。
+const WALLPAPER_EXT = /\.(mp4|webm|mov|mkv|png|jpe?g|gif|webp|bmp|avif|ico)$/i;
+
+function glyph(it: FileItem): string {
+  if (it.isDir) return "📁";
+  if (VIDEO_EXT.test(it.name)) return "🎞️";
+  if (IMAGE_EXT.test(it.name)) return "🖼️";
+  return "📄";
+}
+
 function Panel() {
   const [tab, setTab] = useState<"files" | "boxes">("files");
   const [dir, setDir] = useState("");
@@ -64,9 +76,15 @@ function Panel() {
       return;
     }
     try {
+      if (!WALLPAPER_EXT.test(it.name)) {
+        // 之前这里对所有文件一律 wallpaper_apply：点一个 PDF 会去「设壁纸」并失败。
+        await invoke("shell_open", { path: it.path });
+        setMsg(`已打开：${it.name}`);
+        return;
+      }
       await invoke("wallpaper_apply", {
         request: {
-          kind: /\.(mp4|webm|mov|mkv)$/i.test(it.path) ? "video" : "image",
+          kind: VIDEO_EXT.test(it.name) ? "video" : "image",
           path: it.path,
         },
       });
@@ -193,7 +211,7 @@ function Panel() {
                     fontSize: 20,
                   }}
                 >
-                  {it.isDir ? "📁" : "🖼️"}
+                  {glyph(it)}
                 </div>
                 <div
                   style={{

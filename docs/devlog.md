@@ -1,5 +1,37 @@
 # NexDesk 开发日志
 
+## 2026-10-10 · 三处「用户看得见」的缺陷：文件页误设壁纸、桌面调试条、天气定位方式撒谎
+
+这一批全部在前端可见路径上，`--selftest` 覆盖不到，靠 typecheck + 单测 + 代码读证。
+
+1. **面板「文件」页点任何文件都会去设壁纸**。`panel-main.tsx` 的 `openItem` 在非目录
+   分支直接 `wallpaper_apply`，没有任何类型判断 —— 点一个 PDF/zip 会走设壁纸流程并报
+   错。现在只有真正能当壁纸的后缀（图/视频）走 `wallpaper_apply`，其余交给
+   `shell_open`（用系统默认程序打开）。后缀判断从 `it.path` 换成 `it.name`（同一
+   判断，但配合新的 `VIDEO_EXT`/`IMAGE_EXT` 常量复用），并把列表图标从
+   `isDir ? "📁" : "🖼️"`（所有文件都显示图片图标）换成按类型分流的 `glyph()`：
+   目录/视频/图片/其它。
+2. **桌面左上角长期挂着开发读数**。`wallpaper-main.tsx` 的调试条是无条件渲染的
+   `{fxInfo} · {kind} · ok`，fps/preset/遮挡物计数直接压在用户桌面上。改成
+   **只在 `imgError` 时出现**的错误条（深红底、`role="status"`），保留 `fxInfo` 作为
+   副行供排错；fps/preset 这类读数已由 `--selftest` 和
+   `%TEMP%\nexdesk-boxes-debug.log` 提供，不需要占用桌面。
+3. **`weather.mode` 三处不一致，合起来是一个撒谎的字段**：
+   - 配置默认值和前端 `emptyCfg()` 都写 `mode: "auto"`，但坐标是硬编码的北京
+     （`config.rs`），而全仓没有任何地方消费 `mode` —— 唯一会写 `"auto"` 的
+     `geoIp()` 只由「IP 自动定位」按钮触发，启动时从不自动定位。默认值因此声称
+     了一个并不存在的解析器。改成 `"manual"`（= 只有用户操作才会变），语义诚实。
+   - 更实际的坑：`WeatherConfig` 用的是 **derive 出来的 `Default`**，而容器级
+     `#[serde(default)]` 恰恰查的就是它。所以配置里只要有一个不完整的 `weather`
+     对象（缺 lat/lon），就会落到 `lat 0, lon 0` —— 几内亚湾的 Null Island，
+     城市空字符串，而 `fetch_current` 还会正常返回成功，表现为「天气死活不对但
+     没有任何报错」。按同文件 `SequenceItem`（130 行）已有的写法，给
+     `WeatherConfig` 手写 `Default` 返回北京兜底，并让 `AppConfig::default()`
+     直接复用 `WeatherConfig::default()`，消掉两份重复的字面量。
+   - UI 上 `mode` 原样输出英文 `auto`/`manual`，现在显示「IP 定位 / 手动选择 /
+     内置默认」；第三分支不是装饰 —— 修 bug 前落盘的配置里确实可能是空字符串。
+   补 1 个回归单测 `partial_weather_object_never_lands_on_null_island`，测试 12 → 13。
+
 ## 2026-10-10 · 去掉最后一处固定轮询 + 两个会导致线程死亡的 clamp
 
 第二轮审计（这次逐条按名字全仓 grep 并读到定义行才动手）里确认的三处：

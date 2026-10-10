@@ -63,7 +63,7 @@ const emptyCfg = (): AppConfig => ({
   videoDir: "",
   weather: {
     enabled: false,
-    mode: "auto",
+    mode: "manual",
     lat: 39.9042,
     lon: 116.4074,
     city: "未设置",
@@ -1267,7 +1267,12 @@ export default function App() {
             )}
             <p className="hint">
               当前：{cfg.weather.city} ({cfg.weather.country}) · {cfg.weather.lat.toFixed(3)},{" "}
-              {cfg.weather.lon.toFixed(3)} · {cfg.weather.mode}
+              {cfg.weather.lon.toFixed(3)} ·{" "}
+              {cfg.weather.mode === "auto"
+                ? "IP 定位"
+                : cfg.weather.mode === "manual"
+                  ? "手动选择"
+                  : "内置默认"}
             </p>
             {cachedWeather && (
               <p className="hint">
