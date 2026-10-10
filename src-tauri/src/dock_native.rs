@@ -185,6 +185,31 @@ fn clamp_into_env(desired: i32, min: i32, max_edge: i32, size: i32) -> i32 {
     desired.clamp(min, (max_edge - size).max(min))
 }
 
+/// Begin dragging the whole strip. `x` is the press point in window-relative
+/// px, the vertical reference comes from the cursor so the caller does not have
+/// to track it. Returns false when the window geometry cannot be read.
+fn begin_dock_move(sh: &mut SharedDock, x: i32) -> bool {
+    let mut wr = Rect::default();
+    if unsafe { GetWindowRect(sh.hwnd, &mut wr) } == 0 {
+        return false;
+    }
+    let mut my = Point { x: 0, y: 0 };
+    unsafe {
+        GetCursorPos(&mut my);
+    }
+    if let Ok(mut mv) = DOCK_MOVE.lock() {
+        *mv = Some(DockMoveState {
+            start_mouse_x: x,
+            start_win_x: wr.left,
+            start_mouse_y: my.y,
+            start_win_y: wr.top,
+            last_move_ms: 0,
+        });
+    }
+    crate::blog("dock: window drag started");
+    true
+}
+
 pub(crate) fn dock_scale(hwnd: isize) -> f32 {
     if hwnd != 0 {
         return crate::platform::monitors::from_hwnd(hwnd)
@@ -1607,26 +1632,11 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                         // Blank capsule area: drag the whole dock.
                         None => {
-                            let mut wr = Rect::default();
-                            if unsafe { GetWindowRect(sh.hwnd, &mut wr) } != 0 {
-                                let mut my = Point { x: 0, y: 0 };
-                                unsafe {
-                                    GetCursorPos(&mut my);
-                                }
-                                if let Ok(mut mv) = DOCK_MOVE.lock() {
-                                    *mv = Some(DockMoveState {
-                                        start_mouse_x: x,
-                                        start_win_x: wr.left,
-                                        start_mouse_y: my.y,
-                                        start_win_y: wr.top,
-                                        last_move_ms: 0,
-                                    });
-                                }
+                            if begin_dock_move(sh, x) {
                                 sh.hover_x = None;
                                 unsafe {
                                     SetCapture(hwnd);
                                 }
-                                crate::blog("dock: window drag started");
                             }
                         }
                         _ => {}
@@ -1641,9 +1651,10 @@ unsafe extern "system" fn dock_wnd_proc(
                 if let Some(sh) = g.as_mut() {
                     let drag = sh.drag.as_mut().map(|(sx, idx, m)| (*sx, *idx, *m));
                     if drag.is_none() {
-                        // Whole-dock move in progress: track the window to
-                        // the cursor (horizontal only — the dock stays
-                        // anchored to the work-area bottom).
+                        // Whole-dock move in progress: follow the cursor on both
+                        // axes while dragging. Only the horizontal choice survives
+                        // the release — dock_rect re-anchors the strip to the
+                        // work-area bottom band.
                         if let Ok(mut mv) = DOCK_MOVE.lock() {
                             if let Some(mut st) = *mv {
                                 extern "system" {
@@ -1688,6 +1699,17 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                     }
                     if let Some((sx, idx, moved)) = drag {
+                        let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
+                        // Pulling a pin *out of the strip* means "move the dock",
+                        // not "reorder" — reordering only happens sideways. It is
+                        // also the only draggable affordance anyone finds by
+                        // accident: the capsule's blank ring is ~16px wide.
+                        let cap_top =
+                            sh.height - dpix(CAP_H, sh.scale) - dpix(CAP_MARGIN, sh.scale);
+                        if !moved && y < cap_top - dpix(6, sh.scale) && begin_dock_move(sh, x) {
+                            sh.drag = None;
+                            return 0;
+                        }
                         let moved = moved || (x - sx).abs() > 6;
                         if moved {
                             let cell = pin_cell(sh);
