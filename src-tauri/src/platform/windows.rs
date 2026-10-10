@@ -35,7 +35,6 @@ const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_BOTTOM: HWND = 1;
 const HWND_TOPMOST: HWND = -1;
 const HWND_NOTOPMOST: HWND = -2;
-const HWND_TOP: HWND = 0;
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TRANSPARENT: isize = 0x0000_0020;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
@@ -101,11 +100,14 @@ fn focus_main_window(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.unminimize();
         let _ = main.show();
-        let _ = main.set_always_on_top(true);
         let _ = main.set_focus();
         if let Some(hwnd) = hwnd_to_tauri(&main) {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                // TOPMOST then NOTOPMOST is the one documented way a process
+                // that is not in the foreground can force its own window to
+                // the front — and the second call is what stops the panel
+                // staying pinned over every other app forever.
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -115,13 +117,18 @@ fn focus_main_window(app: &AppHandle) {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                 );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE,
+                );
                 let _ = SetForegroundWindow(hwnd);
             }
         }
-        // Drop topmost after bring-to-front so it doesn't stay over other apps forever.
-        // Keep it topmost over FX click-through anyway — FX is click-through so OK.
-        let _ = HWND_NOTOPMOST;
-        let _ = HWND_TOP;
     }
 }
 
