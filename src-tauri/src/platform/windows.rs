@@ -134,6 +134,24 @@ fn work_area() -> Option<(i32, i32, u32, u32)> {
     ))
 }
 
+/// Park the panel just above the taskbar at the left edge of the primary work
+/// area — that is where the hot corner that opens it lives. Only called when
+/// the window is first built, so a position the user drags to is kept.
+pub fn place_panel(window: &WebviewWindow) {
+    let Some((x, y, w, h)) = work_area() else {
+        return;
+    };
+    let (w, h) = (w as i32, h as i32);
+    let (pw, ph) = match window.outer_size() {
+        Ok(s) => (s.width as i32, s.height as i32),
+        Err(_) => return,
+    };
+    if pw >= w || ph >= h {
+        return;
+    }
+    let _ = window.set_position(tauri::PhysicalPosition::new(x + 16, y + h - ph - 16));
+}
+
 // Win11 rounds top-level window corners by default — the wallpaper layer
 // must reach the screen corners.
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;

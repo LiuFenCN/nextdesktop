@@ -297,7 +297,17 @@ pub fn ensure_window(
 }
 
 pub fn ensure_panel(app: &AppHandle) -> Result<(), String> {
-    ensure_window(app, "panel", "panel.html", 520.0, 640.0, true, true, false)
+    let existed = app.get_webview_window("panel").is_some();
+    ensure_window(app, "panel", "panel.html", 520.0, 640.0, true, true, false)?;
+    // Park it by the hot corner the gesture that opens it comes from, but only
+    // on the first build — afterwards the user's own position wins.
+    #[cfg(windows)]
+    if !existed {
+        if let Some(w) = app.get_webview_window("panel") {
+            windows::place_panel(&w);
+        }
+    }
+    Ok(())
 }
 
 /// Toggle the start-menu box window (dock start button).

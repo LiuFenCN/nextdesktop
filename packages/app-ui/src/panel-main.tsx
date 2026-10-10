@@ -24,7 +24,9 @@ function Panel() {
   const [tab, setTab] = useState<"files" | "boxes" | "zones">("files");
   const [dir, setDir] = useState("");
   const [items, setItems] = useState<FileItem[]>([]);
-  const [msg, setMsg] = useState("Ctrl+Shift+F 呼出 · 左下角也可 · 双击桌面隐藏图标");
+  const [msg, setMsg] = useState(
+    "Ctrl+Alt+F 呼出 · 左下角热角也可 · Ctrl+Alt+D 或双击桌面空白切换图标",
+  );
   // Zones are baked onto whatever is applied right now, and the pre-bake
   // snapshot stores a path, not bytes — so read it when the tab opens, not at
   // mount: the user may have applied a different wallpaper from this panel.
@@ -115,7 +117,9 @@ function Panel() {
         flexDirection: "column",
       }}
     >
+      {/* The window has no title bar, so this row is what the user grabs. */}
       <div
+        data-tauri-drag-region
         style={{
           padding: "10px 12px",
           display: "flex",

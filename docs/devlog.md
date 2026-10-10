@@ -1,5 +1,28 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 面板第一次真的能打开，先补它身上三处立刻会撞上的事
+
+上一批让 `panel` 窗口真的被创建之后，这个页面第一次有运行时的机会，读完发现：
+
+1. **文案里的快捷键是假的**：状态行写 `Ctrl+Shift+F 呼出`，而 Rust 注册的是
+   `RegisterHotKey(hwnd, 2, 0x0006, 0x46)` = Ctrl+**Alt**+F（desktop_shell.rs:532）。
+   照着文案按键的人永远等不到反应。顺带把另一条 Ctrl+Alt+D 也写进去。
+2. **窗口没有标题栏，也没有任何东西可拖**：`decorations(false)` 而整个项目零个
+   `data-tauri-drag-region` —— 面板建出来就再也挪不动。现在标题行可以拖，行内的按钮不受影响。
+3. **落点和打开它的手势无关**：热角在屏幕左下角，面板却开在正中间。新增
+   `windows::place_panel()`：停在主屏工作区左下角、任务栏上方 16px，且**只在首次创建时**定位，
+   之后用户拖到哪就在哪重开；工作区放不下这个尺寸（小屏/高 DPI）就干脆不定位，
+   不做会把窗口推出屏幕的摆放。
+
+同类审计收尾（找的是 panel 那种"两边都对不上"的缺陷）：把 Rust 侧所有 `emit` 的事件名跟前端
+所有 `listen` 的名字逐条对了一遍。`wallpaper://video` 确实有人听（wallpaper-main.tsx:104，只是写成
+多行、上一版 grep 没抓到），`nexdesk://display` 也确实由 display_watch 发出 —— 除 panel 之外没有
+第二起"发了没人听"或"听了没人发"。窗口标签同样对了一遍：main / wallpaper / panel / start 都有
+创建方；`fx` 只剩若干 `if let Some(w) = get_webview_window("fx")` 的隐藏操作，属于无害空转，留着。
+
+**只能真机验证**：托盘「文件面板」→ 面板出现在左下 → 拖标题行能移动 → 收起 → Ctrl+Alt+F 再开，
+位置保持用户拖到的地方。
+
 ## 2026-10-11 · 前端一次都没调用的 24 个 IPC，和那个从来没被创建过的 panel 窗口
 
 审计方法：把 `packages/app-ui/src/**` 里所有 `invoke("…")` 的名字列出来，跟 `generate_handler!`
