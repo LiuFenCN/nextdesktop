@@ -567,13 +567,13 @@ fn weather_set_enabled(enabled: bool) -> Result<serde_json::Value, String> {
 
 #[tauri::command]
 fn desktop_icons_toggle() -> Result<serde_json::Value, String> {
-    let hidden = desktop_shell::toggle_desktop_icons();
+    let hidden = desktop_shell::toggle_desktop_icons()?;
     Ok(serde_json::json!({ "hidden": hidden }))
 }
 
 #[tauri::command]
 fn desktop_icons_set(hidden: bool) -> Result<serde_json::Value, String> {
-    desktop_shell::set_desktop_icons_hidden(hidden);
+    desktop_shell::set_desktop_icons_hidden(hidden)?;
     Ok(serde_json::json!({ "hidden": hidden }))
 }
 
@@ -979,12 +979,12 @@ async fn show_boxes_window(app: AppHandle, _state: State<'_, AppState>) -> Resul
     desktop_boxes::set_layer_enabled(true)?;
     platform::set_enabled(true);
     if desktop_boxes::hide_icons_pref() {
-        desktop_shell::set_desktop_icons_hidden(true);
+        let _ = desktop_shell::set_desktop_icons_hidden(true);
     } else {
         // Explicitly restore: sessions from the occluding era left
         // HideIcons=1 / a hidden SHELLDLL_DefView behind, and nothing ever
         // cleared them. Non-occluding mode must reset both at every launch.
-        desktop_shell::set_desktop_icons_hidden(false);
+        let _ = desktop_shell::set_desktop_icons_hidden(false);
     }
     platform::ensure_wallpaper(&app)?;
     let app2 = app.clone();
@@ -1009,7 +1009,7 @@ fn hide_boxes_window(app: AppHandle) -> Result<String, String> {
     desktop_boxes::set_layer_enabled(false)?;
     platform::set_enabled(false);
     platform::set_rects(Vec::new());
-    desktop_shell::set_desktop_icons_hidden(false);
+    let _ = desktop_shell::set_desktop_icons_hidden(false);
     // Gradient-only wallpaper has no value once boxes are gone — drop the
     // engine window so desktop icons are visible again.
     let app2 = app.clone();
@@ -1422,12 +1422,10 @@ fn backup_delete(id: String) -> Result<(), String> {
 
 #[tauri::command]
 fn autostart_set(enabled: bool) -> Result<bool, String> {
-    use crate::win32::RegSetValueExW;
+    use crate::win32::{RegCloseKey, RegOpenKeyExW, RegSetValueExW};
     #[link(name = "advapi32")]
     extern "system" {
-        fn RegOpenKeyExW(h: isize, sub: *const u16, o: u32, sam: u32, res: *mut isize) -> i32;
         fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
-        fn RegCloseKey(h: isize) -> i32;
     }
     const HKCU: isize = 0x8000_0001u32 as isize;
     const KEY_READ_WRITE: u32 = 0x0002 | 0x0001;
@@ -1469,12 +1467,7 @@ fn autostart_set(enabled: bool) -> Result<bool, String> {
 
 #[tauri::command]
 fn autostart_get() -> bool {
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(h: isize, sub: *const u16, o: u32, sam: u32, res: *mut isize) -> i32;
-        fn RegQueryValueExW(h: isize, name: *const u16, r: *mut u32, t: *mut u32, d: *mut u8, cb: *mut u32) -> i32;
-        fn RegCloseKey(h: isize) -> i32;
-    }
+    use crate::win32::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
     const HKCU: isize = 0x8000_0001u32 as isize;
     const KEY_READ: u32 = 0x0001;
     let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
@@ -1869,7 +1862,7 @@ fn restore_system_state(reason: &str) {
     if !cfg.original_wallpaper.is_empty() {
         let _ = platform::set_system_wallpaper(&cfg.original_wallpaper);
     }
-    desktop_shell::set_desktop_icons_hidden(false);
+    let _ = desktop_shell::set_desktop_icons_hidden(false);
     let _ = platform::taskbar_accent_set("off");
     let _ = platform::raise_taskbar();
     // Only undo the auto-hide *we* forced — if the user had their own taskbar
@@ -1897,7 +1890,7 @@ fn restore_boxes_layer(app: AppHandle) {
     }
     let _ = desktop_boxes::ensure_desktop_box();
     if desktop_boxes::hide_icons_pref() {
-        desktop_shell::set_desktop_icons_hidden(true);
+        let _ = desktop_shell::set_desktop_icons_hidden(true);
     }
     platform::set_enabled(true);
     tauri::async_runtime::spawn(async move {
@@ -1967,8 +1960,9 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu
                 }
             }
             "icons" => {
-                let hidden = desktop_shell::toggle_desktop_icons();
-                let _ = app.emit("desktop://icons", serde_json::json!({ "hidden": hidden }));
+                if let Ok(hidden) = desktop_shell::toggle_desktop_icons() {
+                    let _ = app.emit("desktop://icons", serde_json::json!({ "hidden": hidden }));
+                }
             }
             "quit" => app.exit(0),
             _ => {}
@@ -2266,6 +2260,8 @@ fn selftest() {
             box_watch::probe(&watch_dir)
         );
         let _ = std::fs::remove_dir_all(&watch_dir);
+        // Read-only: which type the shell will actually find for HideIcons.
+        let _ = writeln!(out, "hide-icons registry: {}", desktop_shell::hideicons_probe());
         let _ = writeln!(out, "topology summary: {}", platform::monitors::summary());
     }
     let _ = writeln!(out, "==== end ====");

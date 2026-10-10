@@ -148,21 +148,28 @@ fn is_desktop_hwnd(hwnd: HWND) -> bool {
 }
 
 /// Toggle icons. Safe to call from UI thread (not from mouse hook).
-pub fn toggle_desktop_icons() -> bool {
+pub fn toggle_desktop_icons() -> Result<bool, String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let last = LAST_TOGGLE_MS.swap(now, Ordering::SeqCst);
     if now.saturating_sub(last) < 500 {
-        return ICONS_HIDDEN.load(Ordering::SeqCst);
+        return Ok(ICONS_HIDDEN.load(Ordering::SeqCst));
     }
     let hidden = !ICONS_HIDDEN.load(Ordering::SeqCst);
-    set_desktop_icons_hidden(hidden);
-    hidden
+    set_desktop_icons_hidden(hidden)?;
+    Ok(hidden)
 }
 
-pub fn set_desktop_icons_hidden(hidden: bool) {
+/// Hide or show Explorer's icon layer.
+///
+/// `Err` means *nothing was changed*: the icon layer could not be found. The
+/// state flag and the registry are deliberately left alone in that case —
+/// flipping `ICONS_HIDDEN` on a no-op would desynchronise it from the real
+/// desktop, and then every later toggle moves in the wrong direction, which is
+/// exactly the "button stopped responding" symptom.
+pub fn set_desktop_icons_hidden(hidden: bool) -> Result<(), String> {
     let progman_c = wide("Progman");
     let progman = unsafe { FindWindowExW(0, 0, progman_c.as_ptr(), std::ptr::null()) };
     let def_c = wide("SHELLDLL_DefView");
@@ -178,14 +185,16 @@ pub fn set_desktop_icons_hidden(hidden: bool) {
             def = unsafe { FindWindowExW(worker, 0, def_c.as_ptr(), std::ptr::null()) };
         }
     }
-    if def != 0 {
-        unsafe {
-            let _ = ShowWindow(def, if hidden { SW_HIDE } else { SW_SHOW });
-        }
+    if def == 0 {
+        crate::blog("desktop_shell: SHELLDLL_DefView not found — icon state untouched");
+        return Err("没找到桌面图标层（SHELLDLL_DefView），图标状态未改变".into());
     }
-    let val = if hidden { "1" } else { "0" };
-    reg_write_hideicons(&val);
+    unsafe {
+        let _ = ShowWindow(def, if hidden { SW_HIDE } else { SW_SHOW });
+    }
+    reg_write_hideicons(hidden);
     ICONS_HIDDEN.store(hidden, Ordering::SeqCst);
+    Ok(())
 }
 
 pub fn icons_hidden() -> bool {
@@ -262,8 +271,9 @@ fn shell_worker(rx: Receiver<()>) {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
         if DBLCLICK_PENDING.swap(false, Ordering::SeqCst) {
-            let hidden = toggle_desktop_icons();
-            crate::platform::emit_desktop_icons_event(hidden);
+            if let Ok(hidden) = toggle_desktop_icons() {
+                crate::platform::emit_desktop_icons_event(hidden);
+            }
         }
         if RCLICK_PENDING.swap(false, Ordering::SeqCst) {
             // Forward to the hotkey window thread — TrackPopupMenu must run
@@ -323,8 +333,9 @@ unsafe extern "system" fn hotkey_proc(
     if msg == WM_HOTKEY {
         let id = wparam as i32;
         if id == 1 {
-            let h = toggle_desktop_icons();
-            crate::platform::emit_desktop_icons_event(h);
+            if let Ok(h) = toggle_desktop_icons() {
+                crate::platform::emit_desktop_icons_event(h);
+            }
         } else if id == 2 {
             crate::platform::emit_show_panel_event();
         }
@@ -414,8 +425,9 @@ fn show_desktop_menu(hwnd: HWND) {
             }
         }
         3 => {
-            let hidden = toggle_desktop_icons();
-            crate::platform::emit_desktop_icons_event(hidden);
+            if let Ok(hidden) = toggle_desktop_icons() {
+                crate::platform::emit_desktop_icons_event(hidden);
+            }
         }
         4 => crate::platform::open_settings_panel(),
         5 => {
@@ -509,33 +521,87 @@ pub fn spawn_hotkey_thread() {
 
 /// Write Explorer's HideIcons value directly — spawning powershell per
 /// toggle cost a cold ~1-2s burst on every startup/toggle.
-fn reg_write_hideicons(val: &str) {
-    use crate::win32::RegSetValueExW;
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(hkey: isize, sub: *const u16, opts: u32, sam: u32, res: *mut isize) -> i32;
-        fn RegCloseKey(hkey: isize) -> i32;
-    }
+///
+/// It has to be REG_DWORD: Explorer reads `HideIcons` as a DWORD, so the REG_SZ
+/// `"1"`/`"0"` written here before was accepted by the API and ignored by the
+/// shell, and the hidden-icons choice silently did not survive an Explorer
+/// restart. `RegSetValueExW` replaces the entry *including its type*, so this
+/// also repairs the bad REG_SZ that earlier builds left behind.
+fn reg_write_hideicons(hidden: bool) {
+    use crate::win32::{RegCloseKey, RegOpenKeyExW, RegSetValueExW};
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
     unsafe {
         let mut hk = 0isize;
         let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hk) == 0
-            && hk != 0
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hk) != 0
+            || hk == 0
         {
-            let name = wide("HideIcons");
-            let data = wide(val);
-            let _ = RegSetValueExW(
-                hk,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                data.as_ptr() as *const u8,
-                (data.len() * 2) as u32,
-            );
-            RegCloseKey(hk);
+            crate::blog("desktop_shell: cannot open Explorer\\Advanced — icon choice will not persist");
+            return;
+        }
+        let name = wide("HideIcons");
+        let data: u32 = u32::from(hidden);
+        if RegSetValueExW(
+            hk,
+            name.as_ptr(),
+            0,
+            REG_DWORD,
+            &data as *const u32 as *const u8,
+            4,
+        ) != 0
+        {
+            crate::blog("desktop_shell: HideIcons write failed — icon choice will not persist");
+        }
+        RegCloseKey(hk);
+    }
+}
+
+/// Read-only view of `HideIcons` for `--selftest`. A successful write proves
+/// nothing here — the API takes any type, while Explorer only honours a DWORD,
+/// so this reports what the shell will actually see without needing an Explorer
+/// restart to find out.
+pub fn hideicons_probe() -> String {
+    use crate::win32::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const REG_SZ: u32 = 1;
+    const REG_DWORD: u32 = 4;
+    const ERROR_SUCCESS: i32 = 0;
+
+    unsafe {
+        let mut hk = 0isize;
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut hk)
+            != ERROR_SUCCESS
+            || hk == 0
+        {
+            return "Explorer\\Advanced unreadable".to_string();
+        }
+        let name = wide("HideIcons");
+        let mut kind = 0u32;
+        let mut buf = [0u8; 64];
+        let mut len = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            hk,
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind as *mut u32,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        RegCloseKey(hk);
+        if rc != ERROR_SUCCESS {
+            return format!("HideIcons absent (rc={rc})");
+        }
+        match kind {
+            REG_DWORD => {
+                let v = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                format!("HideIcons=REG_DWORD({v}) — correct type, Explorer honours it")
+            }
+            REG_SZ => "HideIcons=REG_SZ — WRONG TYPE, Explorer ignores it (left by an older build)".to_string(),
+            other => format!("HideIcons=type {other} — Explorer expects REG_DWORD"),
         }
     }
 }

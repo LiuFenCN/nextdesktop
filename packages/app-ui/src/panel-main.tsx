@@ -142,9 +142,9 @@ function Panel() {
         </button>
         <button
           onClick={() =>
-            invoke("desktop_icons_toggle").then(() =>
-              setMsg("已切换桌面图标"),
-            )
+            invoke("desktop_icons_toggle")
+              .then(() => setMsg("已切换桌面图标"))
+              .catch((e) => setMsg(`切换桌面图标失败：${String(e)}`))
           }
           style={tabBtn(false)}
         >

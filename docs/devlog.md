@@ -1,5 +1,36 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 「隐藏桌面图标」以前从来没真正生效过
+
+用户可见的两个假象，根因都在 `desktop_shell.rs` 这一小块：
+
+1. **注册表写错了类型**。`HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\HideIcons`
+   必须是 **REG_DWORD**，老代码写的是 REG_SZ 的 `"1"`/`"0"`。`RegSetValueExW` 对类型
+   完全不设防 —— 它返回 0（成功），日志也记成功，但 Explorer 读它时按 DWORD 解释，
+   REG_SZ 直接被忽略。表现就是：当场用 `ShowWindow` 隐了，**重启 Explorer 后图标又全部回来**，
+   而且没有任何报错可查。更糟的是这条值项本来就归 Explorer 管（右键桌面 → 查看 →
+   显示桌面图标，写的就是 REG_DWORD），我们用 SZ 盖上去等于**弄坏了用户在系统菜单里
+   自己设的那个开关**。现在写 DWORD，并且因为 `RegSetValueExW` 是连类型一起替换，
+   老版本留下的那条坏 REG_SZ 会被这次写入顺手修好。
+   本机 `--selftest` 实测读到 `HideIcons=REG_DWORD(1)`，说明用户确实从系统菜单里隐过图标。
+2. **找不到图标层时谎报成功**。`SHELLDLL_DefView` 没找到（某些 WorkerW 布局、或图标层
+   已被别的程序摘掉）时，老代码仍然翻动 `ICONS_HIDDEN` 并写注册表，然后返回成功。
+   后果不只是骗了 UI：状态位从此和真实桌面不同步，**之后每次 toggle 都朝反方向走**，
+   也就是「按钮按了没反应」那个症状。现在这条路径 `blog` 一行、返回 `Err`，
+   状态位和注册表都不碰。`toggle_desktop_icons` / `desktop_icons_toggle` /
+   `desktop_icons_set` 一路改成 `Result`，面板按钮补 `.catch`（`boxes-manager` 原本就有），
+   内部 3 处 toggle 站点改 `if let Ok(..)` 才发事件，5 处开机自动修复站点显式 `let _ =`
+   —— 那几处是尽力而为的还原，不该因为图标层不存在就让启动失败。
+3. **加了一个只读探针**：`--selftest` 现在打印 `hide-icons registry:`，直接报告 Explorer
+   会看到什么（`REG_DWORD(n)` / `REG_SZ — WRONG TYPE` / `absent`）。写 API 的返回值在这里
+   证明不了任何东西，所以必须把类型读回来。
+4. 顺带把 `RegOpenKeyExW`/`RegQueryValueExW`/`RegSetValueExW`/`RegCloseKey` 合并进
+   `win32.rs` 统一声明（原先 5 个模块各自 `extern` 一份，签名写法都不一样），
+   `RegDeleteValueW`/`RegGetValueW` 只用一次，留在原地。
+
+**仍需真机确认**（沙箱里改不了 Explorer 重启）：隐图标 → 重启 Explorer 进程 → 图标应保持隐藏；
+以及盒子层开着时切换图标显隐，重启后设置仍对得上。
+
 ## 2026-10-11 · 分区编辑器原来没有任何入口 + %TEMP% 烘焙图无限累积
 
 1. **整个 DeskMakeover 分区功能在 UI 里不可达**：`zone-editor.tsx` 有 660+ 行完整实现
@@ -38,8 +69,6 @@
 
 ## 2026-10-10 · 把「IP 自动定位」做成真功能，并算清免费额度
 
-## 2026-10-10 · 把「IP 自动定位」做成真功能，并算清免费额度
-
 上一节把 `mode` 的默认值改成 `manual` 是因为当时**根本没有自动解析器**。现在补上，
 默认值又翻回 `auto` —— 这次是诚实的。
 
@@ -65,8 +94,6 @@
 4. **`config::set_weather_location()`**：位置字段的写入原本在命令里手铺五个字段，
    新增的启动解析器如果再铺一遍就可能漏一个（比如忘了写 `mode`）。抽成单一写入者，
    命令和启动任务共用。
-
-## 2026-10-10 · 文件页误设壁纸、桌面调试条与 weather.mode 三处不一致
 
 ## 2026-10-10 · 三处「用户看得见」的缺陷：文件页误设壁纸、桌面调试条、天气定位方式撒谎
 
