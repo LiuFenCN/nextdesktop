@@ -234,38 +234,6 @@ pub fn save_boxes(file: &BoxesFile) -> Result<(), String> {
     Ok(())
 }
 
-/// Create a folder-mapped box (start menu / context menu entry).
-pub fn create_mapped_box(folder: &str) -> Value {
-    let mut file = load_boxes();
-    let n = file.boxes.len();
-    let title = std::path::Path::new(folder)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "映射盒子".into());
-    let dto = DesktopBoxDto {
-        id: format!("box-{:x}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis()).unwrap_or(0)),
-        title,
-        folder: folder.to_string(),
-        x: 80.0 + (n % 6) as f64 * 40.0,
-        y: 80.0 + (n % 5) as f64 * 36.0,
-        w: 300.0,
-        h: 320.0,
-        layout: "icons".into(),
-        visible: true,
-        sort_by: "name".into(),
-        sort_asc: true,
-        collapsed: false,
-        accent: String::new(),
-        tabs: Vec::new(),
-    };
-    let v = serde_json::to_value(&dto).unwrap_or_else(|_| serde_json::json!({}));
-    file.boxes.push(dto);
-    let _ = save_boxes(&file);
-    v
-}
-
 /// Pull stranded boxes back onto the desktop after a resolution or monitor
 /// change. Box rects are absolute CSS px over the wallpaper window, so a
 /// smaller desktop leaves the right/bottom ones off-screen and unclickable.
@@ -475,31 +443,6 @@ pub fn organize_desktop(desktop_dir: &str, dest_root: &str, mode: &str) -> Value
         "errors": errors,
     })
 }
-
-/// List files inside a box folder (for desktop box widgets).
-pub fn box_files(folder: &str, limit: usize) -> Value {
-    let d = Path::new(folder);
-    if !d.is_dir() {
-        return json!({ "ok": false, "error": format!("不是目录: {folder}") });
-    }
-    let mut items = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(d) {
-        for e in rd.flatten().take(limit) {
-            let p = e.path();
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            items.push(json!({
-                "name": name,
-                "path": p.to_string_lossy(),
-                "isDir": p.is_dir(),
-            }));
-        }
-    }
-    json!({ "ok": true, "folder": folder, "items": items })
-}
-
 
 // ---------------------------------------------------------------------------
 // Desktop layout backups (KuTea 备份桌面 style): snapshot the boxes + config

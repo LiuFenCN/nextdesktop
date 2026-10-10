@@ -315,7 +315,7 @@ fn shell_worker(rx: Receiver<()>) {
             let now = cursor_in_hot_corner();
             if now && !inside {
                 inside = true;
-                crate::platform::emit_show_panel_event();
+                crate::platform::show_panel();
             } else if !now {
                 inside = false;
             }
@@ -357,7 +357,7 @@ unsafe extern "system" fn hotkey_proc(
                 crate::platform::emit_desktop_icons_event(h);
             }
         } else if id == 2 {
-            crate::platform::emit_show_panel_event();
+            crate::platform::show_panel();
         }
         return 0;
     }

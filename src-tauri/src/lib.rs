@@ -35,17 +35,6 @@ pub struct AppState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SpikeStatusDto {
-    pub platform: String,
-    pub attached: bool,
-    pub parent_kind: String,
-    pub message: String,
-    pub wallpaper_hwnd: Option<String>,
-    pub fx_hwnd: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ApplyWallpaperRequest {
     pub kind: String,
     pub path: String,
@@ -73,81 +62,6 @@ fn emit_boxes(app: &AppHandle) {
         "boxes://state",
         serde_json::json!({ "layerEnabled": enabled }),
     );
-}
-
-fn spike_status_locked(spike: &platform::SpikeState) -> SpikeStatusDto {
-    SpikeStatusDto {
-        platform: platform::platform_name(),
-        attached: spike.attached,
-        parent_kind: spike.parent_kind.clone(),
-        message: spike.message.clone(),
-        wallpaper_hwnd: spike.wallpaper_hwnd.map(|v| format!("{v}")),
-        fx_hwnd: spike.fx_hwnd.map(|v| format!("{v}")),
-    }
-}
-
-#[tauri::command]
-fn spike_status(state: State<'_, AppState>) -> SpikeStatusDto {
-    let spike = state.spike.lock().unwrap();
-    spike_status_locked(&spike)
-}
-
-#[tauri::command]
-fn spike_attach_desktop(app: AppHandle, state: State<'_, AppState>) -> SpikeStatusDto {
-    platform::attach_desktop(&app, &state);
-    let spike = state.spike.lock().unwrap();
-    spike_status_locked(&spike)
-}
-
-#[tauri::command]
-fn spike_detach(app: AppHandle, state: State<'_, AppState>) -> SpikeStatusDto {
-    platform::detach_desktop(&app, &state);
-    let spike = state.spike.lock().unwrap();
-    spike_status_locked(&spike)
-}
-
-#[tauri::command]
-fn windows_show(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    platform::show_surface_windows(&app, &state)?;
-    platform::bring_main_to_front(&app);
-    Ok("wallpaper shown".into())
-}
-
-#[tauri::command]
-fn windows_hide(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    platform::hide_surface_windows(&app, &state)?;
-    Ok("hidden".into())
-}
-
-#[tauri::command]
-fn main_focus(app: AppHandle) -> Result<String, String> {
-    platform::bring_main_to_front(&app);
-    Ok("main focused".into())
-}
-
-#[tauri::command]
-fn rain_debug_toplevel(state: State<'_, AppState>) -> Result<String, String> {
-    platform::rain_debug_toplevel(&state)
-}
-
-#[tauri::command]
-fn rain_desktop_remount(state: State<'_, AppState>) -> Result<String, String> {
-    platform::rain_desktop_remount(&state)
-}
-
-#[tauri::command]
-fn rain_status(state: State<'_, AppState>) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        let status = state.rain.lock().unwrap().status();
-        let desk = platform::describe_desktop();
-        Ok(format!("{status} | {desk}"))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = state;
-        Ok("rain: n/a".into())
-    }
 }
 
 #[tauri::command]
@@ -577,11 +491,6 @@ fn desktop_icons_set(hidden: bool) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({ "hidden": hidden }))
 }
 
-#[tauri::command]
-fn desktop_icons_status() -> serde_json::Value {
-    serde_json::json!({ "hidden": desktop_shell::icons_hidden() })
-}
-
 /// Taskbar translucency: "clear" | "blur" | "off" (TranslucentTB-style).
 #[tauri::command]
 fn taskbar_accent_set(mode: String) -> Result<String, String> {
@@ -592,12 +501,6 @@ fn taskbar_accent_set(mode: String) -> Result<String, String> {
     cfg.taskbar_accent = mode.clone();
     config::save(&cfg)?;
     Ok(format!("{msg}（已记住 {mode}）"))
-}
-
-/// Wallpaper window rect vs physical screen — seam diagnosis.
-#[tauri::command]
-fn wallpaper_rect_debug(app: AppHandle) -> String {
-    platform::wallpaper_rect_debug(&app)
 }
 
 // --- Dock ---
@@ -620,21 +523,8 @@ fn start_menu_apps() -> serde_json::Value {
 }
 
 #[tauri::command]
-fn folder_items(path: String, limit: usize) -> serde_json::Value {
-    serde_json::to_value(dock::folder_items(&path, limit.min(60)))
-        .unwrap_or_else(|_| serde_json::json!([]))
-}
-
-#[tauri::command]
 fn dock_remove(index: usize) -> Result<serde_json::Value, String> {
     let v = dock::remove_item(index)?;
-    dock_native::native_request_config_reload();
-    Ok(v)
-}
-
-#[tauri::command]
-fn dock_move(from: usize, to: usize) -> Result<serde_json::Value, String> {
-    let v = dock::move_item(from, to)?;
     dock_native::native_request_config_reload();
     Ok(v)
 }
@@ -665,26 +555,9 @@ fn icon_for_lnk(path: String) -> String {
 }
 
 #[tauri::command]
-fn boxes_create_mapped(
-    app: AppHandle,
-    folder: String,
-) -> Result<serde_json::Value, String> {
-    let v = desktop_boxes::create_mapped_box(&folder);
-    let _ = app.emit("nexdesk://boxes-refresh", ());
-    Ok(v)
-}
-
-#[tauri::command]
 fn open_settings() -> Result<(), String> {
     platform::open_settings_panel();
     Ok(())
-}
-
-#[tauri::command]
-fn dock_block(exe: String) -> Result<usize, String> {
-    let n = dock::block_app(&exe)?;
-    dock_native::native_request_config_reload();
-    Ok(n)
 }
 
 #[tauri::command]
@@ -826,26 +699,6 @@ fn power_action(action: String) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn running_apps() -> serde_json::Value {
-    serde_json::to_value(dock::running_apps()).unwrap_or_else(|_| serde_json::json!([]))
-}
-
-#[tauri::command]
-fn focus_window(hwnd: i64) -> Result<(), String> {
-    dock::focus_window(hwnd as isize)
-}
-
-#[tauri::command]
-fn close_window(hwnd: i64) -> Result<(), String> {
-    dock::close_window(hwnd as isize)
-}
-
-#[tauri::command]
-fn battery_status() -> serde_json::Value {
-    dock::battery_status()
-}
-
 /// Seam detection: flood the engine wallpaper with a solid color for a few
 /// seconds, then restore. Edges turning the solid color = full coverage
 /// (the "seam" is the image's own edge pixels).
@@ -855,61 +708,8 @@ fn wallpaper_report_viewport(w: u32, h: u32, dpr: f64) {
 }
 
 #[tauri::command]
-async fn wallpaper_apply_solid(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    color: String,
-    restore_ms: u64,
-) -> Result<(), String> {
-    let prev = state.wallpaper.lock().unwrap().current.clone();
-    let payload = crate::wallpaper::WallpaperPayloadDto {
-        kind: "color".into(),
-        path: color,
-    };
-    {
-        let mut wp = state.wallpaper.lock().unwrap();
-        wp.current = payload.clone();
-    }
-    if let Ok(value) = serde_json::to_value(&payload) {
-        crate::emit_wallpaper(&app, &value);
-    }
-    {
-        let app2 = app.clone();
-        let state2 = app2.state::<AppState>();
-        platform::show_engine_wallpaper(&app2, &state2)?;
-    }
-    if restore_ms > 0 {
-        let app2 = app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(restore_ms)).await;
-            let state = app2.state::<AppState>();
-            if prev.kind == "color" {
-                return;
-            }
-            let req = ApplyWallpaperRequest {
-                kind: prev.kind.clone(),
-                path: prev.path.clone(),
-            };
-            let _ = wallpaper::apply(&app2, &state, req);
-        });
-    }
-    Ok(())
-}
-
-#[tauri::command]
 fn thumbs_generate_batch(limit: usize) -> serde_json::Value {
     config::thumbs_generate_batch(limit.clamp(1, 24))
-}
-
-#[tauri::command]
-fn show_panel_window(app: AppHandle) -> Result<String, String> {
-    platform::ensure_panel(&app)?;
-    if let Some(w) = app.get_webview_window("panel") {
-        let _ = w.unminimize();
-        let _ = w.show();
-        let _ = w.set_focus();
-    }
-    Ok("panel shown".into())
 }
 
 #[tauri::command]
@@ -1105,11 +905,6 @@ fn zones_capture_snapshot(current_wallpaper: String) -> Result<serde_json::Value
     desktop_zones::capture_snapshot(&current_wallpaper)
 }
 
-#[tauri::command]
-fn zones_set_applied(applied: bool) -> Result<serde_json::Value, String> {
-    desktop_zones::set_applied(applied)
-}
-
 /// Apply a pre-composited wallpaper PNG (zones already baked by the frontend).
 #[tauri::command]
 async fn wallpaper_apply_baked(
@@ -1201,11 +996,6 @@ async fn zones_restore(
     }
     let _ = desktop_zones::set_applied(false);
     Ok(serde_json::json!({ "ok": true, "restored": snap }))
-}
-
-#[tauri::command]
-fn box_files(folder: String, limit: usize) -> serde_json::Value {
-    desktop_boxes::box_files(&folder, limit)
 }
 
 #[tauri::command]
@@ -1518,11 +1308,6 @@ fn boxes_theme_get() -> serde_json::Value {
 }
 
 #[tauri::command]
-fn backup_daily_now() {
-    desktop_boxes::backup_daily();
-}
-
-#[tauri::command]
 fn box_merge_as_tab(target_id: String, source_id: String) -> Result<(), String> {
     desktop_boxes::box_merge_as_tab(&target_id, &source_id)
 }
@@ -1626,15 +1411,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
-            spike_status,
-            spike_attach_desktop,
-            spike_detach,
-            windows_show,
-            windows_hide,
-            main_focus,
-            rain_debug_toplevel,
-            rain_desktop_remount,
-            rain_status,
             weather_layer_start,
             weather_layer_stop,
             weather_occluders,
@@ -1654,7 +1430,6 @@ pub fn run() {
             backup_list,
             backup_apply,
             backup_delete,
-            backup_daily_now,
             autostart_set,
             autostart_get,
             boxes_theme_set,
@@ -1681,17 +1456,12 @@ pub fn run() {
             weather_set_enabled,
             desktop_icons_toggle,
             desktop_icons_set,
-            desktop_icons_status,
             taskbar_accent_set,
-            wallpaper_rect_debug,
-            wallpaper_apply_solid,
             wallpaper_report_viewport,
             dock_get,
             page_log,
             icon_for_lnk,
-            boxes_create_mapped,
             open_settings,
-            dock_block,
             dock_unblock,
             dock_blocked,
             dock_set_settings,
@@ -1702,16 +1472,9 @@ pub fn run() {
             power_action,
             dock_add,
             start_menu_apps,
-            folder_items,
             dock_remove,
-            dock_move,
             dock_set_enabled,
-            running_apps,
-            focus_window,
-            close_window,
-            battery_status,
             thumbs_generate_batch,
-            show_panel_window,
             hide_panel_window,
             boxes_get,
             boxes_save,
@@ -1720,10 +1483,8 @@ pub fn run() {
             zones_get,
             zones_save,
             zones_capture_snapshot,
-            zones_set_applied,
             zones_restore,
             wallpaper_apply_baked,
-            box_files,
             show_boxes_window,
             hide_boxes_window,
             boxes_report_rects,
@@ -1954,10 +1715,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu
                 }
             }
             "panel" => {
-                if let Some(w) = app.get_webview_window("panel") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                platform::show_panel();
             }
             "icons" => {
                 if let Ok(hidden) = desktop_shell::toggle_desktop_icons() {

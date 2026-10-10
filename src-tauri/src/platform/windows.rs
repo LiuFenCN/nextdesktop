@@ -1,8 +1,9 @@
 //! Windows desktop-layer helpers.
 //!
-//! IMPORTANT: WebView2 child-of-desktop (SetParent Progman) often does NOT
-//! paint and can freeze the UI. Default path uses normal top-level windows.
-//! Desktop attach is optional and must never run on every FX config change.
+//! IMPORTANT: WebView2 child-of-desktop (SetParent Progman/WorkerW) often does
+//! NOT paint and can freeze the UI, so the engine never reparents its windows:
+//! the wallpaper surface is a normal top-level kept at the bottom of the Z-order
+//! and images go to the OS through SystemParametersInfoW.
 
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
@@ -17,24 +18,16 @@ type HWND = isize;
 #[allow(non_camel_case_types)]
 type LPARAM = isize;
 #[allow(non_camel_case_types)]
-type WPARAM = usize;
-#[allow(non_camel_case_types)]
-type LRESULT = isize;
-#[allow(non_camel_case_types)]
 type BOOL = i32;
 
-const WM_SPAWN_WORKERW: u32 = 0x052C;
-const GW_HWNDNEXT: u32 = 5;
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
-const SW_RESTORE: i32 = 9;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_BOTTOM: HWND = 1;
 const HWND_TOPMOST: HWND = -1;
-const HWND_NOTOPMOST: HWND = -2;
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TRANSPARENT: isize = 0x0000_0020;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
@@ -55,9 +48,6 @@ extern "system" {
         lp_enum_func: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
         l_param: LPARAM,
     ) -> BOOL;
-    fn GetWindow(hwnd: HWND, ucmd: u32) -> HWND;
-    fn GetShellWindow() -> HWND;
-    fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn SetParent(hwnd_child: HWND, hwnd_new_parent: HWND) -> HWND;
     fn SetWindowPos(
         hwnd: HWND,
@@ -75,7 +65,6 @@ extern "system" {
     ) -> BOOL;
     fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, dw_new_long: isize) -> isize;
-    fn SetForegroundWindow(hwnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -96,52 +85,8 @@ fn apply_click_through(hwnd: HWND, enabled: bool) {
     }
 }
 
-fn focus_main_window(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        let _ = main.show();
-        let _ = main.set_focus();
-        if let Some(hwnd) = hwnd_to_tauri(&main) {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                // TOPMOST then NOTOPMOST is the one documented way a process
-                // that is not in the foreground can force its own window to
-                // the front — and the second call is what stops the panel
-                // staying pinned over every other app forever.
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE,
-                );
-                let _ = SetForegroundWindow(hwnd);
-            }
-        }
-    }
-}
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn valid(hwnd: HWND) -> Option<HWND> {
-    if hwnd == 0 {
-        None
-    } else {
-        Some(hwnd)
-    }
 }
 
 fn class_name(hwnd: HWND) -> String {
@@ -153,93 +98,8 @@ fn class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-fn find_progman() -> Option<HWND> {
-    let class = wide("Progman");
-    valid(unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) })
-}
-
-fn find_shell_defview(parent: HWND) -> Option<HWND> {
-    let class = wide("SHELLDLL_DefView");
-    valid(unsafe { FindWindowExW(parent, 0, class.as_ptr(), std::ptr::null()) })
-}
-
-fn find_workerw() -> Option<HWND> {
-    let class = wide("WorkerW");
-    valid(unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) })
-}
-
-unsafe extern "system" fn enum_workerw_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if find_shell_defview(hwnd).is_some() {
-        let slot = lparam as *mut Option<HWND>;
-        if !slot.is_null() {
-            *slot = Some(hwnd);
-        }
-    }
-    1
-}
-
-fn spawn_workerw_once() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    if let Some(progman) = find_progman() {
-        unsafe {
-            let _ = SendMessageW(progman, WM_SPAWN_WORKERW, 0x0D, 0x0C);
-        }
-    }
-}
-
-fn resolve_desktop_parent() -> (&'static str, Option<HWND>) {
-    if let Some(progman) = find_progman() {
-        return ("progman_child", Some(progman));
-    }
-    spawn_workerw_once();
-
-    let workerw_with_icons: Option<HWND> = unsafe {
-        let mut slot: Option<HWND> = None;
-        let _ = EnumWindows(
-            Some(enum_workerw_proc),
-            &mut slot as *mut Option<HWND> as LPARAM,
-        );
-        slot
-    };
-
-    if let Some(icons_w) = workerw_with_icons {
-        if let Some(next) = valid(unsafe { GetWindow(icons_w, GW_HWNDNEXT) }) {
-            return ("workerw_sibling", Some(next));
-        }
-        return ("workerw_sibling", Some(icons_w));
-    }
-
-    if let Some(w) = find_workerw() {
-        return ("workerw_sibling", Some(w));
-    }
-
-    let shell = unsafe { GetShellWindow() };
-    if let Some(s) = valid(shell) {
-        return ("workerw_sibling", Some(s));
-    }
-
-    ("none", None)
-}
-
 fn hwnd_to_tauri(window: &WebviewWindow) -> Option<HWND> {
     window.hwnd().ok().map(|h| h.0 as HWND)
-}
-
-fn fit_window_to_primary(app: &AppHandle, window: &WebviewWindow) {
-    if let Ok(Some(monitor)) = app.primary_monitor() {
-        let size = monitor.size();
-        let scale = monitor.scale_factor();
-        let physical = tauri::PhysicalSize::new(size.width, size.height);
-        let _ = window.set_size(physical);
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            monitor.position().x,
-            monitor.position().y,
-        ));
-        let _ = scale;
-    }
 }
 
 #[repr(C)]
@@ -590,88 +450,6 @@ pub fn taskbar_autohide_set(on: bool) -> Result<(), String> {
         return Err("系统拒绝了任务栏自动隐藏设置(可手动:设置→个性化→任务栏)".into());
     }
     Ok(())
-}
-
-/// Ground truth for the "seams" mystery: wallpaper window rect vs screen.
-pub fn wallpaper_rect_debug(app: &AppHandle) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let (pw, ph) = physical_display();
-    if let Some(window) = app.get_webview_window("wallpaper") {
-        if let Some(hwnd) = hwnd_to_tauri(&window) {
-            #[repr(C)]
-            struct Rc {
-                left: i32,
-                top: i32,
-                right: i32,
-                bottom: i32,
-            }
-            extern "system" {
-                fn GetWindowRect(hwnd: HWND, rect: *mut Rc) -> i32;
-                fn GetDpiForWindow(hwnd: HWND) -> u32;
-            }
-            let mut rc = Rc {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            let got = unsafe { GetWindowRect(hwnd, &mut rc) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) };
-            let _ = write!(
-                out,
-                "window rect=({},{})-({},{}) got={} dpi={} | screen={}x{} | w×h={}×{}",
-                rc.left,
-                rc.top,
-                rc.right,
-                rc.bottom,
-                got,
-                dpi,
-                pw,
-                ph,
-                rc.right - rc.left,
-                rc.bottom - rc.top
-            );
-            if let Ok(g) = WALLPAPER_VIEWPORT.lock() {
-                let (vw, vh, dpr) = *g;
-                let _ = write!(out, " | viewport={}x{} dpr={}", vw, vh, dpr);
-            }
-        } else {
-            let _ = write!(out, "wallpaper hwnd unavailable");
-        }
-    } else {
-        let _ = write!(out, "wallpaper window not created");
-    }
-    // Dock window rect — for the "narrow dock / double border" diagnosis.
-    if let Some(win) = app.get_webview_window("dock") {
-        if let Some(hwnd) = win.hwnd().ok().map(|h| h.0 as isize) {
-            extern "system" {
-                fn GetWindowRect(h2: isize, rect: *mut Rect) -> i32;
-                fn GetDpiForWindow(h2: isize) -> u32;
-            }
-            let mut rc = Rect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 {
-                let dpi = unsafe { GetDpiForWindow(hwnd) };
-                let _ = write!(
-                    out,
-                    " | dock rect=({},{})-({},{}) w={} h={} dpi={}",
-                    rc.left,
-                    rc.top,
-                    rc.right,
-                    rc.bottom,
-                    rc.right - rc.left,
-                    rc.bottom - rc.top,
-                    dpi
-                );
-            }
-        }
-    }
-    out
 }
 
 // --- Taskbar translucency (TranslucentTB-style) ---
@@ -1109,99 +887,6 @@ pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Res
         "引擎壁纸窗口置底（工作区探测失败）。可能挡住桌面图标。".into()
     };
     Ok(())
-}
-
-pub fn bring_main_to_front(app: &AppHandle) {
-    focus_main_window(app);
-}
-
-pub fn hide_surface_windows(app: &AppHandle, _state: &State<'_, AppState>) -> Result<(), String> {
-    if let Some(w) = app.get_webview_window("wallpaper") {
-        w.hide().map_err(|e| e.to_string())?;
-    }
-    if let Some(w) = app.get_webview_window("fx") {
-        let _ = w.hide();
-    }
-    Ok(())
-}
-
-/// EXPERIMENTAL: parent wallpaper to Progman/WorkerW.
-/// WebView2 often fails to paint as a desktop child — use only for research.
-pub fn attach_desktop(app: &AppHandle, state: &State<'_, AppState>) {
-    // Default safe path: show normal windows. Experimental SetParent behind flag.
-    let experimental = std::env::var("NEXDESK_EXPERIMENTAL_DESKTOP")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
-    if !experimental {
-        let _ = show_surface_windows(app, state);
-        return;
-    }
-
-    let wallpaper = app.get_webview_window("wallpaper");
-    let fx = app.get_webview_window("fx");
-
-    if let Some(win) = wallpaper.as_ref() {
-        fit_window_to_primary(app, win);
-        let _ = win.show();
-    }
-    if let Some(win) = fx.as_ref() {
-        fit_window_to_primary(app, win);
-        let _ = win.show();
-    }
-
-    let (parent_kind, parent) = resolve_desktop_parent();
-    let mut spike = state.spike.lock().unwrap();
-    spike.parent_kind = parent_kind.to_string();
-    spike.wallpaper_hwnd = wallpaper.as_ref().and_then(hwnd_to_tauri);
-    spike.fx_hwnd = fx.as_ref().and_then(hwnd_to_tauri);
-
-    if let (Some(win), Some(parent)) = (wallpaper.as_ref(), parent) {
-        if let Some(whwnd) = hwnd_to_tauri(win) {
-            unsafe {
-                let prev = SetParent(whwnd, parent);
-                spike.message = format!(
-                    "实验模式：SetParent({parent_kind}) parent={parent} prev={prev} class={}",
-                    class_name(parent)
-                );
-                spike.attached = prev != 0 || !class_name(parent).is_empty();
-                if let Some(defview) = find_shell_defview(parent) {
-                    let _ = SetWindowPos(
-                        whwnd,
-                        defview,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-                let _ = ShowWindow(whwnd, SW_SHOW);
-            }
-        }
-    } else {
-        spike.message = format!("实验模式：parent={parent:?}");
-        spike.attached = false;
-    }
-
-    if let Some(win) = fx.as_ref() {
-        if let Some(fhwnd) = hwnd_to_tauri(win) {
-            let _ = win.set_ignore_cursor_events(true);
-            apply_click_through(fhwnd, true);
-            unsafe {
-                let _ = SetWindowPos(
-                    fhwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-    }
-    focus_main_window(app);
 }
 
 pub fn detach_desktop(app: &AppHandle, _state: &State<'_, AppState>) {
@@ -1867,43 +1552,4 @@ pub fn show_engine_wallpaper(app: &AppHandle, state: &State<'_, AppState>) -> Re
     }
     state.compositor.lock().unwrap().stop();
     show_surface_windows(app, state)
-}
-
-pub fn rain_debug_toplevel(state: &State<'_, AppState>) -> Result<String, String> {
-    let cfg = {
-        let fx = state.fx.lock().unwrap();
-        fx.config.clone()
-    };
-    let params = super::rain_native::RainParams {
-        preset: super::rain_native::RainPreset::parse(&cfg.preset),
-        intensity: cfg.intensity.max(0.8) as f32,
-        wind_deg: cfg.wind_deg as f32,
-        wind_kmh: cfg.wind_speed_kmh as f32,
-        paused: false,
-            immersive: false,
-    };
-    let mut rain = state.rain.lock().unwrap();
-    rain.set_params(params);
-    let (vx, vy, vw, vh) = virtual_display();
-    let msg = rain.start_overlay((vx, vy, vw, vh), (1280, 720), "NexDesk GDI Debug")?;
-    Ok(format!("{msg} | {}", rain.status()))
-}
-
-pub fn rain_desktop_remount(state: &State<'_, AppState>) -> Result<String, String> {
-    let cfg = {
-        let fx = state.fx.lock().unwrap();
-        fx.config.clone()
-    };
-    let params = super::rain_native::RainParams {
-        preset: super::rain_native::RainPreset::parse(&cfg.preset),
-        intensity: cfg.intensity.max(0.7) as f32,
-        wind_deg: cfg.wind_deg as f32,
-        wind_kmh: cfg.wind_speed_kmh as f32,
-        paused: false,
-            immersive: false,
-    };
-    let mut rain = state.rain.lock().unwrap();
-    rain.set_params(params);
-    let msg = rain.start_desktop()?;
-    Ok(format!("{msg} | {}", rain.status()))
 }

@@ -721,10 +721,6 @@ fn rand() -> f32 {
     (x % 1000) as f32 / 1000.0
 }
 
-pub fn describe_desktop() -> String {
-    "native_weather".into()
-}
-
 pub fn rand_f() -> f32 {
     rand()
 }

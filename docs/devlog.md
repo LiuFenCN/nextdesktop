@@ -1,5 +1,40 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 前端一次都没调用的 24 个 IPC，和那个从来没被创建过的 panel 窗口
+
+审计方法：把 `packages/app-ui/src/**` 里所有 `invoke("…")` 的名字列出来，跟 `generate_handler!`
+的注册表对了一遍。**24 个命令**是 Rust 侧写着、前端从来没调过的：
+`spike_status` `spike_attach_desktop` `spike_detach` `windows_show` `windows_hide` `main_focus`
+`rain_debug_toplevel` `rain_desktop_remount` `rain_status` `backup_daily_now` `desktop_icons_status`
+`wallpaper_rect_debug` `wallpaper_apply_solid` `boxes_create_mapped` `dock_block` `folder_items`
+`dock_move` `running_apps` `focus_window` `close_window` `battery_status` `show_panel_window`
+`zones_set_applied` `box_files`。（`dock_unblock` 差点被误删 —— dock-manager.tsx:158 确实在调，留下了。）
+
+删掉命令入口之后，靠它们养着的死代码整座塌下来（43 条 dead_code 警告 → 0）：
+
+- `platform::windows` 里那套 Progman/WorkerW 挂接实验：`attach_desktop`、`resolve_desktop_parent`、
+  `find_progman` / `find_workerw` / `find_shell_defview` / `enum_workerw_proc` / `spawn_workerw_once`、
+  `fit_window_to_primary`、`focus_main_window`、`bring_main_to_front`、`hide_surface_windows`、
+  `wallpaper_rect_debug`、`rain_debug_toplevel` / `rain_desktop_remount`。这条路只有
+  `NEXDESK_EXPERIMENTAL_DESKTOP=1` 才走得到，而唯一入口就是被我删掉的 `spike_attach_desktop`；
+  引擎壁纸从来都是普通顶层窗口置底（WebView2 挂到桌面上经常不画，这是当初的结论）。
+- 跟着失效的 FFI 也删了：`GetWindow` / `GetShellWindow` / `SendMessageW` / `SetForegroundWindow`、
+  `WPARAM` / `LRESULT` 别名、`WM_SPAWN_WORKERW` / `GW_HWNDNEXT` / `SW_RESTORE` / `HWND_NOTOPMOST`。
+- `dock::{move_item, folder_items, battery_status}`、`desktop_boxes::{create_mapped_box, box_files}`、
+  `rain_native::describe_desktop`。映射盒子的真实路径是 App.tsx:456 走 `boxes_save`。
+
+然后是审计过程中撞见的真问题：**panel 窗口从来没被创建过**。`tauri.conf.json` 只声明 `main`；
+`ensure_panel()` 没有任何调用者；`emit_show_panel_event()` 只 emit 一个 `panel://show`，而前端
+没有任何 `listen("panel://show")`。于是三条打开面板的路 —— 托盘「文件面板」、左下角热角、
+Ctrl+Alt+F —— 全是静默无效，而 `panel-main.tsx` 这几天一直在被改动，运行时根本到不了那里。
+
+现在 `platform::show_panel()` 负责懒创建 + 显示，整段放在 `run_on_main_thread` 里（热角轮询和
+`WH_MOUSE_LL` 回调都不在主线程，而在别的线程运行时新建 WebView 以前把整个应用死锁过）；
+创建失败写 blog，不再静默。
+
+验证：`cargo check` 0 警告、17 个单测通过、`scripts/check.cmd` 全绿（产物里 panel chunk 22.14 kB
+仍在）、`--selftest` 正常收尾。面板真正弹出来仍要真机点一次托盘菜单 —— 这是它第一次有机会被打开。
+
 ## 2026-10-11 · 色键任务栏：失败路径会把任务栏弄丢
 
 `taskbar_colorkey_set(true)` 原来的顺序是：先 `SetWindowLongPtrW(ex | WS_EX_LAYERED)`，

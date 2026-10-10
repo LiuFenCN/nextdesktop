@@ -485,61 +485,12 @@ pub fn remove_item(index: usize) -> Result<Value, String> {
     Ok(json!({ "removed": item.name, "total": cfg.items.len() }))
 }
 
-pub fn move_item(from: usize, to: usize) -> Result<Value, String> {
-    let mut cfg = load();
-    if from >= cfg.items.len() || to > cfg.items.len() {
-        return Err("索引超出".into());
-    }
-    let item = cfg.items.remove(from);
-    cfg.items.insert(to.min(cfg.items.len()), item);
-    save(&cfg)?;
-    Ok(json!({ "total": cfg.items.len() }))
-}
-
 pub fn set_enabled(enabled: bool) -> Result<(), String> {
     let mut cfg = load();
     cfg.enabled = enabled;
     save(&cfg)
 }
 
-/// Contents of a docked folder (first level, limited) for the stack flyout.
-pub fn folder_items(path: &str, limit: usize) -> Vec<Value> {
-    let d = Path::new(path);
-    if !d.is_dir() {
-        return Vec::new();
-    }
-    let mut out: Vec<Value> = Vec::new();
-    let Ok(rd) = std::fs::read_dir(d) else {
-        return out;
-    };
-    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-    entries.sort_by_key(|p| {
-        (
-            !p.is_dir(),
-            p.file_name()
-                .map(|s| s.to_string_lossy().to_lowercase())
-                .unwrap_or_default(),
-        )
-    });
-    for p in entries.into_iter().take(limit) {
-        let name = p
-            .file_stem()
-            .or_else(|| p.file_name())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let is_dir = p.is_dir();
-        out.push(json!({
-            "name": name,
-            "path": p.to_string_lossy(),
-            "isDir": is_dir,
-            "icon": icon_for_exe(&p.to_string_lossy()),
-        }));
-    }
-    out
-}
-
-/// Applications discovered from the Start Menu (user + common), for the
-/// "add from Start Menu" picker.
 /// Decode a cached icon PNG into the native dock's BGRA canvas format.
 /// Decode a cached icon PNG into BGRA at an arbitrary square size.
 pub fn icon_png_bgra_sized(png_path: &str, size: i32) -> Option<Vec<u8>> {
@@ -574,6 +525,8 @@ pub fn icon_png_bgra(png_path: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Applications discovered from the Start Menu (user + common), for the
+/// "add from Start Menu" picker.
 pub fn start_menu_apps() -> Vec<Value> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -855,12 +808,4 @@ pub fn close_window(hwnd: isize) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn close_window(_hwnd: isize) -> Result<(), String> {
     Err("仅 Windows".into())
-}
-
-/// Battery / AC status for the dock system area. The probe itself lives in
-/// `platform::power_status` — the dock overlay and the power-saver pause read
-/// the same numbers, so this is just the command-facing shape.
-pub fn battery_status() -> Value {
-    let (available, percent, ac) = crate::platform::power_status();
-    json!({ "available": available, "percent": percent, "ac": ac })
 }

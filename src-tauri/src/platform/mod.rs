@@ -15,12 +15,12 @@ mod boxes_layer;
 
 pub mod suspend;
 
-use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::AppState;
 
 #[cfg(windows)]
-pub use rain_native::{describe_desktop, RainOverlay, RainParams, RainPreset};
+pub use rain_native::{RainOverlay, RainParams, RainPreset};
 #[cfg(windows)]
 pub use wallpaper_fx::WallpaperCompositor;
 #[cfg(windows)]
@@ -30,7 +30,7 @@ pub use windows::weather_occluders_debug;
 #[cfg(windows)]
 pub use windows::{
     current_wallpaper_path, pid_alive, power_status, raise_taskbar, set_wallpaper_viewport,
-    taskbar_accent_set, taskbar_autohide_set, wallpaper_rect_debug,
+    taskbar_accent_set, taskbar_autohide_set,
 };
 /// Non-Windows has no foreign-process probe, so a leftover run marker is
 /// always treated as a dirty exit — the restore steps are no-ops there.
@@ -69,18 +69,6 @@ pub struct SpikeState {
     pub system_wallpaper: bool,
 }
 
-pub fn platform_name() -> String {
-    if cfg!(windows) {
-        "windows".into()
-    } else if cfg!(target_os = "linux") {
-        "linux".into()
-    } else if cfg!(target_os = "macos") {
-        "macos".into()
-    } else {
-        "unknown".into()
-    }
-}
-
 /// Best-effort disk cleanup of generated wallpaper bitmaps.
 pub fn cleanup_temp_wallpapers() {
     #[cfg(windows)]
@@ -111,10 +99,26 @@ pub fn emit_desktop_icons_event(hidden: bool) {
     }
 }
 
-pub fn emit_show_panel_event() {
-    if let Some(app) = current_app() {
-        let _ = app.emit("panel://show", serde_json::json!({}));
-    }
+/// Show the compact desktop panel, creating it on first use. Nothing else ever
+/// built this window — the tray item, the hot corner and Ctrl+Alt+F all only
+/// looked for an existing one, so every way of opening the panel silently did
+/// nothing. The callers are worker/hook threads and runtime WebView creation
+/// off the main thread has deadlocked the app before, so the whole operation
+/// runs inside `run_on_main_thread`, exactly like `open_settings_panel`.
+pub fn show_panel() {
+    let Some(app) = current_app() else { return };
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if ensure_panel(&app2).is_err() {
+            crate::blog("panel: window creation failed — nothing to show");
+            return;
+        }
+        if let Some(w) = app2.get_webview_window("panel") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    });
 }
 
 pub(crate) fn current_app() -> Option<tauri::AppHandle> {
@@ -127,41 +131,6 @@ static APP_HANDLE: std::sync::Mutex<Option<tauri::AppHandle>> = std::sync::Mutex
 pub fn store_app_handle(app: &AppHandle) {
     if let Ok(mut g) = APP_HANDLE.lock() {
         *g = Some(app.clone());
-    }
-}
-
-/// Only read by the non-Windows `attach_desktop` branch, so the Windows
-/// build sees it as unused.
-#[allow(dead_code)]
-fn window_hwnd(window: &WebviewWindow) -> Option<isize> {
-    #[cfg(windows)]
-    {
-        window.hwnd().ok().map(|h| h.0 as isize)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = window;
-        None
-    }
-}
-
-pub fn attach_desktop(app: &AppHandle, state: &State<'_, AppState>) {
-    #[cfg(windows)]
-    {
-        windows::attach_desktop(app, state);
-    }
-    #[cfg(not(windows))]
-    {
-        let wallpaper = app.get_webview_window("wallpaper");
-        let fx = app.get_webview_window("fx");
-        let mut spike = state.spike.lock().unwrap();
-        spike.wallpaper_hwnd = wallpaper.as_ref().and_then(window_hwnd);
-        spike.fx_hwnd = fx.as_ref().and_then(window_hwnd);
-        spike.attached = true;
-        spike.parent_kind = "toplevel".into();
-        spike.message = "非 Windows：普通窗口显示".into();
-        let _ = wallpaper.map(|w| w.show());
-        let _ = fx.map(|w| w.show());
     }
 }
 
@@ -195,39 +164,6 @@ pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Res
             w.show().map_err(|e| e.to_string())?;
         }
         let _ = state;
-        Ok(())
-    }
-}
-
-pub fn bring_main_to_front(app: &AppHandle) {
-    #[cfg(windows)]
-    {
-        windows::bring_main_to_front(app);
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(main) = app.get_webview_window("main") {
-            let _ = main.unminimize();
-            let _ = main.show();
-            let _ = main.set_focus();
-        }
-    }
-}
-
-pub fn hide_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        windows::hide_surface_windows(app, state)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = state;
-        if let Some(w) = app.get_webview_window("wallpaper") {
-            w.hide().map_err(|e| e.to_string())?;
-        }
-        if let Some(w) = app.get_webview_window("fx") {
-            let _ = w.hide();
-        }
         Ok(())
     }
 }
@@ -315,30 +251,6 @@ pub fn weather_occluders() -> (serde_json::Value, i64) {
     #[cfg(not(windows))]
     {
         (serde_json::Value::Array(vec![]), 48)
-    }
-}
-
-pub fn rain_debug_toplevel(state: &State<'_, AppState>) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        windows::rain_debug_toplevel(state)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = state;
-        Err("仅 Windows 支持原生雨层".into())
-    }
-}
-
-pub fn rain_desktop_remount(state: &State<'_, AppState>) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        windows::rain_desktop_remount(state)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = state;
-        Err("仅 Windows 支持原生雨层".into())
     }
 }
 
