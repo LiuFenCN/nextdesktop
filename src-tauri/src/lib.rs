@@ -553,14 +553,8 @@ fn weather_save_location(
     country: String,
     mode: String,
 ) -> Result<serde_json::Value, String> {
-    let mut cfg = config::load();
-    cfg.weather.lat = lat;
-    cfg.weather.lon = lon;
-    cfg.weather.city = city;
-    cfg.weather.country = country;
-    cfg.weather.mode = mode;
-    config::save(&cfg)?;
-    Ok(serde_json::to_value(&cfg.weather).unwrap_or_default())
+    let w = config::set_weather_location(lat, lon, &city, &country, &mode)?;
+    Ok(serde_json::to_value(&w).unwrap_or_default())
 }
 
 #[tauri::command]
@@ -1314,6 +1308,41 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
         .ok();
 }
 
+/// One IP lookup per launch, for the user who already chose "IP 定位" and left
+/// the weather layer on. A machine showing no weather never spends the free
+/// geolocation quotas (they are per-IP and small), and a city someone picked by
+/// hand (`mode == "manual"`) is never overwritten.
+///
+/// Fires at 8 s, i.e. deliberately *before* the refresher's first round at 15 s,
+/// so that round reads the freshly resolved coordinates instead of the stale ones.
+fn spawn_startup_geolocate() {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        let cfg = config::load();
+        if !cfg.weather.enabled || cfg.weather.mode != "auto" {
+            return;
+        }
+        let Ok(g) = weather_geo::geo_from_ip().await else {
+            blog("weather_geo: startup locate failed — keeping the stored location");
+            return;
+        };
+        let (Some(lat), Some(lon)) = (g["lat"].as_f64(), g["lon"].as_f64()) else {
+            blog("weather_geo: startup locate returned no coordinates");
+            return;
+        };
+        let city = g["city"].as_str().unwrap_or("未知").to_string();
+        let country = g["country"].as_str().unwrap_or("??").to_string();
+        if let Err(e) = config::set_weather_location(lat, lon, &city, &country, "auto") {
+            blog(&format!("weather_geo: could not save located position — {e}"));
+            return;
+        }
+        blog(&format!(
+            "weather_geo: located {city} {lat:.3},{lon:.3} via {}",
+            g["source"].as_str().unwrap_or("?")
+        ));
+    });
+}
+
 /// Dock weather gadget. `weather_fetch` only ever ran when the user clicked
 /// in the panel, so the cached snapshot was written and never read again, and
 /// the dock column had nothing to show. One round per 10 minutes — Open-Meteo
@@ -1788,6 +1817,8 @@ pub fn run() {
             }
             // Auto wallpaper rotation (background thread — see doc above).
             spawn_auto_switch(app.handle().clone());
+            // IP locate before the gadget's first round, which reads the config.
+            spawn_startup_geolocate();
             // Dock weather gadget (10-minute round — see doc above).
             spawn_weather_refresher(app.handle().clone());
             // Daily desktop backup (keeps 7).

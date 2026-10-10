@@ -125,9 +125,11 @@ impl Default for WeatherConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            // Nothing re-geolocates on its own, so "manual" (= only moves when
-            // the user acts) is the truthful label; "auto" would promise a resolver.
-            mode: "manual".into(),
+            // Beijing here is only the pre-first-launch placeholder: a stored
+            // "auto" makes the startup resolver replace it with the real city.
+            // Someone who picks a city by hand gets "manual" and is never
+            // overwritten.
+            mode: "auto".into(),
             lat: 39.9042,
             lon: 116.4074,
             city: "北京".into(),
@@ -598,6 +600,25 @@ pub fn set_hw_accel(enabled: bool) -> Result<(), String> {
     save(&cfg)
 }
 
+/// Single writer for the weather location, shared by the panel command and the
+/// startup auto-locate so neither can forget one of the five fields.
+pub fn set_weather_location(
+    lat: f64,
+    lon: f64,
+    city: &str,
+    country: &str,
+    mode: &str,
+) -> Result<WeatherConfig, String> {
+    let mut cfg = load();
+    cfg.weather.lat = lat;
+    cfg.weather.lon = lon;
+    cfg.weather.city = city.to_string();
+    cfg.weather.country = country.to_string();
+    cfg.weather.mode = mode.to_string();
+    save(&cfg)?;
+    Ok(cfg.weather)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,8 +719,8 @@ mod tests {
             "coordinates fell back to the derived 0,0: {w:?}"
         );
         assert_eq!(
-            w.mode, "manual",
-            "nothing auto-resolves, so a fallback location must not claim otherwise"
+            w.mode, "auto",
+            "the fallback location is a placeholder the startup resolver replaces"
         );
 
         let empty: WeatherConfig = serde_json::from_str("{}").unwrap();

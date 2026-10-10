@@ -63,7 +63,7 @@ const emptyCfg = (): AppConfig => ({
   videoDir: "",
   weather: {
     enabled: false,
-    mode: "manual",
+    mode: "auto",
     lat: 39.9042,
     lon: 116.4074,
     city: "未设置",

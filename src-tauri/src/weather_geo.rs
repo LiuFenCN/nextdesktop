@@ -8,7 +8,11 @@ pub async fn geo_from_ip() -> Result<serde_json::Value, String> {
         .build()
         .map_err(|e| e.to_string())?;
 
-    let endpoints: [(&str, &str); 5] = [
+    // Free tiers are per-IP and modest (ip-api.com is HTTP-only and capped
+    // around 45 req/min, ipapi.co around 1000/day), so this list must stay
+    // duplicate-free: it used to carry the same ip-api.com URL twice, which
+    // spent two hits of the cheapest quota on every failed lookup.
+    let endpoints: [(&str, &str); 4] = [
         // Fast local-friendly first; HTTPS fallbacks after.
         (
             "ip-api.com",
@@ -16,10 +20,6 @@ pub async fn geo_from_ip() -> Result<serde_json::Value, String> {
         ),
         ("ipwho.is", "https://ipwho.is/"),
         ("ipapi.co", "https://ipapi.co/json/"),
-        (
-            "ip-api.com-proto",
-            "http://ip-api.com/json/?fields=status,lat,lon,city,countryCode",
-        ),
         ("ipinfo.io", "https://ipinfo.io/json"),
     ];
 
