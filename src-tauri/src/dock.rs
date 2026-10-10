@@ -236,7 +236,7 @@ pub fn set_clock_flags(
     if weather == Some(true) {
         if let Some(app) = crate::platform::current_app() {
             tauri::async_runtime::spawn(async move {
-                let _ = crate::refresh_gadget_weather(&app).await;
+                let _ = crate::refresh_weather(&app).await;
             });
         }
     }

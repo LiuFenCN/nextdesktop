@@ -955,10 +955,14 @@ pub fn weather_layer_start(
         let cfg = state.fx.lock().unwrap().config.clone();
         super::rain_native::RainParams {
             preset: super::rain_native::RainPreset::parse(&cfg.preset),
-            intensity: cfg.intensity.max(0.7) as f32,
+            // No floor here any more: `max(0.7)` overrode whatever the caller had
+            // just stored, so a light drizzle started as a downpour and a `clear`
+            // sky at intensity 0 still looked like the preview it claimed to
+            // replace.
+            intensity: cfg.intensity.clamp(0.0, 1.0) as f32,
             wind_deg: cfg.wind_deg as f32,
             wind_kmh: cfg.wind_speed_kmh as f32,
-            paused: false,
+            paused: cfg.is_paused(),
             immersive: cfg.overlay_mode == "immersive",
         }
     };

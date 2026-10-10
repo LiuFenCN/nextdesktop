@@ -1,5 +1,57 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 天气链路：抓取被挂件的开关挡住了，预览被十分钟后的轮询改掉
+
+先把"天气还是有问题"变成一行能打印的事实。`--selftest` 现在输出
+
+```
+weather chain: enabled=false mode=auto located=Guangzhou @23.132,113.266 |
+               fx: preset=clear intensity=0.00 follow_weather=true blocked_by_schedule_now=false
+```
+
+这台机器上今天整条链路一个字节都没跑：`weather.enabled=false`（用户上次把天气关了）、
+dock 的天气列 `weather=false`、`fx.preset=clear`。顺着这条链找到六个各自独立的缺陷：
+
+- **十分钟轮询的闸门接错了对象。** `refresh_gadget_weather` 第一行是
+  `if !settings.show_clock || !settings.show_weather { return 600s }` —— 闸门是**dock 挂件那一列**，
+  而它的默认值是关。结果：挂件关着 → 永远不抓天气 → 天气层拿不到真实读数，"真实天气"只在
+  用户点面板按钮的那一次存在过。闸门改成"挂件要 或 天气层开着"，并且抓到之后**除了**喂 dock
+  列，**还在天气层开着时**把读数写进 FX（preset/intensity/wind），天气变化才不用重启。
+  函数改名 `refresh_weather`：它不再只服务挂件。
+- **预览/真实是面板的 React 局部 state**，重启就丢，而且下一次轮询会毫无顾忌地覆盖它。
+  新增持久化 `fx.followWeather`（默认 true）。轮询看到 `false` 就只更新挂件、不动画面；
+  只有显式动作（点「返回真实天气」、打开天气）算 `takeover`，才结束预览并解除手动暂停。
+  面板的按钮文案改成从配置初始化，所以重启后不再把"我正在预览"这件事忘掉。
+- **`weather_layer_start` 里写着 `intensity.max(0.7)`。** 这跟上一轮修掉的"没有降水也强行
+  rain 0.7"是同一个毛病的另一半：小雨一开层就变暴雨。改成 `clamp(0.0, 1.0)`；旁边硬编码的
+  `paused: false` 一起改成读真正的暂停判定。
+- **schedule 只有一半实现认它。** WebView 渲染器（`fx-renderer.ts:402`）会按时间窗放行，
+  原生雨层完全忽略 —— 于是"21:30–06:00 下雨"在沉浸模式下不生效。判定搬到 Rust 侧成为
+  唯一真源：`FxConfigDto::schedule_blocks/is_paused`，两个层共用。跨午夜是这功能的存在理由，
+  所以单独测；半截窗口、`banana`、`25:00` 一律视为"没有窗口"，不能让一个填错的输入把天气层
+  永久静音。
+- **开机不还原天气层。** `weather.enabled` 被面板写进配置，但 setup 里没有任何人读它，
+  所以每次重启后面板显示"开"、层却是停的。补 `spawn_blocking` 启动（1080p，跟面板一致）。
+  注意它即使 `preset=clear` 也会起层：层拥有那个窗口，而第一次真实读数总得有个地方画。
+- **日志里唯一的 PANIC 不是天气，但值得记：`overflow when subtracting durations`。**
+  全仓只有一处 `Duration - Duration`，就是轮播的 `(period - last.elapsed())`：`last.elapsed()`
+  被读了两次，一次比较一次相减，第二次跨过期线就下溢，把壁纸轮播线程整个会话打死。
+  现在读一次共用。定位靠的是 std 源码里那条 `expect` 文案 —— `Instant - Duration` 的 panic
+  文案是"removed … which is more than …"，所以 `box_watch.rs` 那处 `Instant::now() - 700ms`
+  可以排除，不是所有"时长相减"都是嫌疑人。
+
+面板侧顺手两处：`toggleWeather` 原来两条分支都先 `weather_fetch`，**关**天气也要烧一次请求，
+现在只在开的时候取；前端那份 intensity 计算规则删掉（后端 `weather_fetch` 已经算过并应用了），
+只留"天气源不可达 → 兜底多云"这一条还需要前端写配置。`fx_apply` 加了 `refresh_surfaces`：
+后台轮询不再每十分钟把壁纸层重新 `SetWindowPos` 一次，那是给没人动过的值加一次可见抖动。
+
+验证：`cargo test` **26/26**（新增 `fx::schedule_tests` 三个：白天窗、跨午夜窗、"什么输入都
+不该静音天气层"），`scripts/check.cmd` 全绿 0 警告，`NexDesk.exe --selftest` 重新跑过并打印
+上面那行 chain。
+**真机判据**：开天气后十分钟内雨/云跟着真实读数变；预览某个特效，十分钟后**仍是那个特效**；
+设 21:30–06:00 后白天看不到雨、晚上自动出现；重启程序天气层自己回来；30 秒档连续轮播不再出现
+PANIC 行。
+
 ## 2026-10-11 · 任务栏透明重做：背景抠掉，图标不许跟着变淡
 
 用户的原话是"我只需要任务栏全透明和模糊，但是不能影响任务栏图标的透明度啊"。翻代码确认

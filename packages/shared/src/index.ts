@@ -182,6 +182,12 @@ export type FxConfig = {
   /** Special-FX schedule window ("HH:mm"), cross-midnight allowed */
   scheduleStart?: string;
   scheduleEnd?: string;
+  /**
+   * Live weather drives the preset/intensity/wind. `false` while a preview is
+   * pinned, so the 10-minute round cannot overwrite the chosen effect. Renderer
+   * ignores it; it is the panel↔backend contract.
+   */
+  followWeather?: boolean;
 };
 
 export const DEFAULT_FX_CONFIG: FxConfig = {
@@ -194,6 +200,7 @@ export const DEFAULT_FX_CONFIG: FxConfig = {
   windSpeedKmh: 12,
   paused: false,
   overlayMode: "wallpaper",
+  followWeather: true,
   occluders: [],
   taskbarHeight: 48,
 };

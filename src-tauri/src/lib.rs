@@ -189,7 +189,9 @@ fn rain_params_from_fx(config: &fx::FxConfigDto) -> platform::RainParams {
         intensity: config.intensity as f32,
         wind_deg: config.wind_deg as f32,
         wind_kmh: config.wind_speed_kmh as f32,
-        paused: config.paused,
+        // Includes the schedule window: the native rain layer used to ignore
+        // it, so "21:30–06:00 只下雨" only worked on the wallpaper page.
+        paused: config.is_paused(),
         immersive: config.overlay_mode == "immersive",
     }
 }
@@ -224,11 +226,29 @@ fn sync_rain_from_fx(app: &AppHandle, state: &State<'_, AppState>, start_if_syst
 #[tauri::command]
 async fn fx_set_config(
     app: AppHandle,
-    state: State<'_, AppState>,
-    mut config: fx::FxConfigDto,
+    _state: State<'_, AppState>,
+    config: fx::FxConfigDto,
 ) -> Result<(), String> {
+    // A click in the panel may be the thing that makes a surface appear (the
+    // first rain on a system wallpaper, for instance), so it re-places them.
+    fx_apply(&app, config, true).await
+}
+
+/// Store an FX config, persist it, and tell every surface that draws weather.
+/// This is the body behind the `fx_set_config` command, split out because the
+/// background weather refresher has an `AppHandle` and no command state.
+///
+/// `refresh_surfaces` is `false` for a background round: re-running
+/// `show_surface_windows` every ten minutes would `SetWindowPos` the wallpaper
+/// layer on a timer, which is a visible hitch for a value nobody touched.
+async fn fx_apply(
+    app: &AppHandle,
+    mut config: fx::FxConfigDto,
+    refresh_surfaces: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let (saved, value) = {
-        let mut fx = state.fx.lock().unwrap();
+        let mut fx = state.fx.lock().map_err(|_| "FX 状态锁不可用".to_string())?;
         config.keep_schedule_from(&fx.config);
         fx.config = config;
         (
@@ -243,10 +263,14 @@ async fn fx_set_config(
         cfg.fx = saved;
         config::save(&cfg)?;
     }
-    emit_fx(&app, &value);
+    emit_fx(app, &value);
+    let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         sync_rain_from_fx(&app, &state, true);
+        if !refresh_surfaces {
+            return;
+        }
         let system_mode = state.spike.lock().unwrap().system_wallpaper;
         if !system_mode {
             let _ = platform::show_surface_windows(&app, &state);
@@ -283,19 +307,44 @@ fn fx_set_schedule(
 #[tauri::command]
 async fn weather_fetch(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     lat: f64,
     lon: f64,
 ) -> Result<weather::WeatherSnapshotDto, String> {
     let snapshot = weather::fetch_current(lat, lon).await?;
-    {
-        let mut guard = state.weather.lock().unwrap();
-        *guard = Some(snapshot.clone());
-    }
-    let quality = {
-        let fx = state.fx.lock().unwrap();
-        fx.config.quality.clone()
+    remember_weather(&app, snapshot.clone());
+    // An explicit fetch is the user asking for the real sky, so it also ends a
+    // preview and any manual pause.
+    apply_weather_to_fx(&app, &snapshot, true).await?;
+    Ok(snapshot)
+}
+
+/// Park a reading in memory: `weather_last` and the panel read it back without
+/// spending another quota-limited request.
+fn remember_weather(app: &AppHandle, snapshot: weather::WeatherSnapshotDto) {
+    let state = app.state::<AppState>();
+    let Ok(mut guard) = state.weather.lock() else { return };
+    *guard = Some(snapshot);
+}
+
+/// Let the sky drive the visuals. Weather owns preset/intensity/wind; the
+/// overlay mode, the quality and the schedule window stay the user's choice.
+/// `takeover` marks an explicit user action: it ends a preview (`follow_weather
+/// == false`) and clears a manual pause. The background round passes `false`, so
+/// previewing an effect is no longer overwritten ten minutes later.
+async fn apply_weather_to_fx(
+    app: &AppHandle,
+    snapshot: &weather::WeatherSnapshotDto,
+    takeover: bool,
+) -> Result<(), String> {
+    let mut fx_config = {
+        let state = app.state::<AppState>();
+        let fx = state.fx.lock().map_err(|_| "FX 状态锁不可用".to_string())?;
+        fx.config.clone()
     };
+    if !fx_config.follow_weather && !takeover {
+        return Ok(());
+    }
     let intensity = if snapshot.intensity > 0.05 {
         snapshot.intensity
     } else if snapshot.fx == "clear" {
@@ -307,17 +356,16 @@ async fn weather_fetch(
     } else {
         0.45
     };
-    // Weather drives preset/intensity/wind only — overlay mode and the FX
-    // schedule are the user's settings and must survive a weather refresh.
-    let mut fx_config = state.fx.lock().unwrap().config.clone();
     fx_config.preset = snapshot.fx.clone();
     fx_config.intensity = intensity;
-    fx_config.quality = quality;
     fx_config.wind_deg = snapshot.wind_direction_deg;
     fx_config.wind_speed_kmh = snapshot.wind_speed_kmh;
-    fx_config.paused = false;
-    fx_set_config(app, state, fx_config).await?;
-    Ok(snapshot)
+    fx_config.follow_weather = true;
+    if takeover {
+        fx_config.paused = false;
+    }
+    // Only an explicit user action re-places the surfaces; see `fx_apply`.
+    fx_apply(app, fx_config, takeover).await
 }
 
 /// The reading the background refresher last parked in memory — no network.
@@ -1097,8 +1145,14 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
                     continue;
                 }
                 let period = std::time::Duration::from_secs(u64::from(sec));
-                if last.elapsed() < period {
-                    wait = (period - last.elapsed()).min(std::time::Duration::from_secs(5));
+                // Read `elapsed()` once and let the comparison and the
+                // subtraction share the value. The old code read it twice, so a
+                // second read that crossed the deadline made the subtraction
+                // underflow and killed the rotation thread for the rest of the
+                // session (`overflow when subtracting durations`).
+                let since = last.elapsed();
+                if since < period {
+                    wait = (period - since).min(std::time::Duration::from_secs(5));
                     continue;
                 }
                 wait = std::time::Duration::from_secs(5);
@@ -1158,46 +1212,54 @@ fn spawn_startup_geolocate() {
     });
 }
 
-/// Dock weather gadget. `weather_fetch` only ever ran when the user clicked
-/// in the panel, so the cached snapshot was written and never read again, and
-/// the dock column had nothing to show. One round per 10 minutes — Open-Meteo
-/// refreshes on a similar cadence and the label is decorative, so a tighter
-/// loop would only spend the laptop's radio.
+/// The one weather poller. One round per 10 minutes — Open-Meteo refreshes on a
+/// similar cadence, the readings are decorative, and a tighter loop would only
+/// spend the laptop's radio. A first round waits 15 s so boot stays off the
+/// network path (and after the startup IP locate at 8 s).
 fn spawn_weather_refresher(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
-        // Wait for the dock to come up, and keep boot off the network path.
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         loop {
-            let wait = refresh_gadget_weather(&app).await;
+            let wait = refresh_weather(&app).await;
             tokio::time::sleep(wait).await;
         }
     });
 }
 
-/// One gadget refresh round; returns the pause before the next one. Also
-/// called straight from `dock_set_clock_flags` when the user turns the column
-/// on, so the reading appears without waiting for the loop.
-async fn refresh_gadget_weather(app: &AppHandle) -> std::time::Duration {
+/// One round; returns the pause before the next one. Also called straight from
+/// `dock_set_clock_flags` when the user turns the dock column on, so the reading
+/// appears without waiting for the loop.
+///
+/// Two things consume a reading: the dock column and, while the weather layer is
+/// on, the FX preset. The gate used to be the dock column alone, so with the
+/// gadget off (which is the default) nothing ever fetched — the wallpaper layer
+/// kept whatever preset the panel had last clicked, and "real weather" only ever
+/// appeared if the user pressed a button.
+async fn refresh_weather(app: &AppHandle) -> std::time::Duration {
     let settings = dock::load().settings;
-    if !settings.show_clock || !settings.show_weather {
+    let cfg = config::load();
+    let gadget = settings.show_clock && settings.show_weather;
+    if !gadget && !cfg.weather.enabled {
         return std::time::Duration::from_secs(600);
     }
     // Suspended for a fullscreen app or battery saver: nobody is looking at
-    // the strip, so re-probe soon instead of spending the radio now.
+    // the desktop, so re-probe soon instead of spending the radio now.
     if platform::suspend::is_suspended() {
         return std::time::Duration::from_secs(60);
     }
-    let cfg = config::load();
     match weather::fetch_current(cfg.weather.lat, cfg.weather.lon).await {
         Ok(snapshot) => {
-            let temp = weather::gadget_temp(snapshot.temperature_c);
-            let cond = weather::condition_zh(snapshot.weather_code).to_string();
-            {
-                let state = app.state::<AppState>();
-                let mut guard = state.weather.lock().unwrap();
-                *guard = Some(snapshot);
+            remember_weather(app, snapshot.clone());
+            if gadget {
+                let temp = weather::gadget_temp(snapshot.temperature_c);
+                let cond = weather::condition_zh(snapshot.weather_code).to_string();
+                dock_native::native_set_weather(temp, cond);
             }
-            dock_native::native_set_weather(temp, cond);
+            if cfg.weather.enabled {
+                if let Err(e) = apply_weather_to_fx(app, &snapshot, false).await {
+                    blog(&format!("weather: reading fetched but not applied — {e}"));
+                }
+            }
             std::time::Duration::from_secs(600)
         }
         Err(e) => {
@@ -1552,7 +1614,7 @@ pub fn run() {
             // FX + taskbar choices live in the config file (they used to be
             // localStorage-only, which the wallpaper webview and a restart
             // could not both see). Load them before any surface starts.
-            {
+            let weather_on = {
                 let cfg = config::load();
                 let state = app.state::<AppState>();
                 state.fx.lock().unwrap().config = cfg.fx.clone();
@@ -1561,7 +1623,8 @@ pub fn run() {
                 if !cfg.taskbar_accent.is_empty() && cfg.taskbar_accent != "off" {
                     let _ = platform::taskbar_accent_set(&cfg.taskbar_accent);
                 }
-            }
+                cfg.weather.enabled
+            };
             desktop_boxes::init(app.handle());
             dock::init(app.handle());
             platform::prewarm_start_menu(app.handle());
@@ -1594,6 +1657,22 @@ pub fn run() {
                 }
             } else {
                 blog("dock disabled — skip restore");
+            }
+            // `weather.enabled` was written by the panel toggle and read by
+            // nothing at boot, so every restart left the layer off while the
+            // panel still claimed weather was on. Bring it back; the refresher's
+            // first round then pushes the real reading into it. It starts even
+            // on `clear` — the layer owns the window, and an empty transparent
+            // layer is what lets the first reading appear at all.
+            if weather_on {
+                let app3 = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let state = app3.state::<AppState>();
+                    match platform::weather_layer_start(&app3, &state, "1080p") {
+                        Ok(msg) => blog(&format!("weather layer restored at boot — {msg}")),
+                        Err(e) => blog(&format!("weather layer failed to start at boot — {e}")),
+                    }
+                });
             }
             // Auto wallpaper rotation (background thread — see doc above).
             spawn_auto_switch(app.handle().clone());
@@ -1863,6 +1942,23 @@ fn selftest() {
         cfg.fx.preset,
         cfg.fx.schedule_start.as_deref().unwrap_or("-"),
         cfg.fx.schedule_end.as_deref().unwrap_or("-"),
+    );
+    // Weather is a chain of gates — located? enabled? allowed to drive the FX?
+    // inside the schedule window? — and every one of them has silently swallowed
+    // the whole feature at some point. Print each so "天气没反应" is answerable
+    // from this log instead of by launching the engine and clicking around.
+    let _ = writeln!(
+        out,
+        "weather chain: enabled={} mode={} located={} @{:.3},{:.3} | fx: preset={} intensity={:.2} follow_weather={} blocked_by_schedule_now={}",
+        cfg.weather.enabled,
+        cfg.weather.mode,
+        cfg.weather.city,
+        cfg.weather.lat,
+        cfg.weather.lon,
+        cfg.fx.preset,
+        cfg.fx.intensity,
+        cfg.fx.follow_weather,
+        cfg.fx.schedule_blocks(fx::minutes_of_day()),
     );
     let roundtrip = serde_json::to_string(&cfg)
         .ok()

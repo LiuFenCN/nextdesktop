@@ -147,10 +147,17 @@ export default function App() {
     void invoke<{ suspended: boolean; reason: string }>("suspend_status")
       .then((s) => setSuspendInfo(s.suspended ? s.reason : ""))
       .catch(() => undefined);
-    void invoke<{ scheduleStart?: string; scheduleEnd?: string }>("fx_get_config")
+    void invoke<{
+      scheduleStart?: string;
+      scheduleEnd?: string;
+      followWeather?: boolean;
+    }>("fx_get_config")
       .then((c) => {
         setFxStart(c.scheduleStart || "");
         setFxEnd(c.scheduleEnd || "");
+        // Preview mode is stored with the FX config, so the button says the
+        // truth after a restart instead of resetting to "预览天气效果".
+        setPreviewing(c.followWeather === false);
       })
       .catch(() => undefined);
   }, []);
@@ -309,6 +316,7 @@ export default function App() {
             windSpeedKmh: w.windSpeedKmh || 12,
             paused: false,
             overlayMode,
+            followWeather: true,
           } as FxConfig,
         });
         setPreviewing(false);
@@ -328,6 +336,9 @@ export default function App() {
             windSpeedKmh: 16,
             paused: false,
             overlayMode,
+            // Stick to the chosen effect: with this persisted, the 10-minute
+            // weather round can no longer overwrite a preview.
+            followWeather: false,
           } as FxConfig,
         });
         setPreviewing(true);
@@ -652,48 +663,44 @@ export default function App() {
     const next = !cfg.weather.enabled;
     setBusy(true);
     try {
-      let preset: FxPreset = "clear";
-      let intensity = 0;
-      let windDeg = 200;
-      let windSpeedKmh = 12;
       let summary = "无天气数据";
-      try {
-        const w = await invoke<WeatherSnapshot>("weather_fetch", {
-          lat: cfg.weather.lat,
-          lon: cfg.weather.lon,
-        });
-        preset = w.fx as FxPreset;
-        intensity =
-          preset === "clear"
-            ? 0
-            : Math.max(w.intensity, demoIntensityFor(preset) * 0.8);
-        windDeg = w.windDirectionDeg || 200;
-        windSpeedKmh = w.windSpeedKmh || 12;
-        summary = `${cfg.weather.city} ${w.temperatureC}°C ${fxFromWmo(w.weatherCode)} ${w.precipitationMm}mm`;
-        setLastWeather(
-          `🌡 ${w.temperatureC.toFixed(1)}°C · ☁ 云量 ${Math.round(w.cloudCover)}% · 🌬 风 ${Math.round(w.windSpeedKmh)}km/h(${Math.round(w.windDirectionDeg)}°) · 🌧 降水 ${w.precipitationMm.toFixed(1)}mm · ❄ 雪 ${w.snowfallCm.toFixed(1)}cm · ${w.isDay ? "白天" : "夜间"}`,
-        );
-      } catch (we) {
-        preset = "cloudy";
-        intensity = 0.25;
-        summary = `天气源不可达，显示多云 · ${String(we)}`;
-        setLastWeather(`天气源不可达，显示多云 · ${String(we)}`);
-      }
-      await invoke("fx_set_config", {
-        config: {
-          preset,
-          intensity,
-          quality: "balanced",
-          windDeg,
-          windSpeedKmh,
-          paused: false,
-          overlayMode,
-        } as FxConfig,
-      });
+      let presetLabel = "clear";
       if (next) {
+        // Only fetched when turning weather ON. It used to run on both paths, so
+        // switching off spent a request the very moment the user said stop.
+        // `weather_fetch` applies the reading to the FX layer itself; the panel
+        // kept a second copy of those intensity rules here and the two could
+        // disagree, so only the unreachable-source fallback still writes a config.
+        let fallback: FxConfig | null = null;
+        try {
+          const w = await invoke<WeatherSnapshot>("weather_fetch", {
+            lat: cfg.weather.lat,
+            lon: cfg.weather.lon,
+          });
+          presetLabel = w.fx;
+          summary = `${cfg.weather.city} ${w.temperatureC}°C ${fxFromWmo(w.weatherCode)} ${w.precipitationMm}mm`;
+          setLastWeather(
+            `🌡 ${w.temperatureC.toFixed(1)}°C · ☁ 云量 ${Math.round(w.cloudCover)}% · 🌬 风 ${Math.round(w.windSpeedKmh)}km/h(${Math.round(w.windDirectionDeg)}°) · 🌧 降水 ${w.precipitationMm.toFixed(1)}mm · ❄ 雪 ${w.snowfallCm.toFixed(1)}cm · ${w.isDay ? "白天" : "夜间"}`,
+          );
+        } catch (we) {
+          presetLabel = "cloudy";
+          summary = `天气源不可达，显示多云 · ${String(we)}`;
+          setLastWeather(`天气源不可达，显示多云 · ${String(we)}`);
+          fallback = {
+            preset: "cloudy",
+            intensity: 0.25,
+            quality: "balanced",
+            windDeg: 200,
+            windSpeedKmh: 12,
+            paused: false,
+            overlayMode,
+            followWeather: true,
+          } as FxConfig;
+        }
+        if (fallback) await invoke("fx_set_config", { config: fallback });
         await invoke("weather_set_enabled", { enabled: true });
         const msg = await invoke<string>("weather_layer_start", { res: "1080p" });
-        setLog(`天气开 · ${summary} · ${preset}/${Math.round(intensity * 100)}% · ${msg}`);
+        setLog(`天气开 · ${summary} · ${presetLabel} · ${msg}`);
       } else {
         await invoke("weather_layer_stop");
         await invoke("fx_set_config", {
@@ -705,6 +712,7 @@ export default function App() {
             windSpeedKmh: 12,
             paused: false,
             overlayMode,
+            followWeather: true,
           } as FxConfig,
         });
         await invoke("weather_set_enabled", { enabled: false });
