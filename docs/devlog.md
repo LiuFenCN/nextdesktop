@@ -1,5 +1,39 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 删掉 "fx" 窗口的一切死引用：读代码的人不再被注释骗
+
+`fx` 这个 WebView 窗口早就被原生 rain overlay 取代了，全仓只有
+`main / wallpaper / panel / start` 四个 label 会被 `ensure_window` 或
+`WebviewWindowBuilder` 创建。但还有 9 处在 `app.get_webview_window("fx")` 上做
+hide / show / set_ignore_cursor_events —— 永远是 `None`，永远不执行。
+
+真正的问题不是空转，是**误导**：旁边还写着 `// Fullscreen FX overlay stays hidden.`
+和 `// Hide WebView FX — on Windows it often paints an opaque white window.`，
+读代码的人会相信存在一个 fx 窗口并且"它被故意藏起来了"。panel 窗口那次断线就是同一种藏法
+（见前几天的条目），所以这次把它们清干净：
+
+- `platform/windows.rs`：`show_surface_windows` 两处、`detach_desktop`、
+  `apply_image_as_system_wallpaper`、`weather_layer_start`、`weather_layer_stop` 里的
+  fx 分支全删。
+- `platform/mod.rs`：三个 `#[cfg(not(windows))]` 桩里的 fx 分支删掉，返回文案从
+  "weather webview shown/hidden" 改成"非 Windows：天气层未实现"——原来的文案在
+  描述一个不存在的东西。
+- 级联清理（留着就是新死代码）：`apply_click_through` 只有 fx 分支调用，删；
+  它用的两个顶层常量 `WS_EX_TRANSPARENT` / `WS_EX_NOACTIVATE` 随之没人用（其它地方用的是
+  函数内部的同名局部常量），删；前端 `DesktopLayerRole` 里那个 `"fx"` 角色，以及整个
+  从没被引用过的 `DesktopLayerRole` 类型，删。
+- `SpikeState.fx_hwnd` **不删**，但改名 `weather_layer_hwnd`：它在
+  `weather_layer_start` 里真的被写成 `rain.hwnd()`（原生 overlay 的句柄），只是名字叫得像
+  WebView。加了一行注释说明它目前没有任何读取方，纯粹是诊断留痕，免得下一个人在这里再找
+  WebView。
+
+顺手把 `weather_layer_stop` 的签名行改了回来 —— 它不知何时被压成了
+`) -> Result<String, String> {    state.rain...`，函数体和签名挤在同一行。
+
+验证：`scripts/check.cmd`（含 IPC 对账：88 commands / 152 invoke sites）全绿 0 警告，
+`cargo test` 22/22。**真机判据**：天气层开/关、系统壁纸与引擎壁纸来回切，行为与改动前一致
+（这些分支本来就不执行，所以"看不出差别"正是预期）。
+
 ## 2026-10-11 · build.cmd 编不过：`/Z7` 让 MSVC 14.50 在 ring 上 D8050
 
 现象是 `scripts/build.cmd` 卡在 `[2/3] rust`：`error: failed to run custom build command for

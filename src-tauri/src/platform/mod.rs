@@ -88,7 +88,10 @@ pub struct SpikeState {
     pub parent_kind: String,
     pub message: String,
     pub wallpaper_hwnd: Option<isize>,
-    pub fx_hwnd: Option<isize>,
+    /// Handle of the native rain overlay, for diagnostics only — there is no
+    /// "fx" WebView any more (the weather layer is `rain_native`), and nothing
+    /// reads this back.
+    pub weather_layer_hwnd: Option<isize>,
     /// true = image applied via SPI system wallpaper (icons visible)
     pub system_wallpaper: bool,
 }
@@ -208,10 +211,6 @@ pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Res
         if let Some(w) = app.get_webview_window("wallpaper") {
             w.show().map_err(|e| e.to_string())?;
         }
-        if let Some(w) = app.get_webview_window("fx") {
-            let _ = w.set_ignore_cursor_events(true);
-            w.show().map_err(|e| e.to_string())?;
-        }
         let _ = state;
         Ok(())
     }
@@ -265,13 +264,10 @@ pub fn weather_layer_start(
     }
     #[cfg(not(windows))]
     {
-        if let Some(w) = app.get_webview_window("fx") {
-            let _ = w.set_always_on_top(true);
-            let _ = w.set_ignore_cursor_events(true);
-            let _ = w.show();
-        }
-        let _ = (state, res_key);
-        Ok("weather webview shown".into())
+        // The weather layer is the Win32 `rain_native` overlay; there is no
+        // cross-platform fallback and no "fx" WebView to show instead.
+        let _ = (app, state, res_key);
+        Ok("非 Windows：天气层未实现".into())
     }
 }
 
@@ -282,11 +278,8 @@ pub fn weather_layer_stop(app: &AppHandle, state: &State<'_, AppState>) -> Resul
     }
     #[cfg(not(windows))]
     {
-        if let Some(w) = app.get_webview_window("fx") {
-            let _ = w.hide();
-        }
-        let _ = state;
-        Ok("weather webview hidden".into())
+        let _ = (app, state);
+        Ok("非 Windows：天气层未实现".into())
     }
 }
 

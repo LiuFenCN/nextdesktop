@@ -208,8 +208,6 @@ export type WallpaperItem = {
   preview?: string;
 };
 
-export type DesktopLayerRole = "wallpaper" | "fx" | "widget" | "dock" | "boxes";
-
 export type SpikeStatus = {
   platform: string;
   attached: boolean;

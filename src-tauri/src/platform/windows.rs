@@ -29,10 +29,8 @@ const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_BOTTOM: HWND = 1;
 const HWND_TOPMOST: HWND = -1;
 const GWL_EXSTYLE: i32 = -20;
-const WS_EX_TRANSPARENT: isize = 0x0000_0020;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 const WS_EX_LAYERED: isize = 0x0008_0000;
-const WS_EX_NOACTIVATE: isize = 0x0800_0000;
 
 #[link(name = "user32")]
 extern "system" {
@@ -70,19 +68,6 @@ extern "system" {
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut std::ffi::c_void;
-}
-
-fn apply_click_through(hwnd: HWND, enabled: bool) {
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let mut ex = ex | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        if enabled {
-            ex |= WS_EX_TRANSPARENT;
-        } else {
-            ex &= !WS_EX_TRANSPARENT;
-        }
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
-    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -858,13 +843,10 @@ pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Res
                 let _ = w.hide();
             }
         }
-        if let Some(w) = app.get_webview_window("fx") {
-            let _ = w.hide();
-        }
         let mut spike = state.spike.lock().unwrap();
         spike.parent_kind = "system_wallpaper".into();
         spike.wallpaper_hwnd = None;
-        spike.fx_hwnd = None;
+        spike.weather_layer_hwnd = None;
         if !spike.message.contains("系统壁纸") {
             spike.message =
                 "系统壁纸模式：引擎窗口已隐藏，图标/任务栏可见；雨效见控制面板预览。".into();
@@ -874,16 +856,6 @@ pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Res
 
     if let Some(w) = app.get_webview_window("wallpaper") {
         place_wallpaper_bottom(app, &w);
-    }
-    // Fullscreen FX overlay stays hidden.
-    if let Some(w) = app.get_webview_window("fx") {
-        let _ = w.hide();
-        if let Some(hwnd) = hwnd_to_tauri(&w) {
-            apply_click_through(hwnd, true);
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
     }
 
     // No focus_main_window here: this runs on every wallpaper/FX change and
@@ -896,7 +868,7 @@ pub fn show_surface_windows(app: &AppHandle, state: &State<'_, AppState>) -> Res
         .get_webview_window("wallpaper")
         .as_ref()
         .and_then(hwnd_to_tauri);
-    spike.fx_hwnd = None;
+    spike.weather_layer_hwnd = None;
     spike.message = if let Some((x, y, w, h)) = work_area() {
         format!(
             "引擎壁纸窗口=工作区({x},{y},{w}x{h}) 置底。注意：普通窗口会挡住桌面图标；图片请用系统壁纸模式。"
@@ -917,14 +889,6 @@ pub fn detach_desktop(app: &AppHandle, _state: &State<'_, AppState>) {
         }
         let _ = win.hide();
     }
-    if let Some(win) = app.get_webview_window("fx") {
-        if let Some(hwnd) = hwnd_to_tauri(&win) {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-        }
-        let _ = win.hide();
-    }
 
     if let Some(state) = app.try_state::<AppState>() {
         let mut spike = state.spike.lock().unwrap();
@@ -932,7 +896,7 @@ pub fn detach_desktop(app: &AppHandle, _state: &State<'_, AppState>) {
         spike.parent_kind = "none".into();
         spike.message = "已卸载".into();
         spike.wallpaper_hwnd = None;
-        spike.fx_hwnd = None;
+        spike.weather_layer_hwnd = None;
         spike.system_wallpaper = false;
     }
 }
@@ -951,9 +915,6 @@ pub fn apply_image_as_system_wallpaper(
     let applied = set_system_wallpaper(path)?;
 
     if let Some(w) = app.get_webview_window("wallpaper") {
-        let _ = w.hide();
-    }
-    if let Some(w) = app.get_webview_window("fx") {
         let _ = w.hide();
     }
 
@@ -976,10 +937,6 @@ pub fn weather_layer_start(
     state: &State<'_, AppState>,
     res_key: &str,
 ) -> Result<String, String> {
-    // Hide WebView FX — on Windows it often paints an opaque white window.
-    if let Some(w) = _app.get_webview_window("fx") {
-        let _ = w.hide();
-    }
     state.rain.lock().unwrap().stop();
     state.compositor.lock().unwrap().stop();
 
@@ -1014,7 +971,7 @@ pub fn weather_layer_start(
 
     let mut spike = state.spike.lock().unwrap();
     spike.parent_kind = "layer:weather_native".into();
-    spike.fx_hwnd = rain.hwnd();
+    spike.weather_layer_hwnd = rain.hwnd();
     spike.message = format!("天气层=原生透明层（非 WebView） {msg}");
     Ok(spike.message.clone())
 }
@@ -1366,13 +1323,11 @@ pub fn weather_occluders_debug() -> String {
     out
 }
 
-pub fn weather_layer_stop(_app: &AppHandle, state: &State<'_, AppState>) -> Result<String, String> {    state.rain.lock().unwrap().stop();
+pub fn weather_layer_stop(_app: &AppHandle, state: &State<'_, AppState>) -> Result<String, String> {
+    state.rain.lock().unwrap().stop();
     state.compositor.lock().unwrap().stop();
-    if let Some(w) = _app.get_webview_window("fx") {
-        let _ = w.hide();
-    }
     let mut spike = state.spike.lock().unwrap();
-    spike.fx_hwnd = None;
+    spike.weather_layer_hwnd = None;
     spike.message = "天气层已关闭".into();
     Ok(spike.message.clone())
 }
