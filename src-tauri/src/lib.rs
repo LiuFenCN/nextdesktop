@@ -1715,6 +1715,12 @@ pub fn run() {
                 crate::blog(&format!("PANIC: {}", info));
             }));
             platform::cleanup_temp_wallpapers();
+            blog(&format!(
+                "startup: NexDesk {} ({}) root={}",
+                env!("CARGO_PKG_VERSION"),
+                if cfg!(debug_assertions) { "debug" } else { "release" },
+                paths::root().display()
+            ));
             // Dirty-exit repair: the marker is written now and deleted on
             // RunEvent::Exit. A leftover whose pid is gone means the last
             // process died without restoring the desktop — icons hidden,
@@ -1950,7 +1956,21 @@ fn selftest() {
     use std::fmt::Write as _;
     let log_path = std::env::temp_dir().join("nexdesk-selftest.log");
     let mut out = String::new();
-    let _ = writeln!(out, "==== NexDesk selftest {} ====", chrono::Local::now());
+    // Every support report starts with these three: which build, which data
+    // root, which profile. "My config never saved" was always a wrong-root
+    // problem, and the exe has no console to ask.
+    let _ = writeln!(
+        out,
+        "==== NexDesk {} selftest, {} ====",
+        env!("CARGO_PKG_VERSION"),
+        chrono::Local::now()
+    );
+    let _ = writeln!(
+        out,
+        "profile={} data_root={}",
+        if cfg!(debug_assertions) { "debug" } else { "release" },
+        paths::root().display()
+    );
     let _ = writeln!(
         out,
         "desktop icons toggle available: {}",

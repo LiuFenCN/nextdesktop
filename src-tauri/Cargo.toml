@@ -31,3 +31,15 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+# Tauri's recommended shipping profile: one codegen unit + fat LTO + stripped
+# symbols cut the single-exe build roughly in half, which also shortens the
+# cold-start of a process that runs at logon. Unwind stays on so the
+# `std::panic::set_hook` in lib.rs keeps writing the crash line to the log
+# before the process unwinds.
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"
