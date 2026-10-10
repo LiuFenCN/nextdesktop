@@ -1272,16 +1272,15 @@ export default function App() {
                   value={taskbarMode}
                   onChange={(e) => void changeTaskbar(e.target.value)}
                 >
-                  <option value="off">默认</option>
-                  <option value="alpha:150">半透明 60%(图标保留)</option>
-                  <option value="alpha:90">较透 35%(图标保留)</option>
-                  <option value="hidden">全透明(壁纸穿透,无图标)</option>
-                  <option value="blur">模糊(壁纸穿透,无图标)</option>
+                  <option value="off">默认(系统外观)</option>
+                  <option value="key">全透明(图标不变淡)</option>
+                  <option value="keyblur">毛玻璃(图标不变淡)</option>
+                  <option value="hidden">整条隐形(图标一起消失)</option>
                 </select>
               </label>
               <span className="hint" style={{ alignSelf: "center", maxWidth: 430 }}>
-                Win11 任务栏视觉走 DirectComposition,程序侧只做到半透明;图标保留的
-                清晰透明请配合 TranslucentTB。
+                前两项只把任务栏那条底色抠掉,图标/时钟/托盘按原样画,所以不会跟着变淡。
+                毛玻璃靠系统的模糊背景,部分 Win11 版本会拒绝,拒绝了就自动退回全透明。
               </span>
             </div>
             {lastWeather && (

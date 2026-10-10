@@ -5,6 +5,8 @@
 //! the wallpaper surface is a normal top-level kept at the bottom of the Z-order
 //! and images go to the OS through SystemParametersInfoW.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 use crate::AppState;
@@ -347,69 +349,89 @@ fn xaml_background_color(xaml: HWND) -> Option<u32> {
     }
 }
 
-/// Color-key transparency: clip the taskbar background color out of the XAML
-/// layer while icon pixels (different colors) survive. Experimental.
-pub fn taskbar_colorkey_set(on: bool) -> Result<String, String> {
-    let Some(xaml) = (|| {
-        let class = wide("Shell_TrayWnd");
-        let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-        if tray == 0 {
-            return None;
+/// The colour-key currently live on the taskbar's XAML layer, or `NO_KEY`.
+/// Cached because reading the background needs a `PrintWindow` capture and the
+/// re-apply loop runs 5×/s. Re-sampling while a key is live is also actively
+/// unsafe: the capture can read back keyed pixels instead of the real
+/// background, and keying *that* colour would blank the icons.
+const NO_KEY: u32 = u32::MAX;
+static TASKBAR_KEY: AtomicU32 = AtomicU32::new(NO_KEY);
+
+/// The Win11 XAML taskbar surface (`DesktopWindowContentBridge` inside
+/// `Shell_TrayWnd`): the window that actually paints the strip *and* the icons.
+fn taskbar_xaml() -> Option<HWND> {
+    let class = wide("Shell_TrayWnd");
+    let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
+    if tray == 0 {
+        return None;
+    }
+    let mut found: Option<HWND> = None;
+    unsafe {
+        let _ = EnumChildWindows(
+            tray,
+            Some(enum_xaml_child),
+            &mut found as *mut Option<HWND> as LPARAM,
+        );
+    }
+    found
+}
+
+/// Colour-key the strip's own background out of the XAML layer: pixels that
+/// match the sampled background colour go fully transparent, every other pixel
+/// — icons, clock, tray glyphs — keeps its original strength. On Win11 this is
+/// the only in-process trick that leaves the icons untouched: whole-window
+/// layered alpha dimmed them together with the background, and clipping the XAML
+/// layer removed them along with it.
+fn taskbar_key_enable(resample: bool) -> Result<String, String> {
+    let xaml = taskbar_xaml().ok_or("未找到 Win11 XAML 任务栏层(DesktopWindowContentBridge)")?;
+    let cached = TASKBAR_KEY.load(Ordering::Relaxed);
+    let key = if resample || cached == NO_KEY {
+        match xaml_background_color(xaml) {
+            Some(c) => c,
+            None => return Err("任务栏背景取色失败 — 未改动任务栏样式".into()),
         }
-        let mut found: Option<HWND> = None;
-        unsafe {
-            let _ = EnumChildWindows(
-                tray,
-                Some(enum_xaml_child),
-                &mut found as *mut Option<HWND> as LPARAM,
-            );
-        }
-        found
-    })() else {
-        return Err("未找到 Win11 XAML 任务栏层".into());
+    } else {
+        cached
     };
+    extern "system" {
+        fn SetLayeredWindowAttributes(
+            hwnd: HWND,
+            cr_key: u32,
+            b_alpha: u8,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const LWA_COLORKEY: u32 = 1;
     unsafe {
         let ex = GetWindowLongPtrW(xaml, GWL_EXSTYLE);
-        extern "system" {
-            fn SetLayeredWindowAttributes(
-                hwnd: HWND,
-                cr_key: u32,
-                b_alpha: u8,
-                dw_flags: u32,
-            ) -> i32;
+        // A `WS_EX_LAYERED` window with no layered attributes yet renders
+        // nothing, so the two calls are only safe as a pair — if the attributes
+        // fail, the style bit goes back or the taskbar vanishes.
+        SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        if GetWindowLongPtrW(xaml, GWL_EXSTYLE) & WS_EX_LAYERED == 0 {
+            return Err("任务栏样式被外壳拒绝，无法加 WS_EX_LAYERED — 未做任何改动".into());
         }
-        const LWA_COLORKEY: u32 = 1;
-        if on {
-            // Sample before touching anything: PrintWindow does not need the
-            // layered bit, and a failed colour read must leave the taskbar
-            // exactly as it was.
-            let Some(key) = xaml_background_color(xaml) else {
-                return Err("任务栏背景取色失败 — 未改动任务栏样式".into());
-            };
-            // A window that is `WS_EX_LAYERED` but has no layered attributes yet
-            // renders nothing, so the two calls are only safe as a pair — if the
-            // attributes fail, the style bit goes back or the taskbar vanishes.
-            SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-            if GetWindowLongPtrW(xaml, GWL_EXSTYLE) & WS_EX_LAYERED == 0 {
-                return Err("任务栏样式被外壳拒绝，无法加 WS_EX_LAYERED — 未做任何改动".into());
-            }
-            if SetLayeredWindowAttributes(xaml, key, 0, LWA_COLORKEY) == 0 {
-                SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex);
-                return Err(format!(
-                    "色键设置失败(key=0x{key:06X})，已还原原来的任务栏样式"
-                ));
-            }
-            Ok(format!(
-                "色键透明已应用(背景色 0x{key:06X} 已抠出;图标应保留)"
-            ))
-        } else {
-            SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
-            if GetWindowLongPtrW(xaml, GWL_EXSTYLE) & WS_EX_LAYERED != 0 {
-                return Err("WS_EX_LAYERED 没能从任务栏移除 — 色键可能仍在生效".into());
-            }
-            Ok("色键透明已关闭".into())
+        if SetLayeredWindowAttributes(xaml, key, 0, LWA_COLORKEY) == 0 {
+            SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex);
+            return Err(format!(
+                "色键设置失败(key=0x{key:06X})，已还原原来的任务栏样式"
+            ));
         }
     }
+    TASKBAR_KEY.store(key, Ordering::Relaxed);
+    Ok(format!("背景色 0x{key:06X} 已抠出"))
+}
+
+fn taskbar_key_disable() {
+    if let Some(xaml) = taskbar_xaml() {
+        unsafe {
+            let ex = GetWindowLongPtrW(xaml, GWL_EXSTYLE);
+            if ex & WS_EX_LAYERED != 0 {
+                SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+            }
+        }
+    }
+    TASKBAR_KEY.store(NO_KEY, Ordering::Relaxed);
 }
 
 /// Toggle the Windows taskbar auto-hide (ABM_SETAUTOHIDEBAR). Best-effort:
@@ -508,8 +530,9 @@ fn resolve_wca() -> Option<SetWCA> {
     Some(unsafe { std::mem::transmute(addr) })
 }
 
-/// Apply the wanted accent to the taskbar. Returns false when the call is
-/// rejected (some builds refuse TRANSPARENTGRADIENT — try blur/acrylic).
+/// Apply the wanted accent to the taskbar container. Returns false when the
+/// call is rejected; a refusal only falls back to another state that would
+/// still deliver what the caller promised.
 /// Idempotent: repeating the SAME state does not flicker.
 fn apply_taskbar(tray: HWND, set_wca: SetWCA, mode: &str) -> bool {
     let state = match mode {
@@ -537,19 +560,29 @@ fn apply_taskbar(tray: HWND, set_wca: SetWCA, mode: &str) -> bool {
     if apply(state) != 0 {
         return true;
     }
-    if state == ACCENT_ENABLE_TRANSPARENTGRADIENT {
-        return apply(ACCENT_ENABLE_BLURBEHIND) != 0 || apply(ACCENT_ENABLE_ACRYLICBLURBEHIND) != 0;
+    if state == ACCENT_DISABLED {
+        return false;
     }
-    false
+    // Builds differ in which states they honour, so a refusal tries an
+    // alternative — but only an honest one. Falling back from blur to a plain
+    // transparent gradient would let the caller claim 毛玻璃 while showing none;
+    // acrylic and blur are at least the same "frosted" family.
+    let alts: &[u32] = match state {
+        ACCENT_ENABLE_BLURBEHIND => &[ACCENT_ENABLE_ACRYLICBLURBEHIND],
+        ACCENT_ENABLE_ACRYLICBLURBEHIND => &[ACCENT_ENABLE_BLURBEHIND],
+        ACCENT_ENABLE_TRANSPARENTGRADIENT => &[
+            ACCENT_ENABLE_BLURBEHIND,
+            ACCENT_ENABLE_ACRYLICBLURBEHIND,
+        ],
+        _ => &[],
+    };
+    alts.iter().any(|alt| apply(*alt) != 0)
 }
 
-/// Keep re-applying the accent: Win11's taskbar rebuilds itself and resets
-/// composition attributes every few seconds — a one-shot call is silently
-/// reverted, which is exactly why "it never looked transparent".
-/// Apply (or clear) whole-window layered alpha on the taskbar — the only
-/// in-process way to get "icons kept, background see-through" on Win11
-/// without explorer injection.
-fn taskbar_apply_alpha(tray: HWND, alpha: u8, enable: bool) -> bool {
+/// Undo a whole-window layered alpha left on `Shell_TrayWnd` by the old
+/// `alpha:` modes. Those dimmed the icons together with the background, which is
+/// exactly what the user rejected, so nothing sets them any more.
+fn taskbar_alpha_disable(tray: HWND) {
     extern "system" {
         fn SetLayeredWindowAttributes(
             hwnd: HWND,
@@ -561,19 +594,17 @@ fn taskbar_apply_alpha(tray: HWND, alpha: u8, enable: bool) -> bool {
     const LWA_ALPHA: u32 = 2;
     unsafe {
         let ex = GetWindowLongPtrW(tray, GWL_EXSTYLE);
-        let new_ex = if enable {
-            ex | WS_EX_LAYERED
-        } else {
-            ex & !WS_EX_LAYERED
-        };
-        if new_ex != ex {
-            SetWindowLongPtrW(tray, GWL_EXSTYLE, new_ex);
+        if ex & WS_EX_LAYERED == 0 {
+            return;
         }
-        let a = if enable { alpha } else { 255 };
-        SetLayeredWindowAttributes(tray, 0, a, LWA_ALPHA) != 0
+        let _ = SetLayeredWindowAttributes(tray, 0, 255, LWA_ALPHA);
+        SetWindowLongPtrW(tray, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
     }
 }
 
+/// Win11 rebuilds the taskbar every few seconds and resets its composition
+/// attributes, so a one-shot call is silently reverted — which is exactly why
+/// "it never looked transparent". This loop re-asserts whatever mode is current.
 fn taskbar_reapply_loop() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -589,25 +620,20 @@ fn taskbar_reapply_loop() {
         if tray == 0 {
             continue;
         }
-        if mode == "hidden" || mode == "clear" {
+        if mode == "hidden" {
             let _ = taskbar_xaml_set_visible(false);
-            let _ = set_plain_accent("clear");
-            continue;
-        }
-        if let Some(rest) = mode.strip_prefix("alpha:") {
-            let alpha: u8 = rest.parse().unwrap_or(150);
-            let class = wide("Shell_TrayWnd");
-            let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-            if tray != 0 {
-                taskbar_apply_alpha(tray, alpha, true);
+            if let Some(set_wca) = resolve_wca() {
+                let _ = apply_taskbar(tray, set_wca, "clear");
             }
             continue;
         }
-        if mode == "blur" || mode == "acrylic" {
-            let _ = taskbar_xaml_set_visible(false);
-        }
-        if let Some(set_wca) = resolve_wca() {
-            let _ = apply_taskbar(tray, set_wca, &mode);
+        // "key" and "keyblur" leave the XAML layer visible so the icons keep
+        // painting at full strength; only the background colour is keyed out.
+        let Some(set_wca) = resolve_wca() else { continue };
+        if mode == "key" || mode == "keyblur" {
+            let _ = taskbar_xaml_set_visible(true);
+            let _ = taskbar_key_enable(false);
+            let _ = apply_taskbar(tray, set_wca, if mode == "keyblur" { "blur" } else { "off" });
         }
     }
 }
@@ -655,125 +681,100 @@ pub fn taskbar_xaml_set_visible(visible: bool) -> bool {
     true
 }
 
-/// Plain accent (no flags experiments): transparent gradient on the tray.
-fn set_plain_accent(mode: &str) -> bool {
-    let Some(set_wca) = resolve_wca() else {
-        return false;
-    };
+/// The taskbar container window.
+fn taskbar_tray() -> Option<HWND> {
     let class = wide("Shell_TrayWnd");
     let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-    if tray == 0 {
-        return false;
-    }
-    apply_taskbar(tray, set_wca, mode)
+    (tray != 0).then_some(tray)
 }
 
-/// `mode`: "clear"/"hidden" (wallpaper through), "blur", "acrylic", "off".
-/// Win11 fact (user-verified): everything visible requires the XAML layer
-/// (DesktopWindowContentBridge) clipped away — the tray container itself is
-/// transparent. TRANSPARENTGRADIENT alone does nothing on Win11.
+fn start_taskbar_thread() {
+    TASKBAR_THREAD.call_once(|| {
+        std::thread::Builder::new()
+            .name("nexdesk-taskbar".into())
+            .spawn(taskbar_reapply_loop)
+            .ok();
+    });
+}
+
+fn set_taskbar_mode(mode: &str) -> Result<(), String> {
+    let mut g = TASKBAR_MODE.lock().map_err(|_| "任务栏状态锁不可用".to_string())?;
+    *g = Some(mode.to_string());
+    Ok(())
+}
+
+/// `mode`: "off" | "key" | "keyblur" | "hidden".
+///
+/// Win11 paints the strip — background *and* icons — inside the XAML
+/// `DesktopWindowContentBridge` layer, and accent policies set on the container
+/// are largely ignored there. So the only two outcomes we can reach in-process
+/// without injecting into explorer are:
+/// - `key` / `keyblur`: colour-key just that layer's background. The icon pixels
+///   are a different colour and keep their original strength. `keyblur` also
+///   asks the container for a blurred backdrop, which some builds honour and
+///   some refuse — when refused it degrades to `key`, still icons + transparent.
+/// - `hidden`: clip the whole layer. That gives the cleanest wallpaper-through
+///   strip and takes the icons with it, so the label has to say so.
+///
+/// Legacy names stay accepted because they are already in users' configs:
+/// "clear"/"colorkey" → `key`, "blur"/"acrylic" → `keyblur`, `alpha:NNN` → `off`
+/// (whole-window layered alpha dimmed the icons along with the background, which
+/// is exactly what was complained about).
+fn normalize_mode(mode: &str) -> Result<&str, String> {
+    match mode {
+        "clear" | "colorkey" => Ok("key"),
+        "blur" | "acrylic" => Ok("keyblur"),
+        "off" | "key" | "keyblur" | "hidden" => Ok(mode),
+        other if other.starts_with("alpha:") => Ok("off"),
+        other => Err(format!("未知任务栏模式: {other}")),
+    }
+}
+
 pub fn taskbar_accent_set(mode: &str) -> Result<String, String> {
-    // Color-key: clip the XAML layer's background color — icons survive.
-    if mode == "colorkey" {
-        let msg = taskbar_colorkey_set(true)?;
-        {
-            let mut g = TASKBAR_MODE
-                .lock()
-                .map_err(|_| "任务栏状态锁不可用".to_string())?;
-            *g = Some("colorkey".into());
+    let mode = normalize_mode(mode)?;
+    let tray = taskbar_tray().ok_or("未找到任务栏窗口")?;
+    start_taskbar_thread();
+
+    if mode == "off" {
+        let _ = taskbar_xaml_set_visible(true);
+        taskbar_key_disable();
+        taskbar_alpha_disable(tray);
+        if let Some(set_wca) = resolve_wca() {
+            let _ = apply_taskbar(tray, set_wca, "off");
         }
-        start_taskbar_thread();
-        return Ok(msg);
+        set_taskbar_mode("off")?;
+        return Ok("任务栏已恢复默认".into());
     }
-    // Whole-window layered alpha — icons and tray stay, wallpaper shows
-    // through. Mode format: "alpha:NNN" (NNN = 0..255).
-    if let Some(rest) = mode.strip_prefix("alpha:") {
-        let alpha: u8 = rest.parse().map_err(|_| format!("非法透明度: {rest}"))?;
-        {
-            let mut g = TASKBAR_MODE
-                .lock()
-                .map_err(|_| "任务栏状态锁不可用".to_string())?;
-            *g = Some(mode.to_string());
-        }
-        start_taskbar_thread();
-        let class = wide("Shell_TrayWnd");
-        let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-        if tray == 0 {
-            return Err("未找到任务栏窗口".into());
-        }
-        let ok = taskbar_apply_alpha(tray, alpha, true);
-        return Ok(if ok {
-            format!("任务栏已半透明({}/255,图标保留)", alpha)
-        } else {
-            "已设置(系统暂未接受,后台持续重试中)".into()
-        });
-    }
-    let effective = match mode {
-        "clear" => "hidden", // Win11 has no plain-transparent state
-        other => other,
-    };
-    if effective == "hidden" {
+
+    if mode == "hidden" {
         if !taskbar_xaml_set_visible(false) {
             return Err("未找到 Win11 XAML 任务栏层(DesktopWindowContentBridge)".into());
         }
-        let _ = set_plain_accent("clear");
-        {
-            let mut g = TASKBAR_MODE
-                .lock()
-                .map_err(|_| "任务栏状态锁不可用".to_string())?;
-            *g = Some("hidden".into());
+        taskbar_key_disable();
+        if let Some(set_wca) = resolve_wca() {
+            let _ = apply_taskbar(tray, set_wca, "clear");
         }
-        start_taskbar_thread();
-        return Ok(match mode {
-            "clear" => "任务栏已全透明(壁纸穿透)".into(),
-            _ => "任务栏已隐形(壁纸穿透;选「默认」恢复)".into(),
-        });
+        set_taskbar_mode("hidden")?;
+        return Ok("任务栏已整条隐形（图标会一起消失；选「默认」恢复）".into());
     }
-    if mode == "blur" || mode == "acrylic" {
-        // Blur/acrylic are only visible when the XAML layer is clipped.
-        let _ = taskbar_xaml_set_visible(false);
-    }
-    if mode == "off" {
-        let _ = taskbar_xaml_set_visible(true);
-        let _ = taskbar_colorkey_set(false);
-        // Undo layered alpha if a previous mode set it.
-        let class = wide("Shell_TrayWnd");
-        let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-        if tray != 0 {
-            taskbar_apply_alpha(tray, 255, false);
-        }
-    }
-    if mode != "off" && resolve_wca().is_none() {
-        return Err("系统不支持 SetWindowCompositionAttribute".into());
-    }
-    {
-        let mut g = TASKBAR_MODE
-            .lock()
-            .map_err(|_| "任务栏状态锁不可用".to_string())?;
-        *g = Some(mode.to_string());
-    }
-    fn start_taskbar_thread() {
-        TASKBAR_THREAD.call_once(|| {
-            std::thread::Builder::new()
-                .name("nexdesk-taskbar".into())
-                .spawn(taskbar_reapply_loop)
-                .ok();
-        });
-    }
-    // Immediate feedback; the loop keeps it alive afterwards.
-    let class = wide("Shell_TrayWnd");
-    let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-    let ok = if tray != 0 {
-        resolve_wca().map(|set_wca| apply_taskbar(tray, set_wca, mode)).unwrap_or(false)
-    } else {
-        false
+
+    // key / keyblur. Drop any live key before re-reading the background: a
+    // capture of an already-keyed strip can report the keyed colour, and keying
+    // that would blank the icons instead of the background.
+    taskbar_key_disable();
+    let sampled = taskbar_key_enable(true)?;
+    let _ = taskbar_xaml_set_visible(true);
+    taskbar_alpha_disable(tray);
+    let blur_wanted = mode == "keyblur";
+    let blur_ok = match resolve_wca() {
+        Some(set_wca) => apply_taskbar(tray, set_wca, if blur_wanted { "blur" } else { "off" }),
+        None => !blur_wanted,
     };
-    Ok(match mode {
-        "clear" if ok => "任务栏已全透明(后台持续保持)".into(),
-        "blur" if ok => "任务栏已模糊(后台持续保持)".into(),
-        "acrylic" if ok => "任务栏已亚克力(后台持续保持)".into(),
-        "off" => "任务栏已恢复默认".into(),
-        _ => "已设置(系统暂未接受,后台持续重试中)".into(),
+    set_taskbar_mode(mode)?;
+    Ok(match (blur_wanted, blur_ok) {
+        (false, _) => format!("任务栏全透明，图标不受影响（{sampled}）"),
+        (true, true) => format!("任务栏毛玻璃，图标不受影响（{sampled}）"),
+        (true, false) => format!("系统不接受模糊背景，已退成全透明（{sampled}）"),
     })
 }
 
@@ -1527,4 +1528,29 @@ pub fn show_engine_wallpaper(app: &AppHandle, state: &State<'_, AppState>) -> Re
     }
     state.compositor.lock().unwrap().stop();
     show_surface_windows(app, state)
+}
+
+#[cfg(test)]
+mod taskbar_mode_tests {
+    use super::normalize_mode;
+
+    #[test]
+    fn legacy_modes_map_to_the_icon_safe_ones() {
+        // These names are already written into users' configs, so they must keep
+        // resolving instead of erroring out on the next start.
+        for (old, new) in [
+            ("clear", "key"),
+            ("colorkey", "key"),
+            ("blur", "keyblur"),
+            ("acrylic", "keyblur"),
+            ("alpha:150", "off"),
+            ("alpha:90", "off"),
+        ] {
+            assert_eq!(normalize_mode(old).as_deref(), Ok(new), "{old}");
+        }
+        for same in ["off", "key", "keyblur", "hidden"] {
+            assert_eq!(normalize_mode(same).as_deref(), Ok(same), "{same}");
+        }
+        assert!(normalize_mode("plugin-window").is_err());
+    }
 }

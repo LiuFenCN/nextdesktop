@@ -1,5 +1,62 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 任务栏透明重做：背景抠掉，图标不许跟着变淡
+
+用户的原话是"我只需要任务栏全透明和模糊，但是不能影响任务栏图标的透明度啊"。翻代码确认
+这不是参数没调好，而是**原来给的四个档里没有一个是图标安全的**，机制上就做不到：
+
+- `alpha:150` / `alpha:90` 走 `SetLayeredWindowAttributes(Shell_TrayWnd, …, LWA_ALPHA)`。
+  这是对**整个窗口**取 alpha，而 Win11 的图标、时钟、托盘全都画在这条窗口里 —— 背景变淡
+  多少，图标就跟着变淡多少。名字叫"图标保留"，实际是"图标一起半透明"。
+- `hidden`（当时前端标签写的是"全透明(壁纸穿透,无图标)"）走
+  `SetWindowRgn(DesktopWindowContentBridge, 空区域)`。整条 XAML 层被裁掉，壁纸确实透出来，
+  但图标就在这层里，一起没了。
+- `blur` / `acrylic` 在设 accent 之前**先调用了 `taskbar_xaml_set_visible(false)`**
+  （注释写的是"Blur/acrylic are only visible when the XAML layer is clipped"）。
+  也就是说"模糊"这一档被实现成"必须先没图标"，从入口上就堵死了。
+
+根因：Win11 把整条任务栏（背景 **和** 图标）都画在 `Shell_TrayWnd` 的子层
+`Windows.UI.Composition.DesktopWindowContentBridge` 里，视觉走 DirectComposition，设在容器上的
+accent policy 在那个层上基本被忽略。不往 explorer 注入 DLL 的前提下，进程内唯一能"只动背景、
+不动图标"的办法是 **`LWA_COLORKEY`**：把那条底色自己抠成透明，其余像素（图标是别的颜色）
+按原样原强度绘制。所以最终只留两个用户要的档，都建立在色键上。
+
+实现要点（都是踩过的坑，记下来免得回退）：
+
+- `taskbar_key_enable(resample)`：先用 `PrintWindow` 从 XAML 层统计出占比最高的颜色当 key，
+  再 `SetLayeredWindowAttributes(xaml, key, 0, LWA_COLORKEY)`。key **缓存**在
+  `TASKBAR_KEY`（`NO_KEY` 表示没生效）：后台重应用循环 5 次/秒，每秒 PrintWindow 取色一次太贵；
+  更要命的是**在已经 keyed 的条上重新取色，抓回来的可能就是被抠掉的那个颜色**，再拿它当 key
+  就把图标抠没了。所以循环里只传 `false`（用缓存），只有用户显式切档时先 `taskbar_key_disable()`
+  把旧 key 摘掉、再传 `true` 重采。
+- `WS_EX_LAYERED` 和 `SetLayeredWindowAttributes` 必须当成一对：只加扩展样式而不设属性，
+  窗口会整个不画，任务栏直接消失。所以设属性失败时要立刻把样式位回滚，成功才写缓存。
+- `keyblur` = 色键 + 容器上的 `ACCENT_ENABLE_BLURBEHIND`。部分 build 会拒绝这条 accent，
+  拒绝了就退回 `key`（依然是"图标完好 + 背景透明"），并且返回文案会明说"系统不接受模糊背景，
+  已退成全透明"，不假装成功。
+- `apply_taskbar` 的失败退回改成**只退到同类**：`blur` 被拒只试 `acrylic`，反之亦然；
+  `transparent gradient` 被拒才去试这两种模糊。原来那条链会把"模糊"退成纯透明渐变，
+  却照样返回"任务栏已模糊"——那是骗人。另外当目标状态本来就是 `ACCENT_DISABLED` 时直接返回
+  false，不再拿"关掉"去走模糊的退路。
+- 老的 `alpha:` 档从 UI 撤了，但**模式名继续接受**：`clear`/`colorkey` → `key`，
+  `blur`/`acrylic` → `keyblur`，`alpha:NNN` → `off`（等于把那条整窗压暗的样式卸掉，正是用户抱怨的
+  东西），未知名字报错而不是静默。必须兼容是因为启动时 `lib.rs` 会把配置里存的
+  `taskbar_accent` 原样回放一次，旧配置文件里写的就是这些名字。
+- `hidden` 没删（旧配置里可能有），但标签改成实话："整条隐形(图标一起消失)"。
+- 顺带删掉 `taskbar_apply_alpha`、`set_plain_accent` 和 `taskbar_colorkey_set`（前者是唯一还会
+  压暗图标的路径，后两者被新的 `taskbar_key_*` 取代）；`taskbar_alpha_disable(tray)` 留着，
+  专门用来把上一次会话遗留的整窗 alpha 复原。
+
+前端 `App.tsx` 的下拉换成 默认 / 全透明(图标不变淡) / 毛玻璃(图标不变淡) / 整条隐形，
+提示文案不再让用户"配合 TranslucentTB"，而是说明白：抠的是底色，模糊被系统拒绝时会退回全透明。
+
+验证：`scripts/check.cmd` 全绿、0 警告；`cargo test` **23/23**（新增
+`taskbar_mode_tests::legacy_modes_map_to_the_icon_safe_ones`，把六条 legacy 映射 + 四条原样 +
+未知名字报错全钉住）；`scripts/build.cmd` 重新编过并暂存 `NexDesk.exe`。
+**真机判据**：切"全透明"后任务栏图标的边缘仍然是原来的实心强度、壁纸从条底透出来；切"毛玻璃"
+如果这台机拒绝模糊，面板要显示"已退成全透明"而不是静默；重启后旧配置里的 `alpha:*` 不再把图标
+压暗。后台 200ms 的重应用循环照旧（它仍是已记录的待清理项）。
+
 ## 2026-10-11 · 删掉 "fx" 窗口的一切死引用：读代码的人不再被注释骗
 
 `fx` 这个 WebView 窗口早就被原生 rain overlay 取代了，全仓只有
