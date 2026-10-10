@@ -1128,8 +1128,7 @@ async fn wallpaper_apply_baked(
     if !current.is_empty() {
         let _ = desktop_zones::capture_snapshot(&current);
     }
-    let dir = std::env::temp_dir();
-    let path = dir.join(format!("nexdesk_wallpaper_zones_{}.png", chrono::Utc::now().timestamp_millis()));
+    let path = desktop_zones::temp_bake_path();
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     let path_str = path.to_string_lossy().to_string();
     let app2 = app.clone();
@@ -1153,6 +1152,14 @@ async fn wallpaper_apply_baked(
     .await
     .map_err(|e| format!("应用合成壁纸失败: {e}"))??;
     let _ = desktop_zones::set_applied(true);
+    // This bake is the newest file, so it survives; only older ones go.
+    let cleaned = desktop_zones::gc_temp_bakes(3);
+    if !cleaned.is_empty() {
+        blog(&format!(
+            "zones: removed {} superseded bake(s) from temp dir",
+            cleaned.len()
+        ));
+    }
     let payload = serde_json::json!({
         "ok": true,
         "path": path.to_string_lossy(),
