@@ -1,5 +1,27 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · CSP 从来没放行 asset origin，图标和预览图集体消失
+
+真机反馈"盒子里的图标看不到""壁纸预览完全看不到""分区画布空白"三个症状，根因是**同一个**：
+全项目的图片/视频都走 `convertFileSrc(path)`，Windows 上它产出的不是 `asset://localhost/…`
+而是 `http://asset.localhost/…`（scheme 是 `http`，authority 才是 `asset.localhost`）。
+旧 CSP 里 `default-src`/`connect-src` 放行的是 `asset://localhost` —— 一个**永远匹配不上**的
+origin；`img-src` 更是完全没有 asset。每张图都被 WebView2 拦成网络错误，落到 `onError` 之后
+就是"空白 + 图标消失"，且**没有任何可见报错**，所以只能从"三处同时坏"反推。
+
+改法：把 `asset: http://asset.localhost` 同时加进 `img-src`、`media-src`、`default-src`、
+`connect-src`。两个容易漏的点：
+
+1. `media-src` 原本**不存在**，会回退到 `default-src`，而 `default-src` 里那个
+   `asset://localhost` 匹配不到真实 URL，所以视频预览同样被拦 —— 补 `default-src` 只是兜底，
+   `media-src` 要单独写全（视频还要留 `http: https:`，网络壁纸是真的走 URL 的）。
+2. `assetProtocol.scope` 是 `["**"]`，也就是**授权一直是通的**，坏的可控性只出在 CSP 这一层；
+   不要看到 scope 就以为没问题。
+
+同批把 `script-src 'self'` 保留（不放开 inline script），只放 style 的 `unsafe-inline`
+—— 各 html 入口的内联底色样式需要它。验证：`scripts/check.cmd` 全绿；**必须真机看**，
+判据是盒子图标、序列缩略图、视频预览同时出现，且控制台不再报 CSP violation。
+
 ## 2026-10-11 · 引擎壁纸窗把用户的桌面盖成了黑底
 
 真机截图：启动后整个桌面是纯黑的，盒子还在，壁纸没了。而代码自己的注释写着

@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' asset://localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' asset://localhost; font-src 'self' data:; frame-src 'self' blob:;",
+      "csp": "default-src 'self' asset: http://asset.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; media-src 'self' asset: http://asset.localhost blob: http: https:; connect-src 'self' asset: http://asset.localhost; font-src 'self' data:; frame-src 'self' blob:;",
       "assetProtocol": {
         "enable": true,
         "scope": {
