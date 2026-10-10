@@ -98,6 +98,21 @@ extern "system" {
 
 #[link(name = "advapi32")]
 extern "system" {
+    pub fn RegOpenKeyExW(
+        hkey: isize,
+        sub_key: *const u16,
+        options: u32,
+        sam_desired: u32,
+        result: *mut isize,
+    ) -> i32;
+    pub fn RegQueryValueExW(
+        hkey: isize,
+        value_name: *const u16,
+        reserved: *mut u32,
+        reg_type: *mut u32,
+        data: *mut u8,
+        data_len: *mut u32,
+    ) -> i32;
     pub fn RegSetValueExW(
         hkey: isize,
         sub_key: *const u16,
@@ -106,4 +121,5 @@ extern "system" {
         data: *const u8,
         data_len: u32,
     ) -> i32;
+    pub fn RegCloseKey(hkey: isize) -> i32;
 }

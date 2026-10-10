@@ -1789,17 +1789,7 @@ fn set_wallpaper_style_fill_cached() {
 pub fn set_wallpaper_style_registry(style: &str, tile: &str) {
     #[cfg(windows)]
     {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn RegOpenKeyExW(
-                hkey: isize,
-                lp_sub_key: *const u16,
-                ul_options: u32,
-                sam_desired: u32,
-                phk_result: *mut isize,
-            ) -> i32;
-            fn RegCloseKey(hkey: isize) -> i32;
-        }
+        use crate::win32::{RegCloseKey, RegOpenKeyExW};
         const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
         const KEY_SET_VALUE: u32 = 0x0002;
         const REG_SZ: u32 = 1;
