@@ -1,5 +1,26 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 色键任务栏：失败路径会把任务栏弄丢
+
+`taskbar_colorkey_set(true)` 原来的顺序是：先 `SetWindowLongPtrW(ex | WS_EX_LAYERED)`，
+**再**去取背景色，取不到就 `return Err`。而一个带 `WS_EX_LAYERED`、却还没调过
+`SetLayeredWindowAttributes` 的窗口是**什么都不画**的 —— 于是"取色失败"这条错误路径
+的真实后果是任务栏整条消失，而且函数返回的是 Err，看起来像"什么都没改"。
+`SetLayeredWindowAttributes` 自己失败时同样留着那位子不回滚。
+
+现在：
+- 先 `PrintWindow` 取色（这一步不需要 layered 位），失败就直接返回，任务栏一点没动；
+- 加 `WS_EX_LAYERED` 后**读回校验**，被外壳拒绝就报错（`SetWindowLongPtrW` 的返回值
+  判不出失败 —— 0 可能只是原来的旧值，只能回读）；
+- `SetLayeredWindowAttributes` 失败就把 ex 位还原回原值，错误文案改成"已还原原来的样式"；
+- 关闭分支同样回读校验，色键位没摘掉时报错，而不是照旧返回"已关闭"。
+
+同一类的 `taskbar_apply_alpha`(半透明档) 没有改：它失败时 200ms 的重应用循环会持续补，
+而且上层文案本来就写着"系统暂未接受，后台持续重试中"，谎报的只有色键这一条。
+
+**只能真机验证**：色键是实验档，`--selftest` 不碰它（它会改活动任务栏）。要验的是
+切到色键 → 任务栏变透明且图标还在 → 切回默认能恢复；以及 XAML 层找不到时的报错。
+
 ## 2026-10-11 · 自定义整理规则把失败说成"跳过"
 
 `organize_by_rules` 只返回 `(moved, skipped)`，而 `skipped` 里混着三种完全不同的事：

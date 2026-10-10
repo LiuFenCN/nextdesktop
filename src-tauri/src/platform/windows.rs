@@ -507,30 +507,43 @@ pub fn taskbar_colorkey_set(on: bool) -> Result<String, String> {
     };
     unsafe {
         let ex = GetWindowLongPtrW(xaml, GWL_EXSTYLE);
+        extern "system" {
+            fn SetLayeredWindowAttributes(
+                hwnd: HWND,
+                cr_key: u32,
+                b_alpha: u8,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const LWA_COLORKEY: u32 = 1;
         if on {
-            let new_ex = ex | WS_EX_LAYERED;
-            SetWindowLongPtrW(xaml, GWL_EXSTYLE, new_ex);
+            // Sample before touching anything: PrintWindow does not need the
+            // layered bit, and a failed colour read must leave the taskbar
+            // exactly as it was.
             let Some(key) = xaml_background_color(xaml) else {
-                return Err("任务栏背景取色失败".into());
+                return Err("任务栏背景取色失败 — 未改动任务栏样式".into());
             };
-            const LWA_COLORKEY: u32 = 1;
-            extern "system" {
-                fn SetLayeredWindowAttributes(
-                    hwnd: HWND,
-                    cr_key: u32,
-                    b_alpha: u8,
-                    dw_flags: u32,
-                ) -> i32;
+            // A window that is `WS_EX_LAYERED` but has no layered attributes yet
+            // renders nothing, so the two calls are only safe as a pair — if the
+            // attributes fail, the style bit goes back or the taskbar vanishes.
+            SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+            if GetWindowLongPtrW(xaml, GWL_EXSTYLE) & WS_EX_LAYERED == 0 {
+                return Err("任务栏样式被外壳拒绝，无法加 WS_EX_LAYERED — 未做任何改动".into());
             }
-            let ok = SetLayeredWindowAttributes(xaml, key, 0, LWA_COLORKEY);
-            if ok == 0 {
-                return Err(format!("色键设置失败(key=0x{key:06X})"));
+            if SetLayeredWindowAttributes(xaml, key, 0, LWA_COLORKEY) == 0 {
+                SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex);
+                return Err(format!(
+                    "色键设置失败(key=0x{key:06X})，已还原原来的任务栏样式"
+                ));
             }
             Ok(format!(
                 "色键透明已应用(背景色 0x{key:06X} 已抠出;图标应保留)"
             ))
         } else {
             SetWindowLongPtrW(xaml, GWL_EXSTYLE, ex & !WS_EX_LAYERED);
+            if GetWindowLongPtrW(xaml, GWL_EXSTYLE) & WS_EX_LAYERED != 0 {
+                return Err("WS_EX_LAYERED 没能从任务栏移除 — 色键可能仍在生效".into());
+            }
             Ok("色键透明已关闭".into())
         }
     }
