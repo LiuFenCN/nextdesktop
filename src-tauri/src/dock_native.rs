@@ -177,6 +177,14 @@ fn drag_envelope() -> Rect {
     }
 }
 
+/// Clamp a dragged edge into `env` without ever calling `i32::clamp` with
+/// min > max — that panics, and this runs on the dock thread. It happens as
+/// soon as the envelope is smaller than the strip (a tiny or merged work area,
+/// the 800x600 fallback monitor), where `right - width` falls below `left`.
+fn clamp_into_env(desired: i32, min: i32, max_edge: i32, size: i32) -> i32 {
+    desired.clamp(min, (max_edge - size).max(min))
+}
+
 pub(crate) fn dock_scale(hwnd: isize) -> f32 {
     if hwnd != 0 {
         return crate::platform::monitors::from_hwnd(hwnd)
@@ -767,6 +775,11 @@ fn blend_icon_scaled(
     base_y: i32,
 ) {
     let out = out_px.max(1);
+    // An icon that failed to decode has zero pixels: `src_size - 1` would be -1
+    // and clamp(0, -1) panics (min > max) right on the dock's paint path.
+    if src_size < 1 || icon.len() < (src_size as usize) * (src_size as usize) * 4 {
+        return;
+    }
     let x0 = cx - out / 2;
     let y0 = base_y - out;
     for oy in 0..out {
@@ -1613,10 +1626,18 @@ unsafe extern "system" fn dock_wnd_proc(
                                         GetCursorPos(&mut my);
                                     }
                                     let env = drag_envelope();
-                                    let nx = (st.start_win_x + (x - st.start_mouse_x))
-                                        .clamp(env.left, env.right - sh.width);
-                                    let ny = (st.start_win_y + (my.y - st.start_mouse_y))
-                                        .clamp(env.top, env.bottom - sh.height);
+                                    let nx = clamp_into_env(
+                                        st.start_win_x + (x - st.start_mouse_x),
+                                        env.left,
+                                        env.right,
+                                        sh.width,
+                                    );
+                                    let ny = clamp_into_env(
+                                        st.start_win_y + (my.y - st.start_mouse_y),
+                                        env.top,
+                                        env.bottom,
+                                        sh.height,
+                                    );
                                     st.start_win_x = nx - (x - st.start_mouse_x);
                                     st.start_win_y = ny - (my.y - st.start_mouse_y);
                                     unsafe {
@@ -3578,7 +3599,7 @@ pub fn native_set_weather(temperature: String, condition: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{align_x, dock_preview, dock_rect_for, dpix, Rect, DOCK_H};
+    use super::{align_x, clamp_into_env, dock_preview, dock_rect_for, dpix, Rect, DOCK_H};
     use crate::dock::DockSettings;
     use crate::platform::monitors::Monitor;
 
@@ -3674,5 +3695,26 @@ mod tests {
         let mut weather = st.clone();
         weather.show_weather = true;
         assert!(dock_preview(&m, &weather, 3, 0).2 > base);
+    }
+
+    #[test]
+    fn drag_clamp_keeps_the_strip_inside_the_envelope() {
+        // Normal case: a 600px strip in a 1920-wide union stops at 1320.
+        assert_eq!(clamp_into_env(1500, 0, 1920, 600), 1320);
+        assert_eq!(clamp_into_env(-50, 0, 1920, 600), 0);
+        // Left-hand monitor: the envelope legitimately starts at -1920. A strip
+        // fully inside a screen that ends at x=0 must stop at -600, not -500.
+        assert_eq!(clamp_into_env(-2000, -1920, 0, 600), -1920);
+        assert_eq!(clamp_into_env(-500, -1920, 0, 600), -600);
+    }
+
+    #[test]
+    fn drag_clamp_survives_an_envelope_smaller_than_the_dock() {
+        // 800x600 fallback display with a strip wider than the work area:
+        // `right - width` is below `left`, and `i32::clamp` panics on min > max.
+        assert_eq!(clamp_into_env(500, 0, 400, 600), 0);
+        assert_eq!(clamp_into_env(-10, 0, 400, 600), 0);
+        // Same for the short axis — the dock never leaves the visible band.
+        assert_eq!(clamp_into_env(900, 900, 960, 100), 900);
     }
 }
