@@ -386,27 +386,58 @@ fn load_native_items() -> Vec<NativeItem> {
 
 /// First-seen sequence number per window — dock positions stay stable
 /// regardless of which window the user focuses (z-order would reshuffle).
-fn run_order_assign(hwnd: isize) -> u64 {
-    static NEXT: Mutex<u64> = Mutex::new(1);
-    static MAP: Mutex<Option<std::collections::HashMap<isize, u64>>> =
-        Mutex::new(None);
-    let mut next = NEXT.lock().unwrap();
-    let mut map_guard = MAP.lock().unwrap();
-    if map_guard.is_none() {
-        *map_guard = Some(std::collections::HashMap::new());
-    }
-    let map = map_guard.as_mut().unwrap();
-    *map.entry(hwnd).or_insert_with(|| {
+///
+/// Keyed by `(hwnd, exe)` rather than the handle alone: Windows recycles HWND
+/// values, so a bare-hwnd entry hands a closed window's slot to whatever lands
+/// on that handle next — the newcomer shows up in the middle of the row and
+/// never moves. Same handle + same exe is still "the app that was there",
+/// which is what a taskbar does when you reopen something.
+static RUN_ORDER_NEXT: Mutex<u64> = Mutex::new(1);
+static RUN_ORDER_MAP: std::sync::LazyLock<Mutex<std::collections::HashMap<(isize, String), u64>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn run_order_assign(hwnd: isize, exe: &str) -> u64 {
+    let mut map = RUN_ORDER_MAP.lock().unwrap();
+    let mut next = RUN_ORDER_NEXT.lock().unwrap();
+    *map.entry((hwnd, exe.to_string())).or_insert_with(|| {
         let v = *next;
         *next += 1;
         v
     })
 }
 
+/// Forget slots that are no longer owned by the window that took them. Without
+/// this the map grows for the whole session *and* a recycled handle keeps its
+/// dead owner's position. A handle that is still a live window but missing
+/// from this pass keeps its slot: that is a cloaked or suspended window coming
+/// back, and making it jump to the end of the row is user-visible churn.
+fn run_order_prune(alive: &std::collections::HashMap<isize, String>) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+    let mut map = RUN_ORDER_MAP.lock().unwrap();
+    map.retain(|(hwnd, exe), _| match alive.get(hwnd) {
+        Some(owner) => owner == exe,
+        None => unsafe { IsWindow(*hwnd) != 0 },
+    });
+}
+
 fn load_running_native() -> Vec<NativeRun> {
     let mut out: Vec<(u64, NativeRun)> = Vec::new();
     crate::blog("dock: running enum start");
-    for v in crate::dock::running_apps() {
+    let apps = crate::dock::running_apps();
+    // Every handle seen this pass and who owns it. Windows the icon load below
+    // skips still belong here — pruning them would cost them their dock slot
+    // for one failed icon read.
+    let mut alive = std::collections::HashMap::new();
+    for v in &apps {
+        if let Some(hwnd) = v["hwnd"].as_i64() {
+            alive.insert(hwnd as isize, v["exe"].as_str().unwrap_or("").to_string());
+        }
+    }
+    run_order_prune(&alive);
+    for v in &apps {
         let (Some(hwnd), Some(title)) = (v["hwnd"].as_i64(), v["title"].as_str()) else {
             continue;
         };
@@ -425,7 +456,7 @@ fn load_running_native() -> Vec<NativeRun> {
                 .unwrap_or_else(|| title.to_string()),
             _ => title.to_string(),
         };
-        let order = run_order_assign(hwnd as isize);
+        let order = run_order_assign(hwnd as isize, &exe);
         out.push((order, NativeRun {
             hwnd: hwnd as isize,
             title: t,
@@ -3716,5 +3747,40 @@ mod tests {
         assert_eq!(clamp_into_env(-10, 0, 400, 600), 0);
         // Same for the short axis — the dock never leaves the visible band.
         assert_eq!(clamp_into_env(900, 900, 960, 100), 900);
+    }
+
+    /// Windows recycles HWND values. Pruning against *this pass* (and keying by
+    /// exe) means a handle inherited from a closed window takes a fresh slot
+    /// instead of wearing the dead app's position forever.
+    #[test]
+    fn a_recycled_hwnd_does_not_inherit_the_dead_windows_slot() {
+        use super::{run_order_assign, run_order_prune};
+        let hwnd = 0x5150_0001_isize;
+        let chrome = run_order_assign(hwnd, r"C:\chrome.exe");
+        assert_eq!(run_order_assign(hwnd, r"C:\chrome.exe"), chrome);
+
+        // Chrome is gone: the handle is neither in this pass nor a live window.
+        run_order_prune(&std::collections::HashMap::new());
+        assert_ne!(run_order_assign(hwnd, r"C:\code.exe"), chrome);
+    }
+
+    /// The other half: a window that is merely *absent* from one pass (DWM
+    /// cloaks a suspended app) must keep its slot, or it jumps to the end of
+    /// the row when it comes back.
+    #[test]
+    fn a_live_window_missing_from_this_pass_keeps_its_slot() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetShellWindow() -> isize;
+        }
+        use super::{run_order_assign, run_order_prune};
+        let shell = unsafe { GetShellWindow() };
+        if shell == 0 {
+            eprintln!("no shell window in this session — nothing is provably live, skipping");
+            return;
+        }
+        let first = run_order_assign(shell, "shell");
+        run_order_prune(&std::collections::HashMap::new());
+        assert_eq!(run_order_assign(shell, "shell"), first);
     }
 }
