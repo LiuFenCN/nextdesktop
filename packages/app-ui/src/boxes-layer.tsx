@@ -197,28 +197,21 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
   const rectsTimer = useRef<number | null>(null);
   const dragRef = useRef<{ id: string; x: number; y: number; w: number; h: number } | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<DesktopBox[]> => {
     try {
       const r = await invoke<{
         boxes: DesktopBox[];
         settings?: Partial<BoxTheme>;
       }>("boxes_get");
-      setBoxes((r.boxes || []).filter((b) => b.visible !== false));
+      const list = (r.boxes || []).filter((b) => b.visible !== false);
+      setBoxes(list);
       if (r.settings) setTheme({ ...DEFAULT_THEME, ...r.settings });
+      return list;
     } catch {
       /* first run */
+      return [];
     }
   }, []);
-
-  // External changes (start menu 盒子操作) refresh the layer live.
-  useEffect(() => {
-    const w = getCurrentWebviewWindow();
-    const un = w.listen("nexdesk://boxes-refresh", () => void load());
-    return () => {
-      void un.then((fn) => fn());
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load]);
 
   const persist = useCallback((next: DesktopBox[]) => {
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
@@ -240,6 +233,23 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
       setFilesMap((prev) => ({ ...prev, [box.id]: [] }));
     }
   }, []);
+
+  // External changes refresh the layer live: 盒子操作 from the start menu, and
+  // any write into a mapped folder (Rust's box_watch turns the kernel
+  // notification into this same event), so the file lists have to be re-read
+  // too — that is the work the old 5s interval used to do on a timer.
+  useEffect(() => {
+    if (!enabled) return;
+    const w = getCurrentWebviewWindow();
+    const un = w.listen("nexdesk://boxes-refresh", () => {
+      void load().then((list) => {
+        for (const b of list) void refreshFiles(b);
+      });
+    });
+    return () => {
+      void un.then((fn) => fn());
+    };
+  }, [enabled, load, refreshFiles]);
 
   const patchBox = useCallback(
     (id: string, patch: Partial<DesktopBox>, save = true) => {
@@ -281,18 +291,6 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
       void un.then((f) => f());
     };
   }, [load]);
-
-  // Periodic refresh so external (Explorer) changes show up.
-  useEffect(() => {
-    if (!enabled) return;
-    const t = window.setInterval(() => {
-      setBoxes((cur) => {
-        for (const b of cur) void refreshFiles(b);
-        return cur;
-      });
-    }, 5000);
-    return () => window.clearInterval(t);
-  }, [enabled, refreshFiles]);
 
   // Fetch files for boxes with no data yet (folder changed / first load).
   const folderKey = boxes.map((b) => `${b.id}:${b.folder}`).join("|");

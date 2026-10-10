@@ -1,5 +1,7 @@
 mod config;
 mod desktop_boxes;
+#[cfg(windows)]
+mod box_watch;
 mod paths;
 mod desktop_shell;
 mod desktop_zones;
@@ -1759,6 +1761,10 @@ pub fn run() {
             desktop_shell::install_desktop_dblclick_hook();
             desktop_shell::spawn_hotkey_thread();
             restore_boxes_layer(app.handle().clone());
+            // Folder notifications for the boxes: an Explorer drop lands in
+            // ~1 s instead of waiting for the layer's next 5 s re-list.
+            #[cfg(windows)]
+            box_watch::start();
             // Resolution / monitor changes must re-fit the wallpaper window,
             // the weather overlay and the dock instead of needing a restart.
             #[cfg(windows)]
@@ -2211,6 +2217,17 @@ fn selftest() {
             dock_cfg.settings.y_offset,
             dock_cfg.settings.custom_x
         );
+        // The boxes layer no longer polls disk on a timer; it reacts to the
+        // kernel notification, so prove the mechanism here rather than
+        // requiring a GUI session.
+        let watch_dir = std::env::temp_dir().join(format!("nexdesk-watch-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&watch_dir);
+        let _ = writeln!(
+            out,
+            "folder watch probe: {}",
+            box_watch::probe(&watch_dir)
+        );
+        let _ = std::fs::remove_dir_all(&watch_dir);
         let _ = writeln!(out, "topology summary: {}", platform::monitors::summary());
     }
     let _ = writeln!(out, "==== end ====");
