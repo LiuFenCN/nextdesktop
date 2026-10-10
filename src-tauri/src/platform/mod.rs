@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod media;
+#[cfg(windows)]
 mod rain_native;
 #[cfg(windows)]
 mod wallpaper_fx;
@@ -42,6 +44,28 @@ pub fn pid_alive(_pid: u32) -> bool {
 #[cfg(not(windows))]
 pub fn power_status() -> (bool, u8, bool) {
     (false, 0, true)
+}
+
+/// `(label, app)` of the window that looks like it is playing media.
+/// Deliberately returns plain strings, not the Windows-only probe type.
+#[cfg(windows)]
+pub fn now_playing() -> Option<(String, String)> {
+    media::now_playing().map(|n| (n.label, n.app))
+}
+#[cfg(not(windows))]
+pub fn now_playing() -> Option<(String, String)> {
+    None
+}
+
+/// Post a transport key (`prev` | `toggle` | `next` | `stop`). `Ok(None)` means
+/// no player window was found and the command went to the broadcast instead.
+#[cfg(windows)]
+pub fn media_command(cmd: &str) -> Result<(), String> {
+    media::send_command(cmd)
+}
+#[cfg(not(windows))]
+pub fn media_command(cmd: &str) -> Result<(), String> {
+    Err(format!("此平台没有媒体按键: {cmd}"))
 }
 pub use boxes_layer::{is_enabled, notify_cursor_moved, set_enabled, set_override, set_rects, start, HitRect};
 #[cfg(windows)]

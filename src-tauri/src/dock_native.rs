@@ -298,6 +298,14 @@ struct SharedDock {
     weather: Option<(String, String, std::time::Instant)>,
     weather_temp_mask: Option<(Vec<u8>, i32, i32)>,
     weather_cond_mask: Option<(Vec<u8>, i32, i32)>,
+    /// Media transport block. `media_label` is the last title the mask was
+    /// rendered from, so a re-probe that returns the same string costs no GDI.
+    show_media: bool,
+    media_label: Option<String>,
+    media_mask: Option<(Vec<u8>, i32, i32)>,
+    /// When the title probe last ran. `EnumWindows` is cheap but not free, and
+    /// the pump calls the refresher once a second.
+    media_probe_at: Option<std::time::Instant>,
 }
 
 static SHARED: Mutex<Option<SharedDock>> = Mutex::new(None);
@@ -505,6 +513,8 @@ const START_W: i32 = 52;
 const SYS_W: i32 = 118;
 /// Extra system-area width for the weather column (design px at 100% scale).
 const WEATHER_W: i32 = 58;
+/// Media transport block: three keys plus a one-line title guess (design px).
+const MEDIA_W: i32 = 132;
 
 // Context-menu command ids (returned by TrackPopupMenu with TPM_RETURNCMD).
 const MENU_PIN_REMOVE: u32 = 101;
@@ -527,6 +537,7 @@ const MENU_SYS_SECONDS: u32 = 121;
 const MENU_SYS_DATE: u32 = 122;
 const MENU_SYS_TIMEDATE: u32 = 123;
 const MENU_SYS_WEATHER: u32 = 124;
+const MENU_SYS_MEDIA: u32 = 125;
 
 /// Context menu payload (segment + index) for WM_COMMAND, set right before
 /// TrackPopupMenu and consumed in handle_menu_command.
@@ -552,6 +563,7 @@ fn compute_width(
     scale: f32,
     sys_area: bool,
     weather: bool,
+    media: bool,
 ) -> i32 {
     let run_w = if runs == 0 {
         0
@@ -563,11 +575,15 @@ fn compute_width(
     } else {
         0
     };
+    // Its own separator, so the block reads as a third column even with the
+    // clock hidden.
+    let media_w = if media { dpix(SEP_W + MEDIA_W, scale) } else { 0 };
     (dpix(START_W, scale)
         + pins as i32 * (icon_size + spacing)
         + dpix(PAD + 12, scale)
         + run_w
-        + sys_w)
+        + sys_w
+        + media_w)
         .max(dpix(320, scale))
 }
 
@@ -602,6 +618,7 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
     sh.clock_seconds = st.clock_seconds;
     sh.clock_date = st.clock_date;
     sh.show_weather = st.show_weather;
+    sh.show_media = st.show_media;
     sh.width = compute_width(
         sh.icon_size,
         sh.spacing,
@@ -610,10 +627,12 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
         scale,
         sh.show_clock,
         sh.show_weather,
+        sh.show_media,
     );
     // The masks are sized in this display's px, so a DPI change invalidates
     // them along with the layout.
     refresh_clock_text(sh);
+    refresh_media_text(sh, true);
 }
 
 /// Where the dock belongs right now: (x, y, w, h) in screen-absolute px on the
@@ -665,6 +684,7 @@ pub(crate) fn dock_preview(
         scale,
         st.show_clock,
         st.show_weather,
+        st.show_media,
     );
     dock_rect_for(
         &work_rect(m),
@@ -743,6 +763,19 @@ fn sys_span(shared: &SharedDock) -> Option<(i32, i32)> {
     Some((x1 - dpix(w, shared.scale), x1))
 }
 
+/// Media block: right-anchored just left of the system area, so hiding the
+/// clock moves it but never overlaps the icons.
+fn media_span(shared: &SharedDock) -> Option<(i32, i32)> {
+    if !shared.show_media {
+        return None;
+    }
+    let right = match sys_span(shared) {
+        Some((s0, _)) => s0 - dpix(SEP_W, shared.scale),
+        None => shared.width - dpix(14, shared.scale),
+    };
+    Some((right - dpix(MEDIA_W, shared.scale), right))
+}
+
 fn hit_test(shared: &SharedDock, x: i32) -> Option<(Segment, usize)> {
     let (s0, s1) = start_span(shared);
     if x >= s0 && x < s1 {
@@ -763,6 +796,12 @@ fn hit_test(shared: &SharedDock, x: i32) -> Option<(Segment, usize)> {
             return Some((Segment::Running, i));
         }
     }
+    if let Some((m0, m1)) = media_span(shared) {
+        if x >= m0 && x < m1 {
+            let cell = ((m1 - m0) / 3).max(1);
+            return Some((Segment::Media, ((x - m0) / cell).min(2) as usize));
+        }
+    }
     if let Some((s0, s1)) = sys_span(shared) {
         if x >= s0 && x < s1 {
             return Some((Segment::System, 0));
@@ -778,6 +817,8 @@ enum Segment {
     Running,
     /// Clock / battery block at the right end of the capsule.
     System,
+    /// Transport keys: 0 = previous, 1 = play/pause, 2 = next.
+    Media,
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,6 +1158,57 @@ fn refresh_clock_text(sh: &mut SharedDock) {
     }
 }
 
+/// Re-probe the playing-media title and re-render its glyph mask. `force`
+/// skips the two-second throttle — used right after a layout change or a
+/// transport key press, where waiting would look like the click did nothing.
+fn refresh_media_text(sh: &mut SharedDock, force: bool) {
+    if !sh.show_media {
+        sh.media_label = None;
+        sh.media_mask = None;
+        return;
+    }
+    let now = std::time::Instant::now();
+    if !force
+        && sh
+            .media_probe_at
+            .map(|t| now.duration_since(t) < std::time::Duration::from_secs(2))
+            .unwrap_or(false)
+    {
+        return;
+    }
+    sh.media_probe_at = Some(now);
+    let label = crate::platform::now_playing().map(|(title, _app)| title);
+    if !force && label == sh.media_label {
+        return;
+    }
+    sh.media_label = label.clone();
+    let Some(text) = label else {
+        sh.media_mask = None;
+        return;
+    };
+    // Canvas px budget: the block minus its left/right inset.
+    let avail = (dpix(MEDIA_W, sh.scale) - dpix(10, sh.scale)) * 2;
+    let font = dpix(10, sh.scale) * 2;
+    let mut shown: String = text.chars().take(28).collect();
+    let mut mask = text_mask(&shown, font);
+    // Cut the tail until it fits, then mark the cut — a title that overflows
+    // the capsule and gets clipped mid-glyph reads as a rendering bug.
+    while let Some((_, w, _)) = &mask {
+        if *w <= avail {
+            break;
+        }
+        let mut chars: Vec<char> = shown.chars().collect();
+        if chars.len() <= 4 {
+            break;
+        }
+        chars.truncate(chars.len() - 3);
+        shown = chars.iter().collect::<String>();
+        shown.push('…');
+        mask = text_mask(&shown, font);
+    }
+    sh.media_mask = mask;
+}
+
 /// Paint the clock / date / battery block into the supersampled canvas.
 /// `cap_y`/`cap_h` are the capsule rect in canvas px, `shared` supplies the
 /// pre-rendered text lines (the paint path does no syscalls).
@@ -1241,6 +1333,137 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
 
     // Hairline separating the system area from the icons.
     let sep = sx0 * 2 - u(6);
+    if sep > 0 && sep < dw {
+        for py in cap_y + u(10)..cap_y + cap_h - u(10) {
+            let di = (py as usize * dw as usize + sep as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], 96, 106, 126, 120);
+        }
+    }
+}
+
+/// Flat vertical bar, used for the key "bars" (|◀ ▶| and the pause half of ⏯).
+fn fill_vbar(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    x: i32,
+    y0: i32,
+    y1: i32,
+    w: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    for px in x..x + w.max(1) {
+        for py in y0..=y1 {
+            if px < 0 || px >= dw || py < 0 || py >= dh {
+                continue;
+            }
+            let di = (py as usize * dw as usize + px as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], r, g, b, a);
+        }
+    }
+}
+
+/// Filled triangle with its apex at `ax` and its base at `bx`, centered on `cy`.
+/// `ax < bx` points left (previous), `ax > bx` points right (next / play).
+fn fill_tri(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    ax: i32,
+    bx: i32,
+    cy: i32,
+    h: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let (lo, hi) = (ax.min(bx), ax.max(bx));
+    let span = (hi - lo).max(1) as f32;
+    for px in lo..=hi {
+        let t = (px - lo) as f32 / span;
+        let half = if ax < bx { h as f32 * t } else { h as f32 * (1.0 - t) };
+        for py in (cy - half as i32)..=(cy + half as i32) {
+            if px < 0 || px >= dw || py < 0 || py >= dh {
+                continue;
+            }
+            let di = (py as usize * dw as usize + px as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], r, g, b, a);
+        }
+    }
+}
+
+/// Paint the media transport keys and the title line. Same contract as the
+/// clock: blend pre-rendered masks and fill flat shapes — the paint path runs
+/// at up to 60fps and must not call GDI or probe a window.
+fn paint_media_area(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cap_y: i32,
+    cap_h: i32,
+    sh: &SharedDock,
+) {
+    let Some((m0, m1)) = media_span(sh) else {
+        return;
+    };
+    let u = |v: i32| dpix(v, sh.scale) * 2;
+    let x0 = m0 * 2;
+    let cell = ((m1 - m0) * 2 / 3).max(1);
+    let cy = cap_y + cap_h * 32 / 100;
+    let half = u(7);
+    let (r, g, b, a) = (232u8, 240u8, 252u8, 235u8);
+
+    for i in 0..3i32 {
+        // Inner box of this key, inset a third of a cell so keys never touch.
+        let ib0 = x0 + cell * i + cell / 6;
+        let ib1 = x0 + cell * i + cell - cell / 6;
+        let bar = u(2).max(1);
+        match i {
+            // |◀
+            0 => {
+                fill_vbar(surface, dw, dh, ib0, cy - half, cy + half, bar, r, g, b, a);
+                fill_tri(surface, dw, dh, ib0 + bar + u(2), ib1, cy, half, r, g, b, a);
+            }
+            // ⏯ — a play triangle plus the pause bars it toggles between. The
+            // play state is unknown without WinRT SMTC, so the key shows both.
+            1 => {
+                let split = ib0 + (ib1 - ib0) * 3 / 5;
+                fill_tri(surface, dw, dh, split, ib0, cy, half, r, g, b, a);
+                fill_vbar(
+                    surface, dw, dh, split + u(3), cy - half, cy + half, bar,
+                    r, g, b, a,
+                );
+                fill_vbar(
+                    surface, dw, dh, ib1 - bar, cy - half, cy + half, bar,
+                    r, g, b, a,
+                );
+            }
+            // ▶|
+            _ => {
+                fill_tri(surface, dw, dh, ib0, ib1 - bar - u(2), cy, half, r, g, b, a);
+                fill_vbar(surface, dw, dh, ib1 - bar, cy - half, cy + half, bar, r, g, b, a);
+            }
+        }
+    }
+
+    // Title line, left-aligned under the keys and already cut to fit by
+    // `refresh_media_text`. No mask means no recognizable player — the keys
+    // still work (the command falls back to a broadcast), they just have no
+    // label to show.
+    if let Some((cov, tw, th)) = &sh.media_mask {
+        let ty = cap_y + cap_h * 62 / 100;
+        blend_mask(
+            surface, dw, dh, cov, *tw, *th, x0 + u(5), ty.min(cap_y + cap_h - th - u(2)),
+            196, 208, 226, 225,
+        );
+    }
+
+    // Divider, matching the one the system area draws.
+    let sep = x0 - u(6);
     if sep > 0 && sep < dw {
         for py in cap_y + u(10)..cap_y + cap_h - u(10) {
             let di = (py as usize * dw as usize + sep as usize) * 4;
@@ -1498,8 +1721,10 @@ fn paint_dock(shared: &SharedDock) {
         }
     }
 
-    // Clock + battery block, blended into the capsule before the downscale so
-    // its antialiasing survives the 2x -> 1x box filter.
+    // Media transport block first, then the clock + battery block: both are
+    // blended into the capsule before the downscale so their antialiasing
+    // survives the 2x -> 1x box filter.
+    paint_media_area(surface, w, h, cap_y, cap_h, shared);
     paint_sys_area(surface, w, h, cap_y, cap_h, shared);
 
     // Box-filter 2x -> 1x, select the 1x DIB, then composite. psize equals
@@ -1827,6 +2052,17 @@ unsafe extern "system" fn dock_wnd_proc(
                         shell_open("ms-settings:datetime");
                         return 0;
                     }
+                    if let Some((Segment::Media, i)) = hit_test(sh, x) {
+                        // 0 prev / 1 toggle / 2 next, straight from hit_test.
+                        let cmd = ["prev", "toggle", "next"][i.min(2)];
+                        if let Err(e) = crate::platform::media_command(cmd) {
+                            crate::blog(&format!("dock: media {cmd} failed: {e}"));
+                        }
+                        // Re-probe now: waiting for the pump's next round makes a
+                        // track change look like a lost click.
+                        refresh_media_text(sh, true);
+                        return 0;
+                    }
                     if let Some((Segment::Pinned, i)) = hit_test(sh, x) {
                         if let Some(item) = sh.items.get(i) {
                             let verb = wide("open");
@@ -1963,7 +2199,7 @@ fn menu_append(menu: isize, flags: u32, id: u32, text: &str) {
 
 /// Show the context menu for a right-click at client (x, y).
 fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
-    let (hit, secs_on, date_on, weather_on) = {
+    let (hit, secs_on, date_on, weather_on, media_on) = {
         let Ok(g) = SHARED.lock() else {
             return;
         };
@@ -1973,6 +2209,7 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
             sh.clock_seconds,
             sh.clock_date,
             sh.show_weather,
+            sh.show_media,
         )
     };
     let menu = unsafe { CreatePopupMenu() };
@@ -2042,9 +2279,35 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 MENU_SYS_WEATHER,
                 "显示天气",
             );
+            menu_append(
+                menu,
+                if media_on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                MENU_SYS_MEDIA,
+                "显示媒体控制",
+            );
             menu_append(menu, MF_SEPARATOR, 0, "");
             menu_append(menu, MF_STRING, MENU_SYS_TIMEDATE, "时间和日期设置…");
             menu_append(menu, MF_STRING, MENU_SYS_HIDE, "隐藏时钟");
+        }
+        // The transport block has no per-key menu: right-clicking it is a
+        // mistake, and the only useful action is the same show/hide toggle.
+        Some((Segment::Media, _)) => {
+            menu_append(
+                menu,
+                if media_on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                MENU_SYS_MEDIA,
+                "显示媒体控制",
+            );
+            menu_append(menu, MF_SEPARATOR, 0, "");
+            menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
         }
         None => {
             menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
@@ -2191,18 +2454,24 @@ fn handle_menu_command(id: u32) {
             let st = crate::dock::load().settings;
             let seconds = (id == MENU_SYS_SECONDS).then_some(!st.clock_seconds);
             let date = (id == MENU_SYS_DATE).then_some(!st.clock_date);
-            if crate::dock::set_clock_flags(None, seconds, date, None).is_ok() {
+            if crate::dock::set_clock_flags(None, seconds, date, None, None).is_ok() {
                 dock_reload_config();
             }
         }
         MENU_SYS_WEATHER => {
             let on = !crate::dock::load().settings.show_weather;
-            if crate::dock::set_clock_flags(None, None, None, Some(on)).is_ok() {
+            if crate::dock::set_clock_flags(None, None, None, Some(on), None).is_ok() {
+                dock_reload_config();
+            }
+        }
+        MENU_SYS_MEDIA => {
+            let on = !crate::dock::load().settings.show_media;
+            if crate::dock::set_clock_flags(None, None, None, None, Some(on)).is_ok() {
                 dock_reload_config();
             }
         }
         MENU_SYS_HIDE => {
-            if crate::dock::set_clock_flags(Some(false), None, None, None).is_ok() {
+            if crate::dock::set_clock_flags(Some(false), None, None, None, None).is_ok() {
                 dock_reload_config();
             }
         }
@@ -2249,6 +2518,7 @@ fn dock_thread(on: bool) {
         scale,
         st.show_clock,
         st.show_weather,
+        st.show_media,
     );
     let height = dpix(DOCK_H, scale);
     let wa = work_area_of(0);
@@ -2293,6 +2563,10 @@ fn dock_thread(on: bool) {
             weather: None,
             weather_temp_mask: None,
             weather_cond_mask: None,
+            show_media: st.show_media,
+            media_label: None,
+            media_mask: None,
+            media_probe_at: None,
         });
     }
     // Prime the system area so the very first frame already shows a clock
@@ -2300,6 +2574,7 @@ fn dock_thread(on: bool) {
     if let Ok(mut g) = SHARED.lock() {
         if let Some(sh) = g.as_mut() {
             refresh_clock_text(sh);
+            refresh_media_text(sh, true);
         }
     }
 
@@ -2601,6 +2876,7 @@ fn dock_thread(on: bool) {
                                 sh.scale,
                                 sh.show_clock,
                                 sh.show_weather,
+                                sh.show_media,
                             );
                             dock_reposition(sh);
                         }
@@ -2615,6 +2891,8 @@ fn dock_thread(on: bool) {
                 if let Ok(mut g) = SHARED.lock() {
                     if let Some(sh) = g.as_mut() {
                         refresh_clock_text(sh);
+                        // Throttles itself to one EnumWindows per two seconds.
+                        refresh_media_text(sh, false);
                     }
                 }
             }

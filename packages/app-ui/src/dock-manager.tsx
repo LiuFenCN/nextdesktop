@@ -37,6 +37,8 @@ type DockSettings = {
   clockSeconds?: boolean;
   clockDate?: boolean;
   showWeather?: boolean;
+  /** Transport keys + title guess block, left of the system area. */
+  showMedia?: boolean;
 };
 
 type DisplayInfo = {
@@ -51,7 +53,7 @@ type DisplayInfo = {
 
 // Clock-area flags, saved through their own command so a slider save never
 // resurrects a hidden clock.
-type ClockKey = "showClock" | "clockSeconds" | "clockDate" | "showWeather";
+type ClockKey = "showClock" | "clockSeconds" | "clockDate" | "showWeather" | "showMedia";
 
 export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
   const [enabled, setEnabled] = useState(false);
@@ -69,6 +71,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     clockSeconds: false,
     clockDate: true,
     showWeather: false,
+    showMedia: false,
   });
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
 
@@ -135,6 +138,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
         if (key === "clockSeconds") next.clockSeconds = value;
         if (key === "clockDate") next.clockDate = value;
         if (key === "showWeather") next.showWeather = value;
+        if (key === "showMedia") next.showMedia = value;
         return next;
       });
       try {
@@ -144,6 +148,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           seconds: key === "clockSeconds" ? value : null,
           date: key === "clockDate" ? value : null,
           weather: key === "showWeather" ? value : null,
+          media: key === "showMedia" ? value : null,
         });
       } catch (e) {
         onLog(String(e));
@@ -414,9 +419,9 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           </label>
         ))}
 
-        {/* 时钟 / 电量 / 天气(Dock 右端系统区域) */}
+        {/* 时钟 / 电量 / 天气 / 媒体(Dock 右端系统区域) */}
         <div style={{ fontSize: 12, opacity: 0.7, margin: "14px 0 2px" }}>
-          时钟 · 电量 · 天气
+          时钟 · 电量 · 天气 · 媒体
         </div>
         {(
           [
@@ -424,6 +429,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
             ["clockSeconds", "显示秒", true],
             ["clockDate", "显示日期", true],
             ["showWeather", "显示天气(每 10 分钟取一次)", true],
+            ["showMedia", "显示媒体控制(⏮ ⏯ ⏭ + 正在播放)", false],
           ] as const
         ).map(([key, label, needsClock]) => (
           <label
@@ -450,6 +456,11 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
         {settings.showWeather === true && (
           <div style={{ fontSize: 11, opacity: 0.55, margin: "2px 0 0 20px" }}>
             城市在「天气」页设置;取不到数据时该列会自动留空。
+          </div>
+        )}
+        {settings.showMedia === true && (
+          <div style={{ fontSize: 11, opacity: 0.55, margin: "2px 0 0 20px" }}>
+            曲名来自播放器窗口标题,暂停时仍会显示上一首;网页播放器和商店应用可能不响应这三个按键。
           </div>
         )}
       </div>

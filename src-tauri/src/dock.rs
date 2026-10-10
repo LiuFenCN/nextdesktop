@@ -61,6 +61,10 @@ pub struct DockSettings {
     /// system area, and opt-in: enabling it makes the app talk to Open-Meteo
     /// on a machine that may never have asked for weather.
     pub show_weather: bool,
+    /// Media transport block (⏮ ⏯ ⏭ + title guess). Opt-in: it needs an
+    /// `EnumWindows` pass twice a second and shows a title read from a window,
+    /// which is a guess rather than a media session.
+    pub show_media: bool,
 }
 
 impl Default for DockSettings {
@@ -78,6 +82,7 @@ impl Default for DockSettings {
             clock_seconds: false,
             clock_date: true,
             show_weather: false,
+            show_media: false,
         }
     }
 }
@@ -206,6 +211,7 @@ pub fn set_clock_flags(
     seconds: Option<bool>,
     date: Option<bool>,
     weather: Option<bool>,
+    media: Option<bool>,
 ) -> Result<(), String> {
     let mut cfg = load();
     if let Some(v) = show {
@@ -219,6 +225,9 @@ pub fn set_clock_flags(
     }
     if let Some(v) = weather {
         cfg.settings.show_weather = v;
+    }
+    if let Some(v) = media {
+        cfg.settings.show_media = v;
     }
     save(&cfg)?;
     // Turning the column on from *this* command's point of view should show a

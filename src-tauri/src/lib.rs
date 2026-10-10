@@ -642,6 +642,7 @@ fn dock_set_settings(
         clock_seconds: current.clock_seconds,
         clock_date: current.clock_date,
         show_weather: current.show_weather,
+        show_media: current.show_media,
     };
     dock::set_settings(settings.clone())?;
     // `dock_set_enabled(true)` already tucked the system bar away, so an
@@ -662,11 +663,12 @@ fn dock_set_clock_flags(
     seconds: Option<bool>,
     date: Option<bool>,
     weather: Option<bool>,
+    media: Option<bool>,
 ) -> Result<(), String> {
     // `None` = leave as-is, so the clock menu toggles one flag at a time and
     // the settings card can bring the whole area back after a right-click hid
     // it.
-    dock::set_clock_flags(show, seconds, date, weather)?;
+    dock::set_clock_flags(show, seconds, date, weather, media)?;
     dock_native::native_request_config_reload();
     Ok(())
 }
