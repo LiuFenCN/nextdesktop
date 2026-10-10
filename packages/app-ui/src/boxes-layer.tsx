@@ -140,8 +140,7 @@ function formatSize(n: number): string {
 function sortItems(items: FileItem[], box: DesktopBox): FileItem[] {
   const cmpName = (a: FileItem, b: FileItem) =>
     a.name.localeCompare(b.name, "zh", { numeric: true });
-  const sorted = [...items].sort((a, b) => {
-    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+  const cmpKey = (a: FileItem, b: FileItem): number => {
     switch (box.sortBy) {
       case "type":
         return typeLabel(a).localeCompare(typeLabel(b), "zh") || cmpName(a, b);
@@ -152,8 +151,15 @@ function sortItems(items: FileItem[], box: DesktopBox): FileItem[] {
       default:
         return cmpName(a, b);
     }
+  };
+  // The direction belongs to the keys, not to the array: reversing the whole
+  // result also reversed the folder-first partition, so 降序 put every folder
+  // at the bottom of the box.
+  const dir = box.sortAsc ? 1 : -1;
+  return [...items].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return dir * cmpKey(a, b);
   });
-  return box.sortAsc ? sorted : sorted.reverse();
 }
 
 function parentOf(p: string): string {
@@ -265,8 +271,11 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
   useEffect(() => {
     void load();
     const un = listen("boxes://changed", () => {
-      void invoke<{ boxes: DesktopBox[] }>("boxes_get")
+      void invoke<{ boxes: DesktopBox[]; settings?: Partial<BoxTheme> }>("boxes_get")
         .then((r) => {
+          // 面板调透明度/模糊/标题栏走 boxes_theme_set，它也只发这个事件；
+          // 不重读 settings 的话主题要等到下一次目录变更才生效。
+          if (r.settings) setTheme({ ...DEFAULT_THEME, ...r.settings });
           const list = (r.boxes || []).filter((b) => b.visible !== false);
           const drag = dragRef.current;
           setBoxes((prev) => {
@@ -292,12 +301,15 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
     };
   }, [load]);
 
-  // Fetch files for boxes with no data yet (folder changed / first load).
+  // Re-list whenever a box points at a folder we have not actually loaded:
+  // 进入子目录 / 切标签 / 首次加载都走这里。Keying on `filesMap[id] === undefined`
+  // left the old folder's items on screen after a navigate, because the map
+  // entry already existed — `cwd` is the folder each entry belongs to.
   const folderKey = boxes.map((b) => `${b.id}:${b.folder}`).join("|");
   useEffect(() => {
     if (!enabled) return;
     for (const b of boxes) {
-      if (b.folder && filesMap[b.id] === undefined) void refreshFiles(b);
+      if (b.folder && cwd[b.id] !== b.folder) void refreshFiles(b);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [folderKey, enabled]);
