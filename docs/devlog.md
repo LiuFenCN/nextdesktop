@@ -1,5 +1,37 @@
 # NexDesk 开发日志
 
+## 2026-10-10 · 去掉最后一处固定轮询 + 两个会导致线程死亡的 clamp
+
+第二轮审计（这次逐条按名字全仓 grep 并读到定义行才动手）里确认的三处：
+
+1. **`box_watch` 不再每 2 秒重读盒子配置**。原来等待句柄集的「重建周期」是
+   `WaitForMultipleObjects(2000)` 的超时，等于把刚删掉的轮询换到了 Rust 侧
+   （每 2 秒一次 `load_boxes()` 读盘 + JSON 解析）。现在等集里多带一个
+   `CreateEventW` 自动重置事件，`desktop_boxes::save_boxes` 成功后
+   `box_watch::request_rebuild()` 直接 `SetEvent`，线程立刻按新目录集重挂；
+   超时退化成 20 秒兜底（只防「没经过 save 的外部改动」）。
+   坑：`OnceLock<*mut c_void>` 不能放进 `static`（裸指针不是 `Sync`），
+   改成 `OnceLock<isize>` 存句柄数值。
+   `--selftest` 的探针同步扩到这条新路径，本机实测
+   `folder watch probe: write=true wait=0 signalled=true wake_event=true`。
+2. **拖拽 dock 的两处 `i32::clamp` 会 panic**。`dock_native.rs:1617/1619` 写成
+   `.clamp(env.left, env.right - sh.width)`：当可用区比 dock 还窄（合并工作区、
+   或 `monitors.rs` 兜底的 800×600 虚拟屏）时 `min > max`，`clamp` 直接 panic，
+   而这段跑在 dock 线程上 —— 表现是 dock 整个消失。抽出纯函数
+   `clamp_into_env(desired, min, max_edge, size)`（上界 `.max(min)`），
+   和同文件其它四处摆放代码（`align_x` 527、拖到屏内 1729、预览卡 3271/3452）
+   已有的 `.max(...)` 保护对齐 —— 拖拽这两处是唯一漏掉的。补 2 个单测（左屏负
+   坐标、信封比 dock 窄）。测试 10 → 12。
+3. **空图标缓冲区同样会 panic**：`blend_icon_scaled` 的源尺寸来自
+   `isqrt(icon.len()/4)`，图标解码失败时 `src_size = 0` →
+   `.clamp(0, src_size - 1)` = `clamp(0, -1)`。函数开头加「没有可用像素就
+   直接返回」的前置判断（图标是从任意 .lnk/.exe 里取的，属于外部数据边界）。
+4. **设置中心不再永久压在所有应用之上**：`focus_main_window` 注释写着
+   「bring-to-front 之后取消 topmost」，但代码是两句 `let _ = HWND_NOTOPMOST;`
+   / `let _ = HWND_TOP;` 空表达式，同时还 `set_always_on_top(true)`。现在做
+   成真正的 TOPMOST→NOTOPMOST 一次性置顶（非前台进程唯一可靠的置顶写法），
+   去掉 always_on_top；`HWND_TOP` 常量因此无人引用，删掉。
+
 ## 2026-10-10 · 盒子层三处真实缺陷
 
 代码审计（两个 Explore 子代理）在这三处给出证据后我逐条看过源码才动手：
