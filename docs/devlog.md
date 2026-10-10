@@ -1,5 +1,38 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · build.cmd 编不过：`/Z7` 让 MSVC 14.50 在 ring 上 D8050
+
+现象是 `scripts/build.cmd` 卡在 `[2/3] rust`：`error: failed to run custom build command for
+ring v0.17.14`，cc-rs 只给一句"command did not execute successfully (status code exit code: 2)"，
+`cargo check` 却全绿。把 `cl.exe` 的原始输出逼出来（`-vv` + `chcp 65001`）才看到真正的错：
+
+```
+cl: 命令行 error D8050 : 无法执行“…\c1.dll”: 未能将命令行放入调试记录中
+```
+
+`D8050` 说的是**写调试记录**失败，而调试记录只在"要 debug info"时才存在。cc-rs 判断依据是
+`CARGO_PROFILE_DEV_DEBUG`（没有就用 build script 环境里的 `DEBUG`）：默认 dev profile
+`debug` 未设即视为 true → 每条 cl 命令带 `/Z7`；把 debug 关掉，`/Z7` 消失，ring 立刻编过。
+
+值得记下来的是**排除法**，因为几条常见嫌疑都在这台机器上被逐一否掉了：手工复现 cl 的**同一条**
+命令行（照 cc-rs 那样逐参数加引号、源路径保留 `crypto/curve25519/curve25519.c` 这种混合斜杠、
+`-Fo` 指向 cargo 用的那个长 `target\debug\build\ring-<hash>\out\` 目录、再把 cwd 换成 ring
+自己的 crate 目录）都能正常产出 .o；把 `TMP/TEMP` 从沙箱给的目录换成真实用户目录也没有影响。
+所以触发条件不是"路径太长"或"斜杠混用"本身，而是它们**在 cargo 的调用环境里 + 要写调试记录时**
+一起把新版工具集（VS 18 / toolset 14.50）顶到了 D8050 —— 完整机制没有 isolate 到底，
+但仓库侧的修法唯一且确定：不要向 cl 要 debug info。
+
+修在 `src-tauri/Cargo.toml`：显式 `[profile.dev] debug = 0`。这等于把 `check.cmd` 一直在手工用的
+`CARGO_PROFILE_DEV_DEBUG=0` 变成仓库**默认**，`cargo build`、`cargo test`、IDE 和新人第一次克隆
+都不会再撞上；dev 构建本来就不做优化，而这个项目排障靠的是日志和 `--selftest`，符号信息的价值
+远低于"编得过"。要恢复符号就改回 `debug = 2`，但先确认工具集能吃下 `/Z7`。
+
+顺带值得记住的排查套路：cargo 只在**构建脚本失败**时打印它的 stderr，cl 的错误在 stdout，
+所以 `--message-format short` 会把真正的报错吞掉 —— 用 `cargo build -p <crate> -vv` 才能看到；
+中文错误信息还要先 `chcp 65001`，否则全是乱码。
+
+验证：`scripts/build.cmd` 从 `[2/3] rust` 走到 `OK: …\NexDesk.exe`（1m49s，仓库根已重新暂存）。
+
 ## 2026-10-11 · dock 媒体控制：⏮ ⏯ ⏭ 三个键 + 一行"正在播放"
 
 用户要的"新的桌面小组件（媒体控制）"落在 **dock 右端系统区域左边**（和时钟/电量/天气同一套

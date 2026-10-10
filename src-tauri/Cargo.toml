@@ -32,6 +32,14 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 
+# `debug = 0` is not a preference, it is what lets the build run at all: with
+# full debug info cc-rs hands cl.exe `/Z7`, and MSVC 14.50 then dies on ring's
+# long command line ("D8050: cannot execute c1.dll: failed to get command line
+# into debug record"), so no C dependency compiles. `cargo check` never codegens
+# C, which is why check.cmd stayed green while build.cmd broke.
+[profile.dev]
+debug = 0
+
 [profile.release]
 # Tauri's recommended shipping profile: one codegen unit + fat LTO + stripped
 # symbols cut the single-exe build roughly in half, which also shortens the
