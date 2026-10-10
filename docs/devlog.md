@@ -1,5 +1,31 @@
 # NexDesk 开发日志
 
+## 2026-10-10 · 警告清零 + `--selftest` 成为多屏/DPI 体检入口
+
+1. **cargo 警告 84 → 0**：先把 23 处签名冲突的 Win32 声明收敛到
+   `src-tauri/src/win32.rs`（每个导出只声明一次，签名写错在调用点即编译错误）；
+   再删 461 行无引用代码（`thumb.rs` 整文件、WebView 时代 `dock::toggle_window`、
+   rain 早期自建窗口类、迁移前 `paths.rs` 旧路径函数、若干只有声明没有调用的
+   FFI）。`cfg(windows)/cfg(not(windows))` 成对删除，不留悬空桩。
+2. **`--selftest` 扩体检项**（只读，不动注册表/壁纸，可在任何机器上一条命令复核）：
+   每显示器 `bounds/work/dpi/scale`、`virtual_bounds`、`work_union`、
+   按当前 dock 设置预测的**每屏 dock 矩形**、`from_point` 中心命中回环，
+   异常直接标 `OFF-VIRTUAL-DESKTOP` / `HIT-TEST-MISMATCH`。
+   配套把 dock 摆放规则拆成纯函数 `dock_rect_for` / `dock_preview`，
+   新增 6 个几何单测（左屏负坐标、右对齐内缩、custom_x 越界钳制、
+   150% DPI 下宽高与底部锚定）。测试 4 → 10。
+3. **遮挡物采样两处修正**：
+   - `weather_occluders_debug` 走 Z 序用了 `GetWindow(hwnd, 5)`(GW_OWNER)，
+     第一步就断 → 日志显示「walked 1 windows」，误以为枚举坏掉；改 GW_HWNDNEXT(2)。
+   - 「桌面幽灵」判定原来是纯面积 ≥95%，最大化窗口(2560×1408 = 97.8%)会被
+     整片吞掉，正是上一条注释声称要修的那个 case。改为
+     **≥95% 且 WS_EX_TRANSPARENT**：shell 的墨迹/岛层仍然跳过，最大化应用
+     重新算作遮挡物（边缘水花不再画在它上面）。
+   - 本机 `--selftest` 实测：387–389 个顶层窗口里只有 3 个 ≥95%（均为 shell 层），
+     普通应用窗口为 0 —— 该会话桌面上没有可见应用窗口，所以**最大化窗口不再被吞**
+     这一条只做了代码级验证，需要在真实桌面开一个最大化窗口跑 `--selftest`
+     看 `weather_occluders: windows>0` 才算闭环。
+
 ## 2026-10-03 · 预览回归:预缩放快照 + SetDIBitsToDevice 1:1 绘制
 
 悬停预览重新启用,Paint 改为安全形态:

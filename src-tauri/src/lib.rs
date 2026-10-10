@@ -2110,6 +2110,89 @@ fn selftest() {
         "explicit clear survives merge: {:?}",
         cleared.schedule_start.as_deref().unwrap_or("-")
     );
+    // --- display topology + derived geometry (read-only) ---
+    // Multi-monitor and per-DPI placement are otherwise only observable by
+    // launching the engine, which mutates the live desktop. Printing what every
+    // layer would compute lets any machine be checked with one command:
+    // `NexDesk.exe --selftest`, then read %TEMP%\nexdesk-selftest.log.
+    #[cfg(windows)]
+    {
+        let mons = platform::monitors::all();
+        let (vx, vy, vw, vh) = platform::monitors::virtual_bounds();
+        let (ux, uy, uw, uh) = platform::monitors::work_union();
+        let _ = writeln!(
+            out,
+            "displays: {} virtual=({},{},{},{}) work_union=({},{},{},{})",
+            mons.len(),
+            vx,
+            vy,
+            vw,
+            vh,
+            ux,
+            uy,
+            uw,
+            uh
+        );
+        let dock_cfg = dock::load();
+        let anchor = platform::monitors::at(dock_cfg.settings.monitor).index;
+        for m in &mons {
+            let (dx, dy, dw, dh) = dock_native::dock_preview(
+                m,
+                &dock_cfg.settings,
+                dock_cfg.items.len(),
+                0,
+            );
+            // The wallpaper window spans the whole virtual desktop, so each
+            // display must fall inside it — otherwise that screen shows the
+            // system wallpaper next to ours.
+            let covered = dx >= vx
+                && dy >= vy
+                && dx + dw <= vx + vw
+                && dy + dh <= vy + vh;
+            let center = platform::monitors::from_point(m.x + m.width / 2, m.y + m.height / 2);
+            let roundtrip = center
+                .as_ref()
+                .map(|h| h.index == m.index)
+                .unwrap_or(false);
+            let _ = writeln!(
+                out,
+                "  #{}{} {} {}x{}@{}dpi(scale={:.2}) work={}x{}+{}+{} dock=({},{},{}x{}) {}",
+                m.index,
+                if m.is_primary { "*" } else { "" },
+                m.name,
+                m.width,
+                m.height,
+                m.dpi,
+                m.scale(),
+                m.work_width,
+                m.work_height,
+                m.work_x,
+                m.work_y,
+                dx,
+                dy,
+                dw,
+                dh,
+                if !covered {
+                    "OFF-VIRTUAL-DESKTOP"
+                } else if !roundtrip {
+                    "HIT-TEST-MISMATCH"
+                } else {
+                    "ok"
+                }
+            );
+        }
+        let _ = writeln!(
+            out,
+            "dock anchor: settings.monitor={} resolves to #{} ({}); align={} y_offset={} custom_x={}",
+            dock_cfg.settings.monitor,
+            anchor,
+            platform::monitors::at(dock_cfg.settings.monitor).name,
+            dock_cfg.settings.align,
+            dock_cfg.settings.y_offset,
+            dock_cfg.settings.custom_x
+        );
+        let _ = writeln!(out, "topology summary: {}", platform::monitors::summary());
+    }
     let _ = writeln!(out, "==== end ====");
     let _ = std::fs::write(&log_path, &out);
     print!("{out}");

@@ -1354,21 +1354,6 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         if w < 80 || h < 60 {
             return None;
         }
-        // skip only TRUE desktop-covering ghosts (≥95% of the display the
-        // window actually sits on). The old 2000x1000 heuristic also
-        // swallowed maximized windows on 2560x1440 — the most common case
-        // for edge splash; comparing against the primary alone would do the
-        // same thing to a full-screen window on a second monitor.
-        let center = super::monitors::from_point(
-            rc.left + w / 2,
-            rc.top + h / 2,
-        )
-        .unwrap_or_else(super::monitors::primary);
-        if (w as i64) * (h as i64) * 100
-            >= (center.width as i64) * (center.height as i64) * 95
-        {
-            return None;
-        }
         Some(rc)
     }
 
@@ -1401,7 +1386,23 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
                 }
             }
         }
-        read_rect(hwnd)
+        let rc = read_rect(hwnd)?;
+        let w = (rc.right - rc.left) as i64;
+        let h = (rc.bottom - rc.top) as i64;
+        // Desktop-covering *ghosts* (the shell's invisible ink / island
+        // overlays) are not UI surfaces. Requiring click-through is the whole
+        // point: a maximized app covers 97-98% of its display and must still
+        // count as an occluder, which is exactly what the earlier area-only
+        // rule got wrong. Compared against the display the window sits on, so
+        // a full-screen window on a second monitor is judged by that monitor.
+        let center = super::monitors::from_point(rc.left + (w / 2) as i32, rc.top + (h / 2) as i32)
+            .unwrap_or_else(super::monitors::primary);
+        let ghost = ex & WS_EX_TRANSPARENT != 0
+            && w * h * 100 >= (center.width as i64) * (center.height as i64) * 95;
+        if ghost {
+            return None;
+        }
+        Some(rc)
     }
 
     struct Item {
@@ -1563,6 +1564,7 @@ pub fn weather_occluders_debug() -> String {
         fn IsIconic(hwnd: HWND) -> i32;
         fn GetWindowRect(hwnd: HWND, rect: *mut Rc) -> i32;
         fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
+        fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
         fn GetWindow(hwnd: HWND, ucmd: u32) -> HWND;
     }
     #[repr(C)]
@@ -1581,10 +1583,11 @@ pub fn weather_occluders_debug() -> String {
     let _ = writeln!(out, "first hwnd = {hwnd:#x}, self_pid = {self_pid}");
     let mut guard = 0i32;
     let mut seen = 0usize;
+    let mut covering = 0usize;
     while hwnd != 0 && guard < 400 {
         guard += 1;
         seen += 1;
-        if seen <= 25 {
+        if seen <= 40 {
             let cls = class_name(hwnd);
             let visible = unsafe { IsWindowVisible(hwnd) };
             let iconic = unsafe { IsIconic(hwnd) };
@@ -1596,18 +1599,45 @@ pub fn weather_occluders_debug() -> String {
             };
             let got = unsafe { GetWindowRect(hwnd, &mut rc) };
             let ex = unsafe { GetWindowLongPtrW(hwnd, -20) };
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            // Same display-relative ratio the sampler's "desktop ghost" rule
+            // uses, so a maximized app that gets swallowed is visible here.
+            let ratio = if got != 0 && w > 0 && h > 0 {
+                let m = super::monitors::from_point(rc.left + w / 2, rc.top + h / 2)
+                    .unwrap_or_else(super::monitors::primary);
+                let pct =
+                    (w as i64 * h as i64 * 100) / (m.width as i64 * m.height as i64).max(1);
+                if pct >= 95 {
+                    covering += 1;
+                }
+                pct
+            } else {
+                -1
+            };
             let _ = writeln!(
                 out,
-                "#{seen} hwnd={hwnd:#x} class='{cls}' visible={visible} iconic={iconic} rect=({},{},{},{}) got={got} ex={ex:#x}",
+                "#{seen} hwnd={hwnd:#x} class='{cls}' pid_self={} visible={visible} iconic={iconic} rect=({},{},{},{}) cover={ratio}% ex={ex:#x}",
+                unsafe {
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(hwnd, &mut p);
+                    p == self_pid
+                },
                 rc.left,
                 rc.top,
-                rc.right - rc.left,
-                rc.bottom - rc.top
+                w,
+                h
             );
         }
-        hwnd = unsafe { GetWindow(hwnd, 5) };
+        // GW_HWNDNEXT (2) walks the top-level Z-order. The old 5 = GW_OWNER
+        // stopped after the first window, which made this dump look like the
+        // enumeration itself was broken.
+        hwnd = unsafe { GetWindow(hwnd, 2) };
     }
-    let _ = writeln!(out, "walked {seen} windows in {guard} iterations");
+    let _ = writeln!(
+        out,
+        "walked {seen} windows in {guard} iterations, {covering} cover >=95% of their display (sampler skips those)"
+    );
     out
 }
 

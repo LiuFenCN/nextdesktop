@@ -143,6 +143,12 @@ fn work_area_of(hwnd: isize) -> Rect {
     } else {
         crate::platform::monitors::at(crate::dock::load().settings.monitor)
     };
+    work_rect(&m)
+}
+
+/// A display's work area in screen-absolute px (a monitor left of the primary
+/// has negative bounds).
+fn work_rect(m: &crate::platform::monitors::Monitor) -> Rect {
     Rect {
         left: m.work_x,
         top: m.work_y,
@@ -549,10 +555,62 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
 /// Where the dock belongs right now: (x, y, w, h) in screen-absolute px on the
 /// display it sits on.
 fn dock_rect(sh: &SharedDock) -> (i32, i32, i32, i32) {
-    let wa = work_area_of(sh.hwnd);
-    let x = align_x(&sh.align, &wa, sh.width, sh.custom_x);
-    let y = wa.bottom - sh.height - dpix(4, sh.scale) - sh.y_off;
-    (x, y, sh.width, sh.height)
+    dock_rect_for(
+        &work_area_of(sh.hwnd),
+        &sh.align,
+        sh.custom_x,
+        sh.width,
+        sh.height,
+        sh.y_off,
+        sh.scale,
+    )
+}
+
+/// The placement rule, split out from the live window so `--selftest` can
+/// predict where the dock would land on every display.
+fn dock_rect_for(
+    wa: &Rect,
+    align: &str,
+    custom_x: i32,
+    width: i32,
+    height: i32,
+    y_off: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let x = align_x(align, wa, width, custom_x);
+    let y = wa.bottom - height - dpix(4, scale) - y_off;
+    (x, y, width, height)
+}
+
+/// Where the dock would sit on `m` for the current settings, without touching
+/// a window. `pins`/`runs` are the icon counts the strip would draw.
+pub(crate) fn dock_preview(
+    m: &crate::platform::monitors::Monitor,
+    st: &crate::dock::DockSettings,
+    pins: usize,
+    runs: usize,
+) -> (i32, i32, i32, i32) {
+    let scale = m.scale();
+    let icon_size = dpix(st.icon_size, scale);
+    let spacing = dpix(st.icon_spacing, scale);
+    let width = compute_width(
+        icon_size,
+        spacing,
+        pins,
+        runs,
+        scale,
+        st.show_clock,
+        st.show_weather,
+    );
+    dock_rect_for(
+        &work_rect(m),
+        &st.align,
+        st.custom_x,
+        width,
+        dpix(DOCK_H, scale),
+        dpix(st.y_offset, scale),
+        scale,
+    )
 }
 
 /// Re-place the live window after a settings or display change. Skipped while
@@ -3515,5 +3573,106 @@ pub fn native_set_weather(temperature: String, condition: String) {
         if let Some(sh) = g.as_mut() {
             sh.weather = Some((temperature, condition, std::time::Instant::now()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{align_x, dock_preview, dock_rect_for, dpix, Rect, DOCK_H};
+    use crate::dock::DockSettings;
+    use crate::platform::monitors::Monitor;
+
+    fn wa(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect { left, top, right, bottom }
+    }
+
+    fn monitor(x: i32, y: i32, w: i32, h: i32, work_h: i32, dpi: u32) -> Monitor {
+        Monitor {
+            name: String::from(r"\\.\DISPLAY1"),
+            x,
+            y,
+            width: w,
+            height: h,
+            work_x: x,
+            work_y: y,
+            work_width: w,
+            work_height: work_h,
+            dpi,
+            is_primary: false,
+            index: 0,
+        }
+    }
+
+    /// A display placed left of the primary has negative screen coordinates;
+    /// the dock must stay in that display's own space, not snap to x>=0.
+    #[test]
+    fn centered_dock_on_a_left_monitor_keeps_negative_x() {
+        let rect = dock_rect_for(&wa(-1920, 0, 0, 1040), "center", -1, 600, 64, 0, 1.0);
+        assert_eq!(rect, (-1260, 972, 600, 64));
+    }
+
+    /// 8px inset from the work-area edge — and the work area, not the full
+    /// screen, is what the taskbar shrinks.
+    #[test]
+    fn right_align_insets_from_the_work_area() {
+        let (x, y, ..) = dock_rect_for(&wa(0, 0, 1920, 1040), "right", -1, 600, 64, 0, 1.0);
+        assert_eq!(x, 1920 - 600 - 8);
+        assert_eq!(y, 1040 - 64 - 4);
+        let (_, y_off_by_setting, ..) =
+            dock_rect_for(&wa(0, 0, 1920, 1040), "right", -1, 600, 64, 30, 1.0);
+        assert_eq!(y_off_by_setting, y - 30);
+    }
+
+    #[test]
+    fn left_align_offsets_from_the_work_area_origin() {
+        let (x, ..) = dock_rect_for(&wa(2560, 0, 4480, 1440), "left", -1, 600, 64, 0, 1.0);
+        assert_eq!(x, 2568);
+    }
+
+    /// align == "custom" trusts a dragged x, but a stale value from an
+    /// unplugged display must not park the dock off-screen.
+    #[test]
+    fn stale_custom_x_is_clamped_into_the_anchor_display() {
+        let right = wa(1920, 0, 3840, 1080);
+        assert_eq!(dock_rect_for(&right, "custom", 100, 600, 64, 0, 1.0).0, 1920);
+        assert_eq!(
+            dock_rect_for(&right, "custom", 9999, 600, 64, 0, 1.0).0,
+            3840 - 600
+        );
+        assert_eq!(align_x("custom", &right, 600, 2200), 2200);
+    }
+
+    /// The preview is what `--selftest` prints per display, so it has to agree
+    /// with the live placement path on size and work-area anchoring.
+    #[test]
+    fn preview_scales_the_strip_with_the_display_dpi() {
+        let st = DockSettings::default();
+        let full = monitor(0, 0, 1920, 1080, 1040, 96);
+        let hidpi = monitor(0, 0, 1920, 1080, 1040, 144);
+        let (x1, y1, w1, h1) = dock_preview(&full, &st, 6, 2);
+        let (x2, y2, w2, h2) = dock_preview(&hidpi, &st, 6, 2);
+        assert_eq!(h1, DOCK_H);
+        assert_eq!(h2, dpix(DOCK_H, 1.5));
+        assert!(w2 > w1, "150% DPI must widen the capsule");
+        // Bottom-anchored: the taller strip starts higher, staying inside the
+        // work area of both displays.
+        assert!(y2 < y1);
+        assert!(x1 >= 0 && x2 >= 0);
+        assert!(x1 + w1 <= 1920 && x2 + w2 <= 1920);
+    }
+
+    #[test]
+    fn preview_widens_with_more_icons_and_system_areas() {
+        let st = DockSettings::default();
+        let m = monitor(0, 0, 1920, 1080, 1040, 96);
+        let base = dock_preview(&m, &st, 3, 0).2;
+        assert!(dock_preview(&m, &st, 6, 0).2 > base);
+        assert!(dock_preview(&m, &st, 6, 4).2 > dock_preview(&m, &st, 6, 0).2);
+        let mut clock_off = st.clone();
+        clock_off.show_clock = false;
+        assert!(dock_preview(&m, &clock_off, 3, 0).2 < base);
+        let mut weather = st.clone();
+        weather.show_weather = true;
+        assert!(dock_preview(&m, &weather, 3, 0).2 > base);
     }
 }
