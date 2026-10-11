@@ -1,5 +1,43 @@
 # NexDesk 开发日志
 
+## 2026-10-12 · 退出后桌面恢复不回:三个叠在一起的坑
+
+现象是退出 NexDesk 后壁纸没换回去。真正的原因不是一个,是三个叠在一起,任修一个都还会坏:
+
+1. **异步 SPI 撞上进程退出**。`set_system_wallpaper` 把 `SystemParametersInfoW` 丢给一个后台
+   SPI 线程(容量 4 的 sync_channel,`try_send` 还不看结果)。壁纸切换路径要它异步是为了不卡首帧,
+   但还原只在 `RunEvent::Exit` 跑一次,那里 closure 一返回进程就几乎立刻死了——最后一次换壁纸
+   根本没发出去就被杀掉。所以还原专用 `set_system_wallpaper_blocking`,同步等 SPI 落定。
+2. **`original_wallpaper` 从来没抓到过**。读真实的 `nexdesk-config.json` 发现这个字段是空的。
+   抓原壁纸发生在 `ensure_default_wallpaper` 里,只在为空时抓一次;要是那一次没抓到(时序、或
+   注册表当时就是空),之后永远没有原图可还原。没有原图时,现在回落到 `windows_default_wallpaper()`
+   (按 `%SystemRoot%\Web\Wallpaper\…\img0.jpg` 探测),而不是干脆不恢复。
+3. **自我污染**。注册表里当时存的是一张 NexDesk 自家目录的图,于是"抓原壁纸"把自家壁纸当成了
+   原图写进配置,下次还原又换回自家图,桌面永远出不去。`ensure_default_wallpaper` 现在用
+   `is_our_wallpaper` 比对目录前缀,自家图一律不记为原图。
+
+维持既有决定:还原仍然是退出/脏退出时自动跑,不加任何手动入口(只读探针除外)。日志会打
+`restore: wallpaper reset to … (captured original / Windows default)`,真机验证就认这行。
+
+## 2026-10-12 · 双击桌面空白处隐藏/显示图标:钩子根本不上报双击
+
+这功能之前"存在但完全不动",不是缺实现,是死代码。`WH_MOUSE_LL` 低层鼠标钩子只会上报
+`WM_MOUSEMOVE` 和按下/抬起,双击的第二次按下是系统在钩子**之后**才合并成 `WM_LBUTTONDBLCLK`
+的,所以那个 `wparam == WM_LBUTTONDBLCLK` 分支永远进不去(右键能用,是因为 `WM_RBUTTONUP` 本身就是
+LL 事件)。
+
+改成在钩子里从连续两次 `WM_LBUTTONDOWN` 自己合成双击:按 `GetDoubleClickTime()` 的时间窗 + 8px
+位置容差判定。钩子照旧只干最便宜的事——原子 swap 比较时间戳和打包成一个 u64 的坐标,加一次
+`WindowFromPoint` + `is_desktop_hwnd`,不锁、不 spawn、不解码。双击间隔在安装时用
+`GetDoubleClickTime` 缓存进 `DBLCLICK_MS`,不在每次点击现调;取到 0 兜底 500ms(否则 0 容差会把
+单击当双击)。
+
+判"点的是图标还是空白"放在 worker 上做,不能进钩子:用 `LVM_GETSELECTEDCOUNT`(LVM_FIRST+14)
+`SendMessage` 问 Explorer 的 `SysListView32` 当前选中数。它只传整数不跨进程传指针结构(这正是
+`LVM_HITTEST` 跨进程会静默失败的原因),所以安全。选中数 > 0 说明双击落在图标上,交回 Explorer,
+不改图标状态;图标已隐藏时列表窗本就不可见,任何桌面双击都表示"要显示回来",此时跳过选中判定。
+探针拿不到列表窗时保守返回"有选中",宁可不隐藏,也不误把用户正要双击的图标藏掉。
+
 ## 2026-10-12 · 天气特效改二次元：先否掉"下素材"这条路的隐藏账单
 
 用户原话"天气效果做的好烂,能不能像二次元那种风格,素材你去找点免费的"。前半是明确的美术
