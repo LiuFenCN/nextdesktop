@@ -58,13 +58,32 @@ WebView2 一起建好的，它发生在 setup 之前，所以那一段现在有�
 线程，还是开机建一次 —— worker 线程运行时建窗正是当年 deadlock 的原因），只是
 不再是 setup 的一部分。
 
-`main` 窗口那 1391ms 需要另一次决策：它是 `tauri.conf.json` 声明的，`.build()` 里
-连 WebView2 一起建好，藏在 setup 之前。要把它变成按需创建，等于改"双击之后设置窗
-口自己弹出来"这个行为，得先问过用户。
+`main` 窗口那 1391ms 是另一个决策：它由 `tauri.conf.json` 声明，`.build()` 里连
+WebView2 一起建好，钱花在 setup 之前。要改成按需创建，等于取消"双击之后设置窗口
+自己弹出来"这个行为 —— 问过，用户点头了。
 
-验证：`cargo check --all-targets` 0 warning，26 个单测全过。上面那份 2.03s 时间戳来自
-已重新暂存的 `NexDesk.exe`（Ready 改动在内）；这一节的预热换位要等应用退出后再跑一次
-`scripts/build.cmd` 才进得了那份 exe。
+- `tauri.conf.json` 的 `"windows"` 现在是空数组。没有 `deferred`/`skip` 这种标志，
+  只能真的不声明。
+- 新增 `platform::ensure_settings()`：自带 builder，不走 `ensure_window` —— 设置窗
+  要标题栏、要进任务栏、不要透明，而壁纸/面板/开始菜单那三个正好相反。
+  `open_settings_panel()`（托盘菜单「显示」、托盘左键、dock 右键「设置」）先 ensure
+  再 unminimize/show/set_focus。确认过 Tauri v2 不会因为"最后一个窗口没了"退出：
+  `manager::on_window_close` 只是把 label 从表里摘掉，没有隐藏的后半段。
+- 顺手补掉一个倒退：单实例逻辑靠 `FindWindowW("NexDesk")` 把第二次双击变成"抬起
+  设置窗"。现在开机根本没这个窗口，第二实例就成了"什么都没发生"，而那不叫防重复
+  启动，那叫像崩了。改成命名自动重置事件 `NexDeskOpenSettings`：老实例一个线程挂
+  在 `WaitForSingleObject(INFINITE)` 上（不烧 CPU），第二实例 `OpenEventW + SetEvent`
+  把它叫醒去开设置。`CreateEventW/SetEvent/WaitForSingleObject` 的签名跟 `box_watch`
+  那份逐字一致 —— 同一个 crate 里同名 FFI 符号只允许一种签名，改了就是 warning。
+
+代价写在这儿，别装看不见：第一次点开设置要多等一次 WebView2 初始化，日志里
+`settings window: created on demand in Nms` 就是它。要不要在 `Ready` 里把这笔钱
+提前付掉（壁纸之后、用户看不见的地方），等那条数字出来再定。
+
+验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/check.cmd`
+`All checks passed`。上面那份 2.03s 来自已暂存的 `NexDesk.exe`（Ready 改动在内）；
+预热换位和这次的去窗口化还在应用外面 —— 运行中的实例先从托盘退出一次，
+`scripts/build.cmd` 才换得动仓库根那个 exe，顺带把 `exit:` 那三行数字带回来。
 
 ## 2026-10-11 · 天气链路：抓取被挂件的开关挡住了，预览被十分钟后的轮询改掉
 

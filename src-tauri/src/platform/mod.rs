@@ -630,17 +630,55 @@ fn fit_start_window(_w: &tauri::WebviewWindow, _d: &Option<()>) -> (f64, f64) {
 fn place_start_window(_w: &tauri::WebviewWindow, _d: &Option<()>, _lw: f64, _lh: f64) {}
 
 /// Bring the settings UI to the front (dock context menu): the main
-/// window hosts the real settings cards.
+/// window hosts the real settings cards. Created here on first use — see
+/// `ensure_settings` for why it is no longer part of startup.
 pub fn open_settings_panel() {
     if let Some(app) = current_app() {
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || {
+            if let Err(e) = ensure_settings(&app2) {
+                crate::blog(&format!("settings window: create failed — {e}"));
+                return;
+            }
             if let Some(w) = app2.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
             }
         });
+    }
+}
+
+/// The settings window, on demand.
+///
+/// It used to be declared in `tauri.conf.json`, which builds it (and its
+/// WebView2) inside `.build()` — before `setup` even runs. Measured: 1391 ms of
+/// a 2033 ms launch went to a window most launches never open. Own builder
+/// rather than `ensure_window`, because this one wants a title bar, a taskbar
+/// entry and no transparency.
+pub fn ensure_settings(app: &AppHandle) -> Result<(), String> {
+    if app.get_webview_window("main").is_some() {
+        return Ok(());
+    }
+    let began = std::time::Instant::now();
+    let built = tauri::webview::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("NexDesk")
+    .inner_size(980.0, 720.0)
+    .resizable(true)
+    .build();
+    match built {
+        Ok(_) => {
+            crate::blog(&format!(
+                "settings window: created on demand in {}ms",
+                began.elapsed().as_millis()
+            ));
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
     }
 }
 

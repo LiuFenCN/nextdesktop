@@ -1481,6 +1481,14 @@ pub fn run() {
                 ShowWindow(hwnd, 9); // SW_RESTORE
                 SetForegroundWindow(hwnd);
             }
+            // The settings window is built on demand now, so on a desktop where
+            // nobody has opened it yet there is no window to raise at all. Ask
+            // the running instance to open it instead of the double-click
+            // looking like nothing happened.
+            #[cfg(windows)]
+            if hwnd == 0 && !signal_open_settings() {
+                blog("second launch: no settings window to raise and no listener to wake");
+            }
             return;
         }
     }
@@ -1488,6 +1496,8 @@ pub fn run() {
         selftest();
         return;
     }
+    #[cfg(windows)]
+    start_open_settings_listener();
     // Split of the time `setup entered` reports: everything above is our own
     // startup work (data root, one config parse, the single-instance mutex),
     // everything from here on is Tauri/WebView2 — building the context and the
@@ -1818,6 +1828,76 @@ fn startup_ms() -> u128 {
     STARTED.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
 }
 
+/// Second half of the on-demand settings window: with no window built at
+/// launch, a second double-click may find no window to raise at all, so it
+/// signals this named event and the running instance opens the settings UI.
+/// Auto-reset — one launch wakes exactly one window.
+///
+/// The handle types here deliberately match `box_watch`'s kernel32 declarations:
+/// the same symbol may only be declared one way per crate.
+#[cfg(windows)]
+fn signal_open_settings() -> bool {
+    use std::ffi::c_void;
+    extern "system" {
+        fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn SetEvent(handle: *mut c_void) -> i32;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    use std::os::windows::ffi::OsStrExt as _;
+    let name: Vec<u16> = std::ffi::OsStr::new("NexDeskOpenSettings")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        // EVENT_MODIFY_STATE
+        let h = OpenEventW(0x0002, 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        let ok = SetEvent(h) != 0;
+        CloseHandle(h as isize);
+        ok
+    }
+}
+
+/// The waiting half of `signal_open_settings`: one thread parked on
+/// `WaitForSingleObject(INFINITE)` costs nothing until a second launch asks.
+#[cfg(windows)]
+fn start_open_settings_listener() {
+    use std::ffi::c_void;
+    extern "system" {
+        fn CreateEventW(
+            sa: *mut c_void,
+            manual_reset: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+    }
+    use std::os::windows::ffi::OsStrExt as _;
+    std::thread::Builder::new()
+        .name("nexdesk-open-settings".into())
+        .spawn(|| {
+            let name: Vec<u16> = std::ffi::OsStr::new("NexDeskOpenSettings")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) };
+            if h.is_null() {
+                return;
+            }
+            loop {
+                // WAIT_OBJECT_0 = 0; anything else is WAIT_FAILED, and spinning
+                // on that would burn a core for the rest of the session.
+                if unsafe { WaitForSingleObject(h, u32::MAX) } != 0 {
+                    return;
+                }
+                platform::open_settings_panel();
+            }
+        })
+        .ok();
+}
+
 /// Debug log (`%TEMP%/nexdesk-boxes-debug.log`), appended then rotated to a
 /// single `.1` generation past ~1 MiB. Appends (O(1)) instead of rewriting
 /// the whole file — this used to be called per Win32 message.
@@ -1841,9 +1921,9 @@ fn blog(msg: &str) {
     }
 }
 
-fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu, MenuItem};
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-    use tauri::Manager;
 
     let show = MenuItem::with_id(app, "show", "显示 NexDesk", true, None::<&str>)?;
     let panel = MenuItem::with_id(app, "panel", "文件面板", true, None::<&str>)?;
@@ -1856,13 +1936,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
-            }
+            "show" => platform::open_settings_panel(),
             "panel" => {
                 platform::show_panel();
             }
@@ -1874,19 +1948,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {    use tauri::menu::{Menu
             "quit" => app.exit(0),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
+        .on_tray_icon_event(|_tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                platform::open_settings_panel();
             }
         });
 
