@@ -32,6 +32,8 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_MOUSELEAVE: u32 = 0x02A2;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
+/// Empty message — used only to wake the owner after a modal menu loop.
+const WM_NULL: u32 = 0x0000;
 const WM_NCHITTEST: u32 = 0x0084;
 /// Broadcast when the resolution or monitor topology changes.
 const WM_DISPLAYCHANGE: u32 = 0x007E;
@@ -560,6 +562,11 @@ const MENU_SYS_MEDIA: u32 = 125;
 /// Context menu payload (segment + index) for WM_COMMAND, set right before
 /// TrackPopupMenu and consumed in handle_menu_command.
 static MENU_CTX: Mutex<Option<(Segment, usize)>> = Mutex::new(None);
+
+/// One menu at a time. `TrackPopupMenu` runs a modal loop on the dock's only
+/// thread, so a second right-click arriving inside that loop would stack a
+/// nested menu that nothing can dismiss.
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn pin_cell(sh: &SharedDock) -> i32 {
     sh.icon_size + sh.spacing
@@ -2117,7 +2124,10 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_RBUTTONUP => {
             let x = (lp & 0xFFFF) as u16 as i16 as i32;
-            show_context_menu(hwnd, x, (lp >> 16) as u16 as i16 as i32);
+            if !MENU_OPEN.swap(true, Ordering::SeqCst) {
+                show_context_menu(hwnd, x, (lp >> 16) as u16 as i16 as i32);
+                MENU_OPEN.store(false, Ordering::SeqCst);
+            }
             0
         }
         WM_NCHITTEST => HTCLIENT,
@@ -2343,8 +2353,18 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
         p
     };
     // TPM_RIGHTBUTTON | TPM_RETURNCMD: the selection returns as the value.
+    crate::blog("dock: context menu opening");
     let chosen = unsafe {
-        TrackPopupMenu(menu, 0x0102, cursor.x, cursor.y, 0, hwnd, std::ptr::null())
+        let c = TrackPopupMenu(menu, 0x0102, cursor.x, cursor.y, 0, hwnd, std::ptr::null());
+        // The other half of MSDN's recipe, which was missing: the owner has to
+        // be nudged with a message once the menu returns. Without it a menu
+        // orphaned by another window taking the foreground — going fullscreen
+        // in a game is how this bit us — can leave this modal loop spinning
+        // forever: the dock stops compositing, Windows calls the process
+        // "未响应", and every other thread keeps working, so the log shows
+        // auto-switch ticking along behind a frozen bar.
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        c
     };
     unsafe {
         DestroyMenu(menu);
