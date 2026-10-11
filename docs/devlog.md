@@ -102,19 +102,30 @@ WebView2 一起建好，钱花在 setup 之前。要改成按需创建，等于�
 `NexDeskOpenSettings` 的握手在真机上验过：测试时误启了第二个实例，老实例立刻把设置
 窗弹了出来 —— 这既是验证，也是那次打扰你桌面的原因，抱歉。
 
-关闭那半边拿到的数字：
+关闭那半边最后拆成了四段。第一次退出让外面的进程监视器抓到"最后一行日志 → 进程消失"
+= **59ms**（`21:51:13.756` → `13.815`），也就是 Tauri 拆 4 个 WebView2 的实际开销 ——
+之前那个"退出卡在 WebView2 拆解上"的猜测到此为止。补上 `exit: quit clicked in tray`
+和 `exit: request delivered` 两行后再退一次：
 
 ```
-[21:07:08.901] exit: native layers stopped +0ms
-[21:07:08.945] exit: desktop detached +44ms
-[21:07:09.081] exit: clean shutdown +179ms
+[21:56:30.138] exit: quit clicked in tray
+[21:56:30.139] exit: request delivered (code=Some(0))   ← 1ms
+[21:56:30.140] exit: native layers stopped +0ms         ← 又 1ms
+[21:56:30.183] exit: desktop detached +43ms
+[21:56:30.330] exit: clean shutdown +190ms
 ```
 
-179ms 里包含 `SPI_SETDESKWALLPAPER` 还原原壁纸和任务栏 accent 复位，注册表里
-`Wallpaper` 与配置存的 `originalWallpaper` 逐字一致，还原是真的落地了。结论：**退出
-慢不在这三行之中**。剩下的候选是 Tauri 在我们 handler 之后拆 WebView2 进程的时间
-（日志看不见）和桌面重绘的观感，这两者都不能靠改 `exit` 顺序来解决，所以那条路先停手，
-等一次具体描述（黑屏一闪？dock 残留？几秒点不动？）再决定要不要动壁纸还原时机。
+`app.exit()` 只往 proxy 塞消息，那消息 1ms 就回到事件循环；`ExitRequested` 到
+`Exit` 也只有 1ms —— Tauri **没有**在中间拆窗口，窗口是在我们 handler 之后
+`cleanup_before_exit()` 里掉的。所以全链路 = 点击 1 + 1 + 我们 190 + Tauri 59
+≈ **250ms**，其中 190ms 里还包括 `SPI_SETDESKWALLPAPER` 还原原壁纸和任务栏 accent
+复位，注册表 `Wallpaper` 与配置存的 `originalWallpaper` 逐字一致，还原真的落地了。
+
+结论：**退出慢不在进程里的任何一段**。250ms 没有一段能被称作"缓慢"，剩下的可能只有
+观感 —— 我们的壁纸窗是 attach 在桌面 worker 上的子窗口，`SetParent(0)+SW_HIDE` 之后
+那块区域要由 Explorer 重画，切换瞬间可能闪一下。这一条没法从日志里证明或证伪，需要一次
+具体描述（黑屏一闪？dock 残留一块？几秒点不动？）才值得去动 `SPI_SETDESKWALLPAPER`
+的时机 —— 那是碰真桌面的动作，没有症状就对不上药。
 
 验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/check.cmd`
 `All checks passed`。上面两段时间戳来自已暂存并正在运行的 `NexDesk.exe`，本轮四个
