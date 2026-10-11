@@ -1000,7 +1000,15 @@ function BoxView(props: BoxViewProps) {
           textOverflow: "ellipsis",
           whiteSpace: "nowrap",
           pointerEvents: "none",
-          ...(listMode ? { flex: 1 } : {}),
+          // An inline span can't truncate; ellipsis only paints once the box
+          // has a bounded width. In the icon grid the cell is a grid item, so it
+          // needs `block`+`width:100%` to actually fill (and clip) that fixed
+          // track; in list mode the name is a flex child, and a flex item won't
+          // shrink below its content without `minWidth:0` — without it a long
+          // name pushes the size/type columns off the edge.
+          ...(listMode
+            ? { display: "inline-block", flex: 1, minWidth: 0 }
+            : { display: "block", width: "100%" }),
         }}
       >
         {it.name}
@@ -1240,6 +1248,11 @@ function BoxView(props: BoxViewProps) {
                   fontSize: 10.5,
                   color: cBody,
                   cursor: "default",
+                  // Grid items default to min-width:auto, which for a nowrap
+                  // label is the whole string — that blows the 72px track out
+                  // and overlaps neighbours. 0 lets the fixed track win so the
+                  // label clips instead.
+                  minWidth: 0,
                   ...selStyle,
                 }}
               >
