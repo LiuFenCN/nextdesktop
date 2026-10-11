@@ -28,6 +28,10 @@ pub use wallpaper_fx::WallpaperCompositor;
 #[cfg(windows)]
 pub use windows::set_system_wallpaper;
 #[cfg(windows)]
+pub use windows::set_system_wallpaper_blocking;
+#[cfg(windows)]
+pub use windows::windows_default_wallpaper;
+#[cfg(windows)]
 pub use windows::weather_occluders_debug;
 #[cfg(windows)]
 pub use windows::{

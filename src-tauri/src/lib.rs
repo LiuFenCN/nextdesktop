@@ -1886,8 +1886,25 @@ pub fn run() {
 fn restore_system_state(reason: &str) {
     let mut cfg = config::load();
     #[cfg(windows)]
-    if !cfg.original_wallpaper.is_empty() {
-        let _ = platform::set_system_wallpaper(&cfg.original_wallpaper);
+    {
+        // Restore the wallpaper we captured, or — if we never got a usable
+        // original (the registry was already a NexDesk image on first look) —
+        // fall back to the stock Windows wallpaper so the desktop isn't left on
+        // a random NexDesk picture. Blocking, per `set_system_wallpaper_blocking`.
+        let target = if cfg.original_wallpaper.is_empty() {
+            platform::windows_default_wallpaper().map(|p| (p, "Windows default"))
+        } else {
+            Some((cfg.original_wallpaper.clone(), "captured original"))
+        };
+        match target {
+            Some((p, kind)) => {
+                match platform::set_system_wallpaper_blocking(&p) {
+                    Ok(_) => crate::blog(&format!("restore: wallpaper reset to {p} ({kind})")),
+                    Err(e) => crate::blog(&format!("restore: wallpaper FAILED ({e})")),
+                }
+            }
+            None => crate::blog("restore: no original and no default wallpaper found — skipped"),
+        }
     }
     let _ = desktop_shell::set_desktop_icons_hidden(false);
     let _ = platform::taskbar_accent_set("off");

@@ -142,17 +142,51 @@ pub fn apply(
 }
 
 
+/// Is `candidate` one of the images NexDesk itself applies (i.e. under the
+/// configured wallpaper directory)? Used to reject self-polluted "originals".
+/// Comparison is case-insensitive and separator-insensitive on the directory
+/// prefix, because the registry stores the path however it was last set.
+fn is_our_wallpaper(candidate: &str, image_dir: &str) -> bool {
+    let dir = image_dir.trim();
+    if dir.is_empty() || candidate.trim().is_empty() {
+        return false;
+    }
+    let norm = |s: &str| -> String {
+        s.trim().replace('\\', "/").to_ascii_lowercase()
+    };
+    let mut c = norm(candidate);
+    let mut d = norm(dir);
+    while d.ends_with('/') {
+        d.pop();
+    }
+    if c == d {
+        return true;
+    }
+    if !c.ends_with('/') {
+        c.push('/');
+    }
+    c.starts_with(&format!("{d}/"))
+}
+
 /// Every launch: pick a random image from the configured wallpaper directory
 /// and apply it (OS wallpaper + engine window stay in sync). No generated
 /// art — if the user hasn't set a directory, the main window's hint tells
 /// them to and the desktop keeps its OS default.
 pub fn ensure_default_wallpaper(app: &tauri::AppHandle) {
     let mut cfg = crate::config::load();
-    // Remember the user's OS wallpaper once, so exit can restore it.
+    // Remember the user's OS wallpaper once, so exit can restore it. Two
+    // traps this has to dodge: (1) if we never capture it, exit restores
+    // nothing and the random NexDesk image stays put; (2) if we capture a path
+    // that is one of OUR OWN images (a previous launch already overwrote the
+    // registry with a picture from image_dir), we would "restore" straight
+    // back to another NexDesk image — the exact symptom. So only accept a
+    // candidate that lives outside our wallpaper directory.
     if cfg.original_wallpaper.is_empty() {
         if let Some(orig) = crate::platform::current_wallpaper_path() {
-            cfg.original_wallpaper = orig;
-            let _ = crate::config::save(&cfg);
+            if !is_our_wallpaper(&orig, &cfg.image_dir) {
+                cfg.original_wallpaper = orig;
+                let _ = crate::config::save(&cfg);
+            }
         }
     }
     let dir = cfg.image_dir.trim().to_string();
@@ -226,4 +260,42 @@ fn pick_random_image(dir: &str) -> Option<String> {
     r ^= r >> 7;
     r ^= r << 17;
     Some(files[(r as usize) % files.len()].to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_our_wallpaper;
+
+    #[test]
+    fn an_image_from_our_directory_is_rejected_as_original() {
+        // The exact broken state: registry points at a NexDesk picture, so it
+        // must not be mistaken for the wallpaper to restore back to.
+        assert!(is_our_wallpaper(
+            r"C:\Users\Public\Pictures\Wallpapers\横版壁纸\a.png",
+            r"C:\Users\Public\Pictures\Wallpapers"
+        ));
+        assert!(is_our_wallpaper(
+            r"C:\Users\Public\Pictures\Wallpapers\a.png",
+            r"C:\Users\Public\Pictures\Wallpapers\"
+        ));
+    }
+
+    #[test]
+    fn a_foreign_wallpaper_is_a_legit_original() {
+        assert!(!is_our_wallpaper(
+            r"C:\Windows\Web\Wallpaper\Windows\img0.jpg",
+            r"C:\Users\Public\Pictures\Wallpapers"
+        ));
+        // Sibling folder whose name only shares a prefix is not "ours".
+        assert!(!is_our_wallpaper(
+            r"C:\Users\Public\Pictures\Wallpapers2024\a.png",
+            r"C:\Users\Public\Pictures\Wallpapers"
+        ));
+    }
+
+    #[test]
+    fn empty_inputs_are_never_ours() {
+        assert!(!is_our_wallpaper("", r"C:\Users\Public\Pictures\Wallpapers"));
+        assert!(!is_our_wallpaper(r"C:\Users\Public\Pictures\Wallpapers\a.png", ""));
+    }
 }

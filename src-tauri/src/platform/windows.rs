@@ -1453,6 +1453,32 @@ pub fn set_system_wallpaper(path: &str) -> Result<String, String> {
     Ok(abs_str)
 }
 
+/// Restore path. Unlike the runtime setter this must NOT hand off to the
+/// detached SPI worker: on `RunEvent::Exit` the closure returns and the process
+/// dies almost immediately, so a fire-and-forget `try_send` either never gets
+/// drained or is dropped on a full queue — which is exactly why the wallpaper
+/// was left as NexDesk's image after a clean quit. Restore runs once, at the
+/// very end, so it blocks the caller until the OS has actually taken it.
+pub fn set_system_wallpaper_blocking(path: &str) -> Result<String, String> {
+    spi_set_blocking(path)
+}
+
+/// The stock Windows wallpaper, used as the restore target when NexDesk never
+/// captured a real original (the registry was already one of our own images by
+/// the time we first looked). Returns the first candidate that exists so exit
+/// still puts the desktop back to a clean OS state instead of leaving a random
+/// NexDesk picture up.
+pub fn windows_default_wallpaper() -> Option<String> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    [
+        format!(r"{root}\Web\Wallpaper\Windows\img0.jpg"),
+        format!(r"{root}\Web\Wallpaper\img0.jpg"),
+        format!(r"{root}\Web\Wallpapers\Windows\img0.jpg"),
+    ]
+    .into_iter()
+    .find(|p| std::path::Path::new(p).exists())
+}
+
 fn set_wallpaper_style_fill_cached() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
