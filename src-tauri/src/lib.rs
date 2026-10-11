@@ -1634,14 +1634,8 @@ pub fn run() {
             };
             desktop_boxes::init(app.handle());
             dock::init(app.handle());
-            platform::prewarm_start_menu(app.handle());
-            // Timed because this is the only WebView built synchronously on the
-            // main thread during setup. If startup still feels slow after the
-            // boxes restore stopped sleeping, this is the number that says so.
-            blog(&format!(
-                "startup: start-menu webview warm +{}ms",
-                startup_ms()
-            ));
+            // The start menu's WebView is prewarmed at Ready, right after the
+            // wallpaper is up — see `RunEvent::Ready` below.
             platform::start();
             setup_tray(app)?;
             desktop_shell::install_desktop_dblclick_hook();
@@ -1712,7 +1706,19 @@ pub fn run() {
         .expect("error while building NexDesk")
         .run(|app_handle, event| {
             match event {
-                RunEvent::Ready => restore_boxes_layer(app_handle),
+                RunEvent::Ready => {
+                    restore_boxes_layer(app_handle);
+                    // Second: the start menu costs ~390 ms of WebView build
+                    // time, and the user cannot see it. It used to run inside
+                    // setup, i.e. before the desktop had a wallpaper. Still the
+                    // main thread, still created once up front (runtime
+                    // creation from a worker thread is what used to deadlock).
+                    platform::prewarm_start_menu(app_handle);
+                    blog(&format!(
+                        "startup: start-menu webview warm +{}ms",
+                        startup_ms()
+                    ));
+                }
                 RunEvent::Exit => {
                     // 关闭缓慢 gets logged step by step, so the slow one is a
                     // number in the debug log instead of a guess.

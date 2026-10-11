@@ -52,8 +52,19 @@ WebView2 一起建好的，它发生在 setup 之前，所以那一段现在有�
 壁纸这一路从 2.97s 到 2.03s，凭空等的 1.5s 没了；剩下的两处候选（`main` 窗口的
 提前创建、开始菜单预热）现在有数字可挑。
 
-验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/build.cmd` 重新
-暂存了仓库根的 `NexDesk.exe`。
+挑得到的那一项已经挑了：`prewarm_start_menu` 一个人 388ms，而且排在壁纸之前 ——
+用户看不见开始菜单，却要先为它等半秒。搬到 `RunEvent::Ready`，排在
+`restore_boxes_layer` 后面：看得见的层先落地，看不见的预热排队。线程没变（还是主
+线程，还是开机建一次 —— worker 线程运行时建窗正是当年 deadlock 的原因），只是
+不再是 setup 的一部分。
+
+`main` 窗口那 1391ms 需要另一次决策：它是 `tauri.conf.json` 声明的，`.build()` 里
+连 WebView2 一起建好，藏在 setup 之前。要把它变成按需创建，等于改"双击之后设置窗
+口自己弹出来"这个行为，得先问过用户。
+
+验证：`cargo check --all-targets` 0 warning，26 个单测全过。上面那份 2.03s 时间戳来自
+已重新暂存的 `NexDesk.exe`（Ready 改动在内）；这一节的预热换位要等应用退出后再跑一次
+`scripts/build.cmd` 才进得了那份 exe。
 
 ## 2026-10-11 · 天气链路：抓取被挂件的开关挡住了，预览被十分钟后的轮询改掉
 
