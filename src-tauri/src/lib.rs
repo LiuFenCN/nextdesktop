@@ -1440,6 +1440,7 @@ fn suspend_status() -> serde_json::Value {
 }
 
 pub fn run() {
+    let _ = STARTED.set(std::time::Instant::now());
     // Resolve the app data root ONCE, before any module reads its config.
     // On a fresh machine this is %APPDATA%\com.nexdesk.app, not the
     // developer's checkout path — every previous version hardcoded
@@ -1589,10 +1590,11 @@ pub fn run() {
             }));
             platform::cleanup_temp_wallpapers();
             blog(&format!(
-                "startup: NexDesk {} ({}) root={}",
+                "startup: NexDesk {} ({}) root={} setup entered +{}ms",
                 env!("CARGO_PKG_VERSION"),
                 if cfg!(debug_assertions) { "debug" } else { "release" },
-                paths::root().display()
+                paths::root().display(),
+                startup_ms()
             ));
             // Dirty-exit repair: the marker is written now and deleted on
             // RunEvent::Exit. A leftover whose pid is gone means the last
@@ -1628,11 +1630,19 @@ pub fn run() {
             desktop_boxes::init(app.handle());
             dock::init(app.handle());
             platform::prewarm_start_menu(app.handle());
+            // Timed because this is the only WebView built synchronously on the
+            // main thread during setup. If startup still feels slow after the
+            // boxes restore stopped sleeping, this is the number that says so.
+            blog(&format!(
+                "startup: start-menu webview warm +{}ms",
+                startup_ms()
+            ));
             platform::start();
             setup_tray(app)?;
             desktop_shell::install_desktop_dblclick_hook();
             desktop_shell::spawn_hotkey_thread();
-            restore_boxes_layer(app.handle().clone());
+            // The boxes/wallpaper restore waits for RunEvent::Ready (see
+            // `restore_boxes_layer`) so it runs after setup, on the main thread.
             // Folder notifications for the boxes: an Explorer drop lands in
             // ~1 s instead of waiting for the layer's next 5 s re-list.
             #[cfg(windows)]
@@ -1682,6 +1692,7 @@ pub fn run() {
             spawn_weather_refresher(app.handle().clone());
             // Daily desktop backup (keeps 7).
             desktop_boxes::backup_daily();
+            blog(&format!("startup: setup done +{}ms", startup_ms()));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1695,16 +1706,30 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building NexDesk")
         .run(|app_handle, event| {
-            if let RunEvent::Exit = event {
-                let state = app_handle.state::<AppState>();
-                #[cfg(windows)]
-                {
-                    state.rain.lock().unwrap().stop();
-                    state.compositor.lock().unwrap().stop();
+            match event {
+                RunEvent::Ready => restore_boxes_layer(app_handle),
+                RunEvent::Exit => {
+                    // 关闭缓慢 gets logged step by step, so the slow one is a
+                    // number in the debug log instead of a guess.
+                    let began = std::time::Instant::now();
+                    let elapsed = || began.elapsed().as_millis();
+                    let state = app_handle.state::<AppState>();
+                    #[cfg(windows)]
+                    {
+                        state.rain.lock().unwrap().stop();
+                        state.compositor.lock().unwrap().stop();
+                        blog(&format!(
+                            "exit: native layers stopped +{}ms",
+                            elapsed()
+                        ));
+                    }
+                    platform::detach_desktop(app_handle, &state);
+                    blog(&format!("exit: desktop detached +{}ms", elapsed()));
+                    restore_system_state("exit");
+                    config::clear_run_marker();
+                    blog(&format!("exit: clean shutdown +{}ms", elapsed()));
                 }
-                platform::detach_desktop(app_handle, &state);
-                restore_system_state("exit");
-                config::clear_run_marker();
+                _ => {}
             }
         });
 }
@@ -1735,14 +1760,22 @@ fn restore_system_state(reason: &str) {
 }
 
 /// Re-enable the interactive boxes layer if it was on last session.
-/// Runs after a short delay so the wallpaper webview is loaded and can
-/// report its box rects for hit-testing.
-fn restore_boxes_layer(app: AppHandle) {
+///
+/// Runs from `RunEvent::Ready` — after `setup` has finished and on the thread
+/// that owns the event loop. That is the real signal this used to fake with a
+/// fixed 1500 ms sleep: the boxes UI lives *inside* the wallpaper window, so
+/// the box rects can only be reported after `ensure_wallpaper` creates it, and
+/// waiting beforehand bought nothing but latency. Creating it here instead of on
+/// a worker thread matters too — window creation from a non-main thread only
+/// queues the request, so the `get_webview_window("wallpaper")` right after it
+/// could still see nothing and leave the desktop without a wallpaper.
+fn restore_boxes_layer(app: &AppHandle) {
     let file = desktop_boxes::load_boxes();
     blog(&format!(
-        "restore: layer_enabled={} boxes={}",
+        "restore: layer_enabled={} boxes={} +{}ms",
         file.layer_enabled,
-        file.boxes.len()
+        file.boxes.len(),
+        startup_ms()
     ));
     if !file.layer_enabled {
         return;
@@ -1752,19 +1785,26 @@ fn restore_boxes_layer(app: AppHandle) {
         let _ = desktop_shell::set_desktop_icons_hidden(true);
     }
     platform::set_enabled(true);
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        if let Err(e) = platform::ensure_wallpaper(&app) {
-            blog(&format!("restore: ensure_wallpaper failed: {e}"));
-            return;
-        }
-        blog("restore: wallpaper window created");
-        let state = app.state::<AppState>();
-        match platform::show_engine_wallpaper(&app, &state) {
-            Ok(()) => blog("restore: engine wallpaper shown"),
-            Err(e) => blog(&format!("restore: show_engine_wallpaper failed: {e}")),
-        }
-    });
+    if let Err(e) = platform::ensure_wallpaper(app) {
+        blog(&format!("restore: ensure_wallpaper failed: {e}"));
+        return;
+    }
+    blog(&format!("restore: wallpaper window created +{}ms", startup_ms()));
+    let state = app.state::<AppState>();
+    match platform::show_engine_wallpaper(app, &state) {
+        Ok(()) => blog(&format!("restore: engine wallpaper shown +{}ms", startup_ms())),
+        Err(e) => blog(&format!("restore: show_engine_wallpaper failed: {e}")),
+    }
+}
+
+/// Process-entry instant, stamped on the first line of `run()`. Every startup
+/// log line carries `+Nms` from it, because "启动缓慢" is measured from the
+/// double-click, not from `setup` — without this the seconds spent before
+/// setup even ran (loader, WebView2, config parse) were invisible.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn startup_ms() -> u128 {
+    STARTED.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
 }
 
 /// Debug log (`%TEMP%/nexdesk-boxes-debug.log`), appended then rotated to a

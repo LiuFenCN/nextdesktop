@@ -1,5 +1,44 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 启动慢的那 1.5 秒，等的是一个还不存在的窗口
+
+`startup → restore: engine wallpaper shown` 在最近四次启动里是 1.4–5.1 秒，
+其中固定的一段来自 `restore_boxes_layer`：
+
+```
+[06:42:51.876] startup: NexDesk 0.1.0 (debug) root=…
+[06:42:52.128] restore: layer_enabled=true boxes=5
+[06:42:53.654] restore: wallpaper window created     ← +1526ms，全是 sleep(1500)
+[06:42:54.841] restore: engine wallpaper shown
+```
+
+那 1500ms 的注释写的是"等壁纸 WebView 加载完，好把盒子的 rect 报上来"。可盒子 UI
+就住在壁纸窗口**里面** —— rect 只可能在 `ensure_wallpaper` 建窗之后才有人报，等在建窗
+之前等的不是页面加载，是一段凭空的时间。真正的就绪信号早就存在：`boxes_report_rects`
+→ `platform::set_rects` → `poke()` 会把命中测试线程叫醒。删掉。
+
+删掉之后露出第二个缺陷，是这段 sleep 一直在掩护的：`ensure_wallpaper` 跑在
+`async_runtime::spawn` 的 worker 线程上，而 Tauri 在非主线程建窗只是把请求塞进
+event-loop proxy 就返回（`send_user_message`：`current_thread == main_thread_id` 才
+同步执行）。所以紧跟着的 `get_webview_window("wallpaper")` 完全可能还是 `None`，
+`show_engine_wallpaper` 于是"成功"却什么都没做 —— 日志里那句 shown 有 168ms 也有
+1.19s，就是这个race。现在整段搬到 `RunEvent::Ready`：setup 已经跑完、事件循环自己的
+线程、没有第二个建窗者，`ensure_wallpaper` 同步落地，后面那句 show 才真的看得见窗口。
+顺带把开机时序摆正：天气层是 `spawn_blocking` 起的，如今壁纸窗先建好，雨层再挂上去。
+
+关闭那半边这次**只测不改**：`RunEvent::Exit` 逐步打印耗时
+（`exit: native layers stopped / desktop detached / clean shutdown +Nms`）。要改退出时的
+壁纸还原顺序就得动 `SPI_SETDESKWALLPAPER` 的时机，那是碰真桌面的动作，先拿数字再说。
+
+为了剩下的那 ~1.4s 不再是猜测，所有启动行都带 `+Nms`，起点是 `run()` 第一行
+（`STARTED`），不是 setup —— 双击到 setup 之间还有 loader/WebView2/配置解析，以前这段在
+日志里根本不存在。setup 里唯一同步建 WebView 的 `prewarm_start_menu` 单独一行
+（`startup: start-menu webview warm`），`setup done` 一行。下次真机启动就能直接看出该把
+开始菜单预热挪去哪。
+
+验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/build.cmd` 重新
+暂存了仓库根的 `NexDesk.exe`。
+
 ## 2026-10-11 · 天气链路：抓取被挂件的开关挡住了，预览被十分钟后的轮询改掉
 
 先把"天气还是有问题"变成一行能打印的事实。`--selftest` 现在输出
