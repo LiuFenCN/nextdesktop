@@ -2,11 +2,7 @@ use serde_json::json;
 
 /// Multi-provider IP geolocation. Does NOT silently fall back to Beijing.
 pub async fn geo_from_ip() -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(6))
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::weather::http_client();
 
     // Free tiers are per-IP and modest (ip-api.com is HTTP-only and capped
     // around 45 req/min, ipapi.co around 1000/day), so this list must stay
@@ -91,10 +87,7 @@ fn extract_geo(
 }
 
 pub async fn geocode_city(name: &str) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::weather::http_client();
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=8&language=zh&format=json",
         urlencoding_lite(name)

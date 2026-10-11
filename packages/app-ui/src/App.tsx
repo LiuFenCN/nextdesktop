@@ -667,18 +667,23 @@ export default function App() {
   const toggleWeather = async () => {
     const next = !cfg.weather.enabled;
     setBusy(true);
+    // The label flips now rather than when the chain finishes. The chain can
+    // still include a network fetch (cold cache), and a button that keeps saying
+    // 「开启天气层」 while it works is what read as a hang. Reverted in `catch`.
+    setCfg((c) => ({ ...c, weather: { ...c.weather, enabled: next } }));
     try {
       let summary = "无天气数据";
       let presetLabel = "clear";
       if (next) {
         // Only fetched when turning weather ON. It used to run on both paths, so
         // switching off spent a request the very moment the user said stop.
-        // `weather_fetch` applies the reading to the FX layer itself; the panel
-        // kept a second copy of those intensity rules here and the two could
+        // `weather_ensure` reuses the reading the 10-minute round already has
+        // instead of paying for a second one on every click. The panel used to
+        // keep a second copy of those intensity rules here and the two could
         // disagree, so only the unreachable-source fallback still writes a config.
         let fallback: FxConfig | null = null;
         try {
-          const w = await invoke<WeatherSnapshot>("weather_fetch", {
+          const w = await invoke<WeatherSnapshot>("weather_ensure", {
             lat: cfg.weather.lat,
             lon: cfg.weather.lon,
           });
@@ -724,8 +729,8 @@ export default function App() {
         setPreviewing(false);
         setLog("天气已关闭");
       }
-      setCfg((c) => ({ ...c, weather: { ...c.weather, enabled: next } }));
     } catch (e) {
+      setCfg((c) => ({ ...c, weather: { ...c.weather, enabled: !next } }));
       setLog(String(e));
     } finally {
       setBusy(false);

@@ -311,11 +311,42 @@ async fn weather_fetch(
     lat: f64,
     lon: f64,
 ) -> Result<weather::WeatherSnapshotDto, String> {
+    fetch_and_remember_weather(&app, lat, lon).await
+}
+
+/// The reading the weather toggle needs. It used to be `weather_fetch`, so every
+/// click spent DNS + TLS + a live API call to get weather the background round
+/// had already parked in memory minutes ago — and on a stalling network the whole
+/// panel sat disabled for the duration. Only a cold or stale cache hits the
+/// network here.
+#[tauri::command]
+async fn weather_ensure(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    lat: f64,
+    lon: f64,
+) -> Result<weather::WeatherSnapshotDto, String> {
+    let cached = state.weather.lock().unwrap().clone();
+    if let Some(snap) = cached.filter(|s| weather::reading_is_fresh(&s.fetched_at)) {
+        // Still apply it: the click is an explicit request for the real sky, so
+        // it ends a preview and clears a manual pause exactly as a fetch would.
+        apply_weather_to_fx(&app, &snap, true).await?;
+        blog("weather: toggle served from the in-memory reading (no request)");
+        return Ok(snap);
+    }
+    fetch_and_remember_weather(&app, lat, lon).await
+}
+
+async fn fetch_and_remember_weather(
+    app: &AppHandle,
+    lat: f64,
+    lon: f64,
+) -> Result<weather::WeatherSnapshotDto, String> {
     let snapshot = weather::fetch_current(lat, lon).await?;
-    remember_weather(&app, snapshot.clone());
+    remember_weather(app, snapshot.clone());
     // An explicit fetch is the user asking for the real sky, so it also ends a
     // preview and any manual pause.
-    apply_weather_to_fx(&app, &snapshot, true).await?;
+    apply_weather_to_fx(app, &snapshot, true).await?;
     Ok(snapshot)
 }
 
@@ -1559,6 +1590,7 @@ pub fn run() {
             fx_set_config,
             fx_set_schedule,
             weather_fetch,
+            weather_ensure,
             weather_last,
             config_get,
             config_set,

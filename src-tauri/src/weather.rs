@@ -128,28 +128,49 @@ struct OpenMeteoCurrent {
     is_day: i32,
 }
 
-pub async fn fetch_current(lat: f64, lon: f64) -> Result<WeatherSnapshotDto, String> {
-    // Primary + fallback endpoints (CN networks often stall on the first host).
-    let urls = [
-        format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}\
-             &current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,\
-             precipitation,rain,snowfall,cloud_cover,is_day\
-             &timezone=auto"
-        ),
-        format!(
-            "https://api.open-meteo.com/v1/forecast?latitude={lat:.3}&longitude={lon:.3}\
-             &current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,\
-             precipitation,rain,snowfall,cloud_cover,is_day\
-             &timezone=auto"
-        ),
-    ];
+/// A parked reading younger than the refresher's own cadence (10 min) is one the
+/// app can reuse instead of asking the API again. Anything unparsable or from
+/// the future counts as stale, so a clock jump backwards re-reads the sky rather
+/// than serving a reading that never expires.
+pub fn reading_is_fresh(fetched_at: &str) -> bool {
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(fetched_at) else {
+        return false;
+    };
+    chrono::Utc::now()
+        .signed_duration_since(t.with_timezone(&chrono::Utc))
+        .to_std()
+        .ok()
+        .is_some_and(|age| age < std::time::Duration::from_secs(600))
+}
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .connect_timeout(std::time::Duration::from_secs(5))
-        .build()
-        .map_err(|e| e.to_string())?;
+/// One client for the whole process. `Client::builder().build()` allocates a
+/// fresh connection pool and TLS config, so building it per request threw away
+/// the keep-alive connection the 10-minute refresher had already paid for: every
+/// weather action re-did DNS and a handshake.
+pub fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(6))
+            .connect_timeout(std::time::Duration::from_secs(3))
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+pub async fn fetch_current(lat: f64, lon: f64) -> Result<WeatherSnapshotDto, String> {
+    // One endpoint. The second candidate used to be the *same host* with the
+    // coordinates rounded to three decimals, so a stall there retried the very
+    // same request and the worst case was two full timeouts back to back — with
+    // the settings panel disabled throughout. The 10-minute round is the retry.
+    let urls = [format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}\
+         &current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m,\
+         precipitation,rain,snowfall,cloud_cover,is_day\
+         &timezone=auto"
+    )];
+
+    let client = http_client();
 
     let mut last_err = String::from("Open-Meteo 不可达");
     for url in &urls {
@@ -197,4 +218,31 @@ pub async fn fetch_current(lat: f64, lon: f64) -> Result<WeatherSnapshotDto, Str
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reading_is_fresh;
+
+    fn stamp(age_secs: i64) -> String {
+        (chrono::Utc::now() - chrono::Duration::seconds(age_secs)).to_rfc3339()
+    }
+
+    /// The toggle path may only serve the parked reading while it is younger
+    /// than the refresher's own round; older than that it goes to the network.
+    #[test]
+    fn only_a_reading_within_the_refresh_period_counts_as_fresh() {
+        assert!(reading_is_fresh(&stamp(60)));
+        assert!(reading_is_fresh(&stamp(599)));
+        assert!(!reading_is_fresh(&stamp(601)));
+        assert!(!reading_is_fresh(&stamp(3600)));
+    }
+
+    /// A clock that jumped backwards leaves the stamp in the future, which is
+    /// not a reading to keep serving forever.
+    #[test]
+    fn unparsable_and_future_timestamps_are_stale() {
+        assert!(!reading_is_fresh("not a timestamp"));
+        assert!(!reading_is_fresh(&stamp(-3600)));
+    }
 }
