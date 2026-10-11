@@ -1,5 +1,45 @@
 # NexDesk 开发日志
 
+## 2026-10-11 · 我把「启动关闭缓慢」读错了：慢的是天气层开关和壁纸封面
+
+需求原话是「天气功能还是有问题.并且启动关闭缓慢」。我把后半句当成程序启停，量了一整天
+启停 —— 那些数字本身没白拿（启停确认不是问题），但用户指的是两件别的事：天气层
+**开/关**那一下的手感，和壁纸页的**封面（预览）**出得慢。这一节记这两件。
+
+**壁纸封面**：回填代码住在设置页里 —— `pumpThumbs` 先 `await sleep(12000)`，再每批 3 张、
+批间睡 220ms、最多 60 轮，每 5 轮整份 config 重读一次。那个 12 秒和被我删掉的 1500ms
+空睡是同一个物种：一句"让启动先稳一稳"的猜测。更要命的是它跟着 `loadCfg` 跑在设置窗里，
+而设置窗刚改成按需创建 —— 开机不再有那个窗口，于是**封面永远不再回填**，壁纸页一排
+"…"占位，这才是"壁纸预览缓慢"的真身。搬到 Rust：`spawn_thumb_backfill` 在
+`RunEvent::Ready` 里排队（壁纸、开始菜单预热之后），每批 3 张、批间 300ms，剩余为 0 就
+挂在 `config::THUMB_WAKE` 上；`config::save()` 看见序列里还有没封面的项就唤醒它 ——
+唤醒写在 `save` 里而不是各个改序列的地方，因为只有那儿不会抢在写盘之前。全屏/省电挂起
+期间不干。前端删掉 `pumpThumbs` 和三处调用，改监听 `thumbs://batch`，而且只把 `thumb`
+字段合并进本地 cfg：整份覆盖会连带回滚用户还没保存的编辑（比如刚选的目录）。
+`thumbs_generate_batch` 命令没人调了，一并删掉。
+
+**天气层开关**：`toggleWeather` 串行 await 四次 IPC（`weather_fetch` → `fx_set_config` →
+`weather_set_enabled` → `weather_layer_start`），全程按钮 `disabled`，标签等最后一跳才翻
+—— 所以点下去像卡住。第一跳最贵：`weather.rs` 每次请求都 `Client::builder().build()`，
+等于把 10 分钟轮询已经建好的 keep-alive 连接丢掉，重新走一遍 DNS + TLS；超时是 10s +
+连接 5s，而两个候选 URL 是**同一个 host**、只差坐标小数位，失败要连撞两次 = 最坏 20s。
+改法三条：新增 `weather_ensure`，内存里 `state.weather` 的读数在 10 分钟内（跟轮询同
+周期）就直接用，点击路径不再等网络；进程内共享一个 `Client`（`OnceLock`），
+`weather_geo` 两处跟着复用，超时收到 6s + 3s，重复的那条候选删掉；前端标签乐观翻转，
+失败在 `catch` 里回滚。新鲜度判断带两个单测（新鲜/过期/不可解析/未来时间戳），28 个测试
+全过。
+
+诚实写下没解决的部分：冷缓存的第一次点击仍然要走网络，只是不再撞两次超时；开启之后
+还剩 `apply_weather_to_fx` → `show_surface_windows`（整屏 `SetWindowPos`）这段本地活，
+它的数字我没测 —— 如果真机上手感还是不对，下一个该切的就是这里。顺带撞见两个独立
+性能项，各开一条：dock 的 WinEvent 钩子挂了 `CREATE..REORDER` 整段（含 SHOW/HIDE），
+没人动桌面时也每 0.2~2s 重跑一次 EnumWindows；天气层开着时遮挡物有两套采样器同时在转
+（WebView 500ms + 原生雨层 400ms）。
+
+验证：`cargo check --all-targets` 0 warning，28 个单测全过，`tsc --noEmit` 干净，
+`scripts/check.cmd` `All checks passed`。两个提交：`9afdfa4`（封面回填搬进 Rust）、
+`739948a`（天气开启不再等网络）。手感要真机确认 —— 见任务 #37。
+
 ## 2026-10-11 · 启动慢的那 1.5 秒，等的是一个还不存在的窗口
 
 `startup → restore: engine wallpaper shown` 在最近几次启动里是 1.9s、2.0s、2.97s、5.1s
