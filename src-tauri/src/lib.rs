@@ -1488,6 +1488,11 @@ pub fn run() {
         selftest();
         return;
     }
+    // Split of the time `setup entered` reports: everything above is our own
+    // startup work (data root, one config parse, the single-instance mutex),
+    // everything from here on is Tauri/WebView2 — building the context and the
+    // `main` window declared in tauri.conf.json happens before setup runs.
+    blog(&format!("startup: entering builder +{}ms", startup_ms()));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())

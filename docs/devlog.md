@@ -2,8 +2,9 @@
 
 ## 2026-10-11 · 启动慢的那 1.5 秒，等的是一个还不存在的窗口
 
-`startup → restore: engine wallpaper shown` 在最近四次启动里是 1.4–5.1 秒，
-其中固定的一段来自 `restore_boxes_layer`：
+`startup → restore: engine wallpaper shown` 在最近几次启动里是 1.9s、2.0s、2.97s、5.1s
+和一次 **37.8s**（`03:02:39.619` 建窗 → `03:03:15.694` 才 shown），其中固定的一段来自
+`restore_boxes_layer`：
 
 ```
 [06:42:51.876] startup: NexDesk 0.1.0 (debug) root=…
@@ -33,8 +34,23 @@ event-loop proxy 就返回（`send_user_message`：`current_thread == main_threa
 为了剩下的那 ~1.4s 不再是猜测，所有启动行都带 `+Nms`，起点是 `run()` 第一行
 （`STARTED`），不是 setup —— 双击到 setup 之间还有 loader/WebView2/配置解析，以前这段在
 日志里根本不存在。setup 里唯一同步建 WebView 的 `prewarm_start_menu` 单独一行
-（`startup: start-menu webview warm`），`setup done` 一行。下次真机启动就能直接看出该把
-开始菜单预热挪去哪。
+（`startup: start-menu webview warm`），`setup done` 一行，进 Builder 之前再切一刀
+（`entering builder`）—— `tauri.conf.json` 声明的 `main` 窗口是在 `.build()` 里连
+WebView2 一起建好的，它发生在 setup 之前，所以那一段现在有了名字。
+
+真机跑一次（debug 版）确认删除生效，也确认剩下的钱在别处：
+
+```
+[20:16:56.658] startup: … setup entered +1391ms   ← setup 之前，全在 builder/WebView2
+[20:16:56.673] startup: dirty exit from pid 63404 — repairing
+[20:16:57.046] startup: start-menu webview warm +1779ms   ← 预热吃掉 388ms
+[20:16:57.067] startup: setup done +1800ms
+[20:16:57.068] restore: layer_enabled=true boxes=5 +1801ms
+[20:16:57.300] restore: engine wallpaper shown +2033ms    ← 原来这里是 2965ms
+```
+
+壁纸这一路从 2.97s 到 2.03s，凭空等的 1.5s 没了；剩下的两处候选（`main` 窗口的
+提前创建、开始菜单预热）现在有数字可挑。
 
 验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/build.cmd` 重新
 暂存了仓库根的 `NexDesk.exe`。
