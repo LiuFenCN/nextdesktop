@@ -200,9 +200,11 @@ fn clamp_into_env(desired: i32, min: i32, max_edge: i32, size: i32) -> i32 {
 }
 
 /// Begin dragging the whole strip. `x` is the press point in window-relative
-/// px, the vertical reference comes from the cursor so the caller does not have
-/// to track it. Returns false when the window geometry cannot be read.
-fn begin_dock_move(sh: &mut SharedDock, x: i32) -> bool {
+/// px (only used for the hit-test that decided to start the drag); both drag
+/// references are captured from `GetCursorPos` in screen space so the moving
+/// window never feeds back into the delta. Returns false when the window
+/// geometry cannot be read.
+fn begin_dock_move(sh: &mut SharedDock, _x: i32) -> bool {
     let mut wr = Rect::default();
     if unsafe { GetWindowRect(sh.hwnd, &mut wr) } == 0 {
         return false;
@@ -213,7 +215,7 @@ fn begin_dock_move(sh: &mut SharedDock, x: i32) -> bool {
     }
     if let Ok(mut mv) = DOCK_MOVE.lock() {
         *mv = Some(DockMoveState {
-            start_mouse_x: x,
+            start_mouse_x: my.x,
             start_win_x: wr.left,
             start_mouse_y: my.y,
             start_win_y: wr.top,
@@ -2113,8 +2115,16 @@ unsafe extern "system" fn dock_wnd_proc(
                                         GetCursorPos(&mut my);
                                     }
                                     let env = drag_envelope();
+                                    // Both axes from the screen cursor delta
+                                    // against the screen origin captured at press.
+                                    // X used to be driven from the window-relative
+                                    // `x`, which is measured against the window
+                                    // *while it moves* — that feedback, plus the
+                                    // 12 ms throttle and re-baselining only
+                                    // `start_win_x`, made the strip jitter
+                                    // horizontally under the cursor.
                                     let nx = clamp_into_env(
-                                        st.start_win_x + (x - st.start_mouse_x),
+                                        st.start_win_x + (my.x - st.start_mouse_x),
                                         env.left,
                                         env.right,
                                         sh.width,
@@ -2125,8 +2135,6 @@ unsafe extern "system" fn dock_wnd_proc(
                                         env.bottom,
                                         sh.height,
                                     );
-                                    st.start_win_x = nx - (x - st.start_mouse_x);
-                                    st.start_win_y = ny - (my.y - st.start_mouse_y);
                                     unsafe {
                                         SetWindowPos(
                                             sh.hwnd,
