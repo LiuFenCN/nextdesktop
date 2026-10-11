@@ -886,28 +886,27 @@ export function startFxLoop(
   let fps = 0;
   let fpsWindow = performance.now();
 
+  // Size from the canvas's OWN client rect, and re-run on every resize. This
+  // one loop drives two very different canvases: the full-screen wallpaper FX
+  // canvas, and the small fixed-size preview canvas in the settings window.
+  // Both fill their parent via CSS (width/height:100%), so clientWidth is the
+  // right measure for each. The old code split on `clientWidth > 10` and, for
+  // the wallpaper canvas, sized the backing buffer once from the creation-time
+  // viewport and never attached a resize handler — but the OS grows the
+  // wallpaper window from its 1280×720 creation size to the whole virtual
+  // desktop a beat after mount, so the bitmap was left at the old width and
+  // stretched across the real screen. Reading clientWidth and re-running on
+  // resize keeps the buffer matched to the display for both canvases.
   const resize = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const w = canvas.clientWidth || window.innerWidth;
+    const h = canvas.clientHeight || window.innerHeight;
     canvas.width = Math.max(1, Math.floor(w * dpr));
     canvas.height = Math.max(1, Math.floor(h * dpr));
-    canvas.style.width = `${w}px`;
-    canvas.style.height = `${h}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   };
-  // small preview canvases use client size
-  if (canvas.clientWidth > 10 && canvas.clientHeight > 10) {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = canvas.clientWidth;
-    const h = canvas.clientHeight;
-    canvas.width = Math.max(1, Math.floor(w * dpr));
-    canvas.height = Math.max(1, Math.floor(h * dpr));
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  } else {
-    resize();
-    window.addEventListener("resize", resize);
-  }
+  resize();
+  window.addEventListener("resize", resize);
 
   const frame = (now: number) => {
     raf = requestAnimationFrame(frame);
