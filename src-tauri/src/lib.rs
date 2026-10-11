@@ -1119,12 +1119,23 @@ fn folder_list(path: String) -> Result<serde_json::Value, String> {
             })
             .unwrap_or((0, 0));
         let full = p.to_string_lossy().to_string();
+        // A cached 256px cover, if one already exists, is what the grid should
+        // load. The wallpaper folder holds 8K PNGs and thirty decoded originals
+        // for 52x38 tiles is what made the view toggle stutter. This is one stat
+        // per entry — nothing is decoded here, generation stays on the backfill
+        // thread.
+        let thumb = if is_dir {
+            None
+        } else {
+            config::existing_thumb(&full)
+        };
         items.push(serde_json::json!({
             "name": name,
             "path": full,
             "isDir": is_dir,
             "size": size,
             "modifiedMs": modified_ms,
+            "thumb": thumb,
         }));
     }
     items.sort_by_key(|x| {

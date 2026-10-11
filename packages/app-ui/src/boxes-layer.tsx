@@ -30,9 +30,41 @@ export type FileItem = {
   isDir: boolean;
   size: number;
   modifiedMs: number;
+  /** Cached 256px cover if the backfill already made one; null otherwise. */
+  thumb?: string | null;
 };
 
 type Rect = { x: number; y: number; w: number; h: number };
+
+/** The fields this layer paints. Each echo re-parses the boxes, so `tabs` has
+ *  to be compared by content — reference equality would never hold. */
+function sameTabs(
+  a: DesktopBox["tabs"],
+  b: DesktopBox["tabs"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((t, i) => t.title === b[i].title && t.folder === b[i].folder);
+}
+
+function sameBox(a: DesktopBox, b: DesktopBox): boolean {
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.folder === b.folder &&
+    a.x === b.x &&
+    a.y === b.y &&
+    a.w === b.w &&
+    a.h === b.h &&
+    a.layout === b.layout &&
+    a.collapsed === b.collapsed &&
+    a.sortBy === b.sortBy &&
+    a.sortAsc === b.sortAsc &&
+    a.accent === b.accent &&
+    a.visible === b.visible &&
+    sameTabs(a.tabs, b.tabs)
+  );
+}
 
 /** Light-wallpaper theme: boxes flip to white glass + dark ink. */
 const BoxLightContext = createContext(false);
@@ -44,6 +76,39 @@ const BoxThemeContext = createContext<BoxTheme>(DEFAULT_THEME);
 
 /** Real shell icons (same extractor the dock uses), cached per extension. */
 const iconUrlCache = new Map<string, string>();
+/** Extensions whose shell call failed — no cache entry, so this stops every
+ *  remount from re-asking for an icon that will never come. */
+const iconDead = new Set<string>();
+/** Rows sharing an extension used to fire one `icon_for_lnk` each: 300 .docx
+ *  files meant 300 identical IPCs on first paint. In-flight calls are shared. */
+const iconInflight = new Map<string, Promise<string>>();
+
+function shellIconUrl(key: string, samplePath: string): Promise<string> {
+  const cached = iconUrlCache.get(key);
+  if (cached !== undefined) return Promise.resolve(cached);
+  if (iconDead.has(key)) return Promise.resolve("");
+  const running = iconInflight.get(key);
+  if (running) return running;
+  const p = invoke<string>("icon_for_lnk", { path: samplePath })
+    .then((r) => {
+      if (!r) {
+        iconDead.add(key);
+        return "";
+      }
+      const u = convertFileSrc(r);
+      iconUrlCache.set(key, u);
+      return u;
+    })
+    .catch(() => {
+      iconDead.add(key);
+      return "";
+    })
+    .finally(() => {
+      iconInflight.delete(key);
+    });
+  iconInflight.set(key, p);
+  return p;
+}
 
 export function FileIcon({ name, isDir, path, size }: { name: string; isDir: boolean; path: string; size: number }) {
   const key = isDir ? "dir" : extOf(name) || "file";
@@ -51,23 +116,13 @@ export function FileIcon({ name, isDir, path, size }: { name: string; isDir: boo
   useEffect(() => {
     if (url) return;
     let cancelled = false;
-    void (async () => {
-      try {
-        const sample = isDir ? path : path;
-        const r = await invoke<string>("icon_for_lnk", { path: sample });
-        if (!cancelled && r) {
-          const u = convertFileSrc(r);
-          iconUrlCache.set(key, u);
-          setUrl(u);
-        }
-      } catch {
-        /* emoji fallback */
-      }
-    })();
+    void shellIconUrl(key, path).then((u) => {
+      if (!cancelled && u) setUrl(u);
+    });
     return () => {
       cancelled = true;
     };
-  }, [key, path, isDir, url]);
+  }, [key, path, url]);
   if (url) {
     return (
       <img
@@ -275,23 +330,55 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
         .then((r) => {
           // 面板调透明度/模糊/标题栏走 boxes_theme_set，它也只发这个事件；
           // 不重读 settings 的话主题要等到下一次目录变更才生效。
-          if (r.settings) setTheme({ ...DEFAULT_THEME, ...r.settings });
+          if (r.settings) {
+            const next = { ...DEFAULT_THEME, ...r.settings };
+            setTheme((prev) =>
+              prev.opacity === next.opacity &&
+              prev.blur === next.blur &&
+              prev.showTitle === next.showTitle
+                ? prev
+                : next,
+            );
+          }
           const list = (r.boxes || []).filter((b) => b.visible !== false);
           const drag = dragRef.current;
           setBoxes((prev) => {
             // Keep the local collapsed flag: an in-flight boxes_save echo
             // would otherwise roll a just-double-clicked expand/collapse back
-            // ("折叠后展不开").
+            // ("折叠后展不开"). The same applies to anything the debounced save
+            // has not written yet — while it is pending, this layer is ahead of
+            // the file, so the echo must not drag the view mode back.
+            const pending = saveTimer.current !== null;
             const localById = new Map(prev.map((b) => [b.id, b] as const));
             const merged = list.map((b) => {
               const local = localById.get(b.id);
-              return local ? { ...b, collapsed: local.collapsed } : b;
+              if (!local) return b;
+              return pending
+                ? {
+                    ...b,
+                    collapsed: local.collapsed,
+                    layout: local.layout,
+                    sortBy: local.sortBy,
+                    sortAsc: local.sortAsc,
+                  }
+                : { ...b, collapsed: local.collapsed };
             });
-            if (!drag) return merged;
-            // Keep live geometry for the box being dragged.
-            return merged.map((b) =>
-              b.id === drag.id ? { ...b, x: drag.x, y: drag.y, w: drag.w, h: drag.h } : b,
-            );
+            const out = !drag
+              ? merged
+              : // Keep live geometry for the box being dragged.
+                merged.map((b) =>
+                  b.id === drag.id ? { ...b, x: drag.x, y: drag.y, w: drag.w, h: drag.h } : b,
+                );
+            // Nothing actually changed: hand back the old array. Replacing every
+            // box object identity re-renders each body — 300 rows twice for a
+            // single view-mode click, once locally and once on this echo.
+            if (
+              out.length === prev.length &&
+              out.every((b, i) => sameBox(b, prev[i]))
+            ) {
+              return prev;
+            }
+            return out;
           });
         })
         .catch(() => undefined);
@@ -1158,8 +1245,13 @@ function BoxView(props: BoxViewProps) {
               >
                 {IMG_EXT.has(extOf(it.name)) && !it.isDir ? (
                   <img
-                    src={convertFileSrc(it.path)}
+                    // The cached cover is 256px wide; the original can be an 8K
+                    // frame. `loading=lazy` keeps a 300-item folder from decoding
+                    // everything below the fold the moment the view flips.
+                    src={convertFileSrc(it.thumb || it.path)}
                     alt=""
+                    loading="lazy"
+                    decoding="async"
                     draggable={false}
                     style={{
                       width: 52,
