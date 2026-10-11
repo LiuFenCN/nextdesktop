@@ -39,6 +39,8 @@ type DockSettings = {
   showWeather?: boolean;
   /** Transport keys + title guess block, left of the system area. */
   showMedia?: boolean;
+  /** Tuck the strip away while another window owns its band. */
+  autoHide?: boolean;
 };
 
 type DisplayInfo = {
@@ -72,6 +74,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     clockDate: true,
     showWeather: false,
     showMedia: false,
+    autoHide: true,
   });
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
 
@@ -123,6 +126,22 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           monitor: next.monitor ?? -1,
         });
         onLog("Dock 外观已更新");
+      } catch (e) {
+        onLog(String(e));
+      }
+    },
+    [onLog],
+  );
+
+  // Auto-hide rides its own command for the same reason the clock flags do:
+  // `dock_set_settings` carries appearance only, so a slider save can never
+  // re-tuck a strip the user just chose to keep on screen.
+  const saveAutoHide = useCallback(
+    async (on: boolean) => {
+      setSettings((s) => ({ ...s, autoHide: on }));
+      try {
+        await invoke("dock_set_auto_hide", { on });
+        onLog(on ? "Dock 会在被窗口占用时自动收起" : "Dock 不再自动收起");
       } catch (e) {
         onLog(String(e));
       }
@@ -355,6 +374,24 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
             }
           />
           自动隐藏 Windows 任务栏(默认关闭)
+        </label>
+
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12,
+            margin: "6px 0",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={settings.autoHide !== false}
+            onChange={(e) => void saveAutoHide(e.target.checked)}
+          />
+          被窗口占用时自动收起(鼠标移到屏幕底边唤回)
         </label>
 
         <label style={{ display: "block", fontSize: 12, margin: "6px 0" }}>

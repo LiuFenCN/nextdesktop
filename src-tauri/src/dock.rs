@@ -65,6 +65,12 @@ pub struct DockSettings {
     /// `EnumWindows` pass twice a second and shows a title read from a window,
     /// which is a guess rather than a media session.
     pub show_media: bool,
+    /// Slide the strip away while another app owns its band — a fullscreen
+    /// game or a maximized window, which reaches the screen bottom because
+    /// NexDesk hides the system bar. The dock stays at the edge and comes back
+    /// when the pointer goes there. Default on: a strip floating over the
+    /// user's maximized editor is what this setting exists to fix.
+    pub auto_hide: bool,
 }
 
 impl Default for DockSettings {
@@ -83,6 +89,7 @@ impl Default for DockSettings {
             clock_date: true,
             show_weather: false,
             show_media: false,
+            auto_hide: true,
         }
     }
 }
@@ -200,6 +207,19 @@ pub fn unblock_app(exe: &str) -> Result<usize, String> {
 pub fn set_settings(s: DockSettings) -> Result<(), String> {
     let mut cfg = load();
     cfg.settings = s;
+    save(&cfg)
+}
+
+/// Flip the auto-hide flag. Driven by the dock's own right-click menu, and
+/// deliberately kept out of `dock_set_settings`' payload: the settings card
+/// posts appearance only, so a slider save must never re-tuck a strip the user
+/// just chose to keep on screen.
+pub fn set_auto_hide(on: bool) -> Result<(), String> {
+    let mut cfg = load();
+    if cfg.settings.auto_hide == on {
+        return Ok(());
+    }
+    cfg.settings.auto_hide = on;
     save(&cfg)
 }
 

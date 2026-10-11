@@ -722,6 +722,7 @@ fn dock_set_settings(
         clock_date: current.clock_date,
         show_weather: current.show_weather,
         show_media: current.show_media,
+        auto_hide: current.auto_hide,
     };
     dock::set_settings(settings.clone())?;
     // `dock_set_enabled(true)` already tucked the system bar away, so an
@@ -748,6 +749,13 @@ fn dock_set_clock_flags(
     // the settings card can bring the whole area back after a right-click hid
     // it.
     dock::set_clock_flags(show, seconds, date, weather, media)?;
+    dock_native::native_request_config_reload();
+    Ok(())
+}
+
+#[tauri::command]
+fn dock_set_auto_hide(on: bool) -> Result<(), String> {
+    dock::set_auto_hide(on)?;
     dock_native::native_request_config_reload();
     Ok(())
 }
@@ -1666,6 +1674,7 @@ pub fn run() {
             dock_blocked,
             dock_set_settings,
             dock_set_clock_flags,
+            dock_set_auto_hide,
             dock_get_settings,
             display_monitors,
             user_name,

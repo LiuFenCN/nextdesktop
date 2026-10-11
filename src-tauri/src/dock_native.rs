@@ -77,6 +77,18 @@ const SWELL_SIGMA: f32 = 52.0;
 const SWELL_AMP: f32 = 0.40;
 /// Dwell time on a running icon before the preview popup appears.
 const PREVIEW_DWELL_MS: u64 = 300;
+/// How close to the work-area bottom the pointer has to go to win the strip
+/// back after it tucked itself away.
+const AUTOHIDE_EDGE_PX: i32 = 4;
+/// Grace period before a strip the pointer just walked away from tucks again.
+const AUTOHIDE_LEAVE_MS: u64 = 500;
+/// A window that only reaches the transparent air above the capsule is not
+/// covering the dock; it has to bite this far into the capsule band.
+const AUTOHIDE_GRACE_PX: i32 = 8;
+/// While the strip is armed to tuck, poll the pointer this often (ms). The
+/// paint cadence idles at 250ms, which a pointer flick to the screen edge
+/// should not have to wait out.
+const AUTOHIDE_POLL_MS: u64 = 50;
 
 use crate::win32::{
     BlendFunction, Bmi, BmiHeader, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
@@ -308,6 +320,19 @@ struct SharedDock {
     /// When the title probe last ran. `EnumWindows` is cheap but not free, and
     /// the pump calls the refresher once a second.
     media_probe_at: Option<std::time::Instant>,
+    /// 自动收起: mirror of `DockSettings::auto_hide`.
+    auto_hide: bool,
+    /// Whether something other than us owns the strip's band right now.
+    occluded: bool,
+    /// The pointer has claimed the strip — hold it out until it lets go.
+    reveal_held: bool,
+    /// When the pointer left the strip while it was being held out.
+    left_at: Option<std::time::Instant>,
+    /// Slide animation: where the strip is, where it wants to be, and what the
+    /// window was last actually moved to. All three differ mid-animation.
+    slide: i32,
+    slide_target: i32,
+    slide_applied: i32,
 }
 
 static SHARED: Mutex<Option<SharedDock>> = Mutex::new(None);
@@ -558,6 +583,8 @@ const MENU_SYS_DATE: u32 = 122;
 const MENU_SYS_TIMEDATE: u32 = 123;
 const MENU_SYS_WEATHER: u32 = 124;
 const MENU_SYS_MEDIA: u32 = 125;
+/// 自动收起 toggle, on the strip's own menus (start button and blank band).
+const MENU_DOCK_AUTOHIDE: u32 = 126;
 
 /// Context menu payload (segment + index) for WM_COMMAND, set right before
 /// TrackPopupMenu and consumed in handle_menu_command.
@@ -644,6 +671,18 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
     sh.clock_date = st.clock_date;
     sh.show_weather = st.show_weather;
     sh.show_media = st.show_media;
+    sh.auto_hide = st.auto_hide;
+    if !st.auto_hide {
+        // Turning the feature off mid-tuck must bring the strip all the way
+        // back, not leave it parked below the display with no state machine
+        // left to move it.
+        sh.occluded = false;
+        sh.reveal_held = false;
+        sh.left_at = None;
+        sh.slide = 0;
+        sh.slide_target = 0;
+        sh.slide_applied = 0;
+    }
     sh.width = compute_width(
         sh.icon_size,
         sh.spacing,
@@ -733,7 +772,11 @@ fn dock_reposition(sh: &mut SharedDock) {
         return;
     }
     let (x, y, w, h) = dock_rect(sh);
+    // The slide is part of where the strip actually is: a running-list
+    // reposition must not yank a tucked strip back into view.
+    let y = y + sh.slide;
     sh.win_top = y;
+    sh.slide_applied = sh.slide;
     unsafe {
         let _ = SetWindowPos(sh.hwnd, 0, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
@@ -749,6 +792,158 @@ pub fn dock_refresh_from_config() {
             let st = crate::dock::load().settings;
             apply_layout(sh, &st, dock_scale(sh.hwnd));
             dock_reposition(sh);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 自动收起 — tuck the strip away while another app owns its band
+// ---------------------------------------------------------------------------
+
+extern "system" {
+    fn GetShellWindow() -> HWND;
+    fn IsWindowVisible(hwnd: HWND) -> i32;
+    fn IsIconic(hwnd: HWND) -> i32;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+}
+
+/// How far down the strip has to move to be fully out of the way. Measured to
+/// the *display* edge, not the work area: with the system bar hidden the two
+/// coincide, but with it shown a work-area tuck would leave the strip painted
+/// across the taskbar.
+fn tuck_offset(mon_bottom: i32, rest_y: i32, height: i32, margin: i32) -> i32 {
+    (mon_bottom - rest_y + margin).max(height)
+}
+
+fn dock_tuck_offset(sh: &SharedDock, rest_y: i32) -> i32 {
+    let m = crate::platform::monitors::from_hwnd(sh.hwnd)
+        .unwrap_or_else(crate::platform::monitors::primary);
+    tuck_offset(
+        m.y + m.height,
+        rest_y,
+        sh.height,
+        dpix(8, sh.scale),
+    )
+}
+
+/// Pure half of the occlusion test: does `win` reach far enough into the band
+/// to be *using* it? `cap_top` is the capsule's top edge in screen px — the
+/// transparent air above it belongs to nobody, and tucking because some
+/// window's border grazed it would look like a glitch.
+fn band_in_use(win: &Rect, band: (i32, i32, i32, i32), cap_top: i32, grace: i32) -> bool {
+    let (dx, dy, dw, dh) = band;
+    if win.right <= dx || win.left >= dx + dw || win.top >= dy + dh {
+        return false;
+    }
+    win.bottom >= cap_top + grace
+}
+
+/// Does the window the user is actually working in claim the band the strip
+/// lives in?
+///
+/// Only the foreground window is asked, on purpose. Walking every visible
+/// rect is the same `EnumWindows` storm this thread already pays for the
+/// running list, and a *background* window that happens to reach the bottom of
+/// the screen is not what the user is looking at. Full-screen games and
+/// maximized editors both land here — the latter because NexDesk hides the
+/// system bar, so a maximized window's client area runs straight into the
+/// strip.
+fn foreground_owns_band(sh: &SharedDock, rest: (i32, i32, i32, i32)) -> bool {
+    let fg = unsafe { GetForegroundWindow() };
+    if fg == 0 || fg == sh.hwnd || fg == unsafe { GetShellWindow() } {
+        return false;
+    }
+    if unsafe { IsWindowVisible(fg) } == 0 || unsafe { IsIconic(fg) } != 0 {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+    // Our own surfaces — wallpaper, boxes, rain, hover preview — cover the
+    // screen by design and are never "the app the user is working in".
+    if pid == std::process::id() {
+        return false;
+    }
+    let mut rc = Rect::default();
+    if unsafe { GetWindowRect(fg, &mut rc) } == 0 {
+        return false;
+    }
+    let cap_top = rest.1 + rest.3 - dpix(CAP_H + CAP_MARGIN, sh.scale);
+    band_in_use(&rc, rest, cap_top, dpix(AUTOHIDE_GRACE_PX, sh.scale))
+}
+
+/// One step of the tuck/reveal state machine, run every frame with the live
+/// cursor and the work area of the anchor display.
+///
+/// Tucking waits for the band to stay claimed (`AUTOHIDE_LEAVE_MS` of
+/// persistence is what keeps a quick Alt+Tab from blinking the strip), the
+/// pointer taking the edge wins it back immediately.
+fn dock_autohide_tick(sh: &mut SharedDock, cursor: Point, wa: &Rect, dragging: bool) {
+    if sh.hwnd == 0 || dragging {
+        // Mid-drag the pointer owns the window position; a tuck animating
+        // against it would fight the gesture.
+        return;
+    }
+    if !sh.auto_hide {
+        sh.occluded = false;
+        sh.reveal_held = false;
+        sh.left_at = None;
+        // Walk it home rather than zeroing `slide`/`slide_applied`: that would
+        // strand a strip already tucked below the display with nothing left to
+        // move it back.
+        sh.slide_target = 0;
+    } else {
+        let rest = dock_rect(sh);
+        let owned = foreground_owns_band(sh, rest);
+        if owned != sh.occluded {
+            crate::blog(&format!(
+                "dock autohide: band {} (slide {} -> {})",
+                if owned { "claimed" } else { "free" },
+                sh.slide,
+                if owned { "tuck" } else { "home" }
+            ));
+            sh.occluded = owned;
+        }
+        let edge = dpix(AUTOHIDE_EDGE_PX, sh.scale);
+        // The whole bottom edge wins it back — aiming at a tucked-away 84px
+        // band at the very screen edge is not a gesture anyone can hit.
+        if sh.hover_x.is_some() || (sh.occluded && cursor.y >= wa.bottom - edge) {
+            sh.reveal_held = true;
+            sh.left_at = None;
+        } else if sh.reveal_held {
+            let at = *sh.left_at.get_or_insert_with(std::time::Instant::now);
+            if at.elapsed() >= std::time::Duration::from_millis(AUTOHIDE_LEAVE_MS) {
+                sh.reveal_held = false;
+                sh.left_at = None;
+            }
+        }
+        sh.slide_target = if !sh.occluded || sh.reveal_held {
+            0
+        } else {
+            dock_tuck_offset(sh, rest.1)
+        };
+    }
+    if sh.slide != sh.slide_target {
+        let diff = sh.slide_target - sh.slide;
+        let step = (diff.abs() / 4).max(2).min(diff.abs());
+        sh.slide += if diff > 0 { step } else { -step };
+    }
+    if sh.slide != sh.slide_applied {
+        let mut rc = Rect::default();
+        if unsafe { GetWindowRect(sh.hwnd, &mut rc) } != 0 {
+            let dy = sh.slide - sh.slide_applied;
+            unsafe {
+                let _ = SetWindowPos(
+                    sh.hwnd,
+                    0,
+                    rc.left,
+                    rc.top + dy,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOACTIVATE,
+                );
+            }
+            sh.win_top = rc.top + dy;
+            sh.slide_applied = sh.slide;
         }
     }
 }
@@ -2227,7 +2422,7 @@ fn menu_append(menu: isize, flags: u32, id: u32, text: &str) {
 
 /// Show the context menu for a right-click at client (x, y).
 fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
-    let (hit, secs_on, date_on, weather_on, media_on) = {
+    let (hit, secs_on, date_on, weather_on, media_on, auto_hide_on) = {
         let Ok(g) = SHARED.lock() else {
             return;
         };
@@ -2238,6 +2433,7 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
             sh.clock_date,
             sh.show_weather,
             sh.show_media,
+            sh.auto_hide,
         )
     };
     let menu = unsafe { CreatePopupMenu() };
@@ -2256,6 +2452,16 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
             menu_append(menu, MF_SEPARATOR, 0, "");
             menu_append(menu, MF_STRING, MENU_RUN_DIALOG, "运行…");
             menu_append(menu, MF_STRING, MENU_SETTINGS, "设置");
+            menu_append(
+                menu,
+                if auto_hide_on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                MENU_DOCK_AUTOHIDE,
+                "被窗口占用时自动收起",
+            );
             menu_append(menu, MF_SEPARATOR, 0, "");
             menu_append(menu, MF_STRING, MENU_LOCK, "锁定");
             menu_append(menu, MF_STRING, MENU_REBOOT, "重启");
@@ -2338,6 +2544,17 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
             menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
         }
         None => {
+            menu_append(
+                menu,
+                if auto_hide_on {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                MENU_DOCK_AUTOHIDE,
+                "被窗口占用时自动收起",
+            );
+            menu_append(menu, MF_SEPARATOR, 0, "");
             menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
         }
     }
@@ -2514,6 +2731,12 @@ fn handle_menu_command(id: u32) {
             }
         }
         MENU_SYS_TIMEDATE => shell_open("ms-settings:datetime"),
+        MENU_DOCK_AUTOHIDE => {
+            let on = !crate::dock::load().settings.auto_hide;
+            if crate::dock::set_auto_hide(on).is_ok() {
+                dock_reload_config();
+            }
+        }
         _ => {}
     }
 }
@@ -2605,6 +2828,13 @@ fn dock_thread(on: bool) {
             media_label: None,
             media_mask: None,
             media_probe_at: None,
+            auto_hide: st.auto_hide,
+            occluded: false,
+            reveal_held: false,
+            left_at: None,
+            slide: 0,
+            slide_target: 0,
+            slide_applied: 0,
         });
     }
     // Prime the system area so the very first frame already shows a clock
@@ -2756,14 +2986,17 @@ fn dock_thread(on: bool) {
                     // under a stationary pointer never generates a leave
                     // message — hover state used to stick forever.
                     let mut cur = Point { x: 0, y: 0 };
+                    let mut screen_cur = Point { x: 0, y: 0 };
                     let mut in_capsule = false;
-                    if sh.hwnd != 0
-                        && GetCursorPos(&mut cur) != 0
-                        && ScreenToClient(sh.hwnd, &mut cur) != 0
-                    {
-                        in_capsule = cur.y
-                            >= sh.height - dpix(CAP_H + CAP_MARGIN, sh.scale)
-                            && cur.y < sh.height - dpix(CAP_MARGIN, sh.scale);
+                    if sh.hwnd != 0 && GetCursorPos(&mut cur) != 0 {
+                        // Screen-absolute copy: `ScreenToClient` rewrites `cur`
+                        // in place, and the tuck decision needs the real edge.
+                        screen_cur = cur;
+                        if ScreenToClient(sh.hwnd, &mut cur) != 0 {
+                            in_capsule = cur.y
+                                >= sh.height - dpix(CAP_H + CAP_MARGIN, sh.scale)
+                                && cur.y < sh.height - dpix(CAP_MARGIN, sh.scale);
+                        }
                     }
                     sh.hover_x = if in_capsule { Some(cur.x) } else { None };
                     sh.run_hover = sh
@@ -2774,6 +3007,18 @@ fn dock_thread(on: bool) {
                             _ => None,
                         });
                     sh.fg_hwnd = GetForegroundWindow();
+                    // 自动收起: decide whether this band is ours right now and
+                    // ease the strip toward that answer. Runs off the same
+                    // already-polled cursor, so it costs no extra user32 reads
+                    // beyond the four the occlusion probe needs.
+                    {
+                        let dragging = DOCK_MOVE
+                            .lock()
+                            .map(|m| m.is_some())
+                            .unwrap_or(false);
+                        let wa = work_area_of(sh.hwnd);
+                        dock_autohide_tick(sh, screen_cur, &wa, dragging);
+                    }
                     // Ease the swell toward its target (hover position and
                     // in/out strength) — frame-rate independent smoothing.
                     let target_x = sh.hover_x.unwrap_or(0) as f32;
@@ -2951,6 +3196,8 @@ fn dock_thread(on: bool) {
                             || sh.run_hover.is_some()
                             || sh.preview_run.is_some()
                             || sh.drag.is_some()
+                            || sh.slide != sh.slide_target
+                            || sh.slide != sh.slide_applied
                             || sh.running.iter().any(|r| r.flash_until.is_some())
                     }))
                     .unwrap_or(false);
@@ -2967,8 +3214,13 @@ fn dock_thread(on: bool) {
                 // elapsed < dt_now holds here — sleeping the remainder is
                 // always positive (a naive min() chain went negative when a
                 // 250ms idle frame followed a 16ms busy frame, panicking the
-                // dock thread).
-                std::thread::sleep(dt_now - elapsed);
+                // dock thread). Capped at the tuck poll so an armed strip
+                // still notices a pointer reaching for the screen edge inside
+                // ~50ms instead of waiting out the whole idle paint gap.
+                let remain = (dt_now - elapsed).min(std::time::Duration::from_millis(
+                    AUTOHIDE_POLL_MS,
+                ));
+                std::thread::sleep(remain);
             }
         }
         dock_preview_hide();
@@ -3968,7 +4220,10 @@ pub fn native_set_weather(temperature: String, condition: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{align_x, clamp_into_env, dock_preview, dock_rect_for, dpix, Rect, DOCK_H};
+    use super::{
+        align_x, band_in_use, clamp_into_env, dock_preview, dock_rect_for, dpix, tuck_offset,
+        Rect, CAP_H, CAP_MARGIN, DOCK_H,
+    };
     use crate::dock::DockSettings;
     use crate::platform::monitors::Monitor;
 
@@ -4120,5 +4375,51 @@ mod tests {
         let first = run_order_assign(shell, "shell");
         run_order_prune(&std::collections::HashMap::new());
         assert_eq!(run_order_assign(shell, "shell"), first);
+    }
+
+    /// The tuck has to clear the *display*, and it can never be shorter than
+    /// the strip itself — a half-moved dock is worse than either end state.
+    #[test]
+    fn tucking_clears_the_display_bottom_and_never_undershoots() {
+        assert_eq!(tuck_offset(1080, 988, 84, 8), 100);
+        assert!(988 + tuck_offset(1080, 988, 84, 8) > 1080);
+        // A strip already sitting 4px from the edge still moves its own height.
+        assert_eq!(tuck_offset(1080, 1076, 84, 8), 84);
+    }
+
+    /// What counts as "another app is using this band". The transparent air
+    /// above the capsule is free; the capsule itself is not.
+    #[test]
+    fn only_a_window_reaching_the_capsule_claims_the_band() {
+        // Resting strip: x 500..900, y 988..1072, capsule top at 1004.
+        let band = (500, 988, 400, 84);
+        let cap_top = 988 + 84 - (CAP_H + CAP_MARGIN);
+        let grace = 8;
+        let win = |l: i32, t: i32, r: i32, b: i32| Rect {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+
+        // A maximized editor: covers the whole screen, so it owns the band —
+        // this is exactly the case the user complained about.
+        assert!(band_in_use(&win(0, 0, 1920, 1080), band, cap_top, grace));
+        // Stopping in the air above the capsule leaves the icons alone.
+        assert!(!band_in_use(&win(0, 0, 1920, cap_top), band, cap_top, grace));
+        // …and grazing the capsule by less than the grace margin is noise.
+        assert!(!band_in_use(
+            &win(0, 0, 1920, cap_top + grace - 1),
+            band,
+            cap_top,
+            grace
+        ));
+        // Sideways misses never tuck the strip.
+        assert!(!band_in_use(&win(0, 0, 500, 1080), band, cap_top, grace));
+        assert!(!band_in_use(&win(900, 0, 1920, 1080), band, cap_top, grace));
+        // A minimized window reports a rect far outside the desktop.
+        assert!(!band_in_use(&win(-32000, -32000, -31840, -31920), band, cap_top, grace));
+        // Partial horizontal overlap is still overlap.
+        assert!(band_in_use(&win(700, 0, 1920, 1080), band, cap_top, grace));
     }
 }
