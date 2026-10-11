@@ -1,6 +1,35 @@
 # NexDesk 开发日志
 
-## 2026-10-12 · 天气层宽度对不上 + 二次启动凭空弹设置窗
+## 2026-10-12 · 拖动 dock 又卡又抖:窗口跟着动,参考系就不能再是窗口
+
+现象是整条 dock 拖起来卡顿且持续水平抖动。根因不在性能,在参考系选错了。`WM_MOUSEMOVE` 里算新位置
+用的是窗口相对坐标 `x`(消息自带的 client 坐标),再 `start_win_x + (x - start_mouse_x)` 得目标。可
+这个 `x` 是相对**正在移动的窗口**量的:窗口每挪一次,同一个光标位置的 `x` 就跟着跳一档,于是光标增量
+里混进了窗口自己的位移——正反馈,拖一条抖一条。而每帧又把 `start_win_x` 重新基准成 `nx - (x -
+start_mouse_x)`,把这个抖动又锁进状态里,配合 12ms 节流,看起来就是"跟手但一直在颤"。
+
+修法是让两个轴都只信屏幕坐标:`begin_dock_move` 起手时用 `GetCursorPos` 抓屏幕光标点当基准,移动时
+`nx = start_win_x + (my.x - start_mouse_x)`、`ny` 同式,`my` 每帧从 `GetCursorPos` 取。基准一旦定死,
+窗口怎么动都不反馈进增量,抖动消失;删掉那两行 `start_win_x/start_win_y` 重基准也是同一道理——它们本
+就是正反馈的载体。窗口相对的 `x` 仍留给"把图钉从条里拽出来=移动 dock、横向=重排"那条分支,那里量的
+就是 strip 内的相对位移,不该改。节流保留:抖没了,12ms 只是省 SetWindowPos 调用,不再是抖源。
+
+## 2026-10-12 · 整理盒子长文件名截断:flex/grid 的 min-width 默认值把格子撑爆
+
+盒子(尤其图标网格)里一遇到长文件名就排版崩:名字要么整条溢出压到隔壁列,要么把列宽顶宽、打乱
+`auto-fill` 布局。省略号样式其实早写了(`overflow:hidden; text-overflow:ellipsis; white-space:nowrap`),
+不生效是因为省略号只在"盒子宽度受限"时才画——而这里宽度根本没被限住:
+
+- 图标模式:名字是 `<span>`(inline),inline 元素不吃 `text-overflow`;而且网格单元作为 grid item,
+  `min-width` 默认是 `auto`,对 `nowrap` 文本就等于整串宽度,于是 72px 的轨道被硬撑开、和邻居重叠。
+  改成名字 `display:block; width:100%` 去填满并裁剪那一格,同时给单元加 `min-width:0` 让固定轨道赢。
+- 列表模式:名字是 flex 行里的 `flex:1` 子项,而 flex item 的 `min-width` 同样默认 `auto`,不写 `0`
+  就不肯收缩到内容以下,长名会把右侧的大小/类型列顶出边界。给它补 `min-width:0`。
+
+两个模式共用 `renderName`,用参数区分:列表 `inline-block + flex:1 + minWidth:0`,图标
+`block + width:100%`。截断后完整名仍可 hover(整行/整格有 `title={it.path}`),不丢信息。
+
+
 
 用户真机截图两问:"启动后残留了一个设置框" 和 "天气特效和屏幕宽度不符合"。
 
@@ -9,7 +38,15 @@
 被误判成预览——只按创建时的视口定了一次后备缓冲,而且**不注册 resize 监听**。壁纸窗是先以
 1280×720 建出来、随后被 `place_wallpaper_bottom` 放大到整个虚拟桌面(这台是 2560×1440)的,缓冲
 停在旧宽度、每帧又拿新的 `clientWidth` 去画,位图被拉伸,特效就跟屏幕宽度对不上。改成统一按画布
-自身 client 尺寸定大小、始终监听 resize:预览画布和全屏画布走同一条,谁也不再被猜错。
+自身 client 尺寸定大小:预览画布和全屏画布走同一条,谁也不再被猜错。
+
+但"加一个 `window.addEventListener('resize')`"这一版还是不对——用户真机二次反馈"还是不对",截图
+里云还是糊在半屏。原因是壁纸窗是被原生 `SetWindowPos` 直接放大的,这条路径**不保证**把 DOM `resize`
+事件派发进 WebView,监听器根本没被触发,缓冲依旧停在创建时的 1280×720。真正管用的是对画布元素本身
+挂 `ResizeObserver`:窗被放大时画布的盒尺寸一定重排,observer 就会回调;设置预览那个小画布也顺带覆
+盖。`resize` 监听仍保留,但只负责 DPI-only 变化(切显示器缩放、clientWidth 不动但 devicePixelRatio
+变)这种 observer 看不见的情形。教训:跨原生/WebView 边界时,"我改了窗口尺寸,网页里肯定收到 resize"
+是想当然,量不出来就别赌——直接观察真正会变的几何量(画布盒)比观察"应该发生的事件"可靠。
 
 **残留设置框**:这个不是渲染问题,是单实例逻辑。设置窗早已改成按需创建(开机不建),但二次启动
 分支里,`FindWindowW("NexDesk")` 找不到可见窗口时会 `signal_open_settings()` 让已在跑的实例去
