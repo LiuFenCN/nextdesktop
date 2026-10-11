@@ -655,6 +655,11 @@ pub fn running_apps() -> Vec<Value> {
 
     struct Ctx {
         self_pid: u32,
+        /// Read once per enumeration. Asking per window meant opening and
+        /// parsing the whole dock config for every visible window — with the
+        /// WinEvent hook flagging several times a second, that was dozens of
+        /// file reads a second for a list that changes when the user edits it.
+        blocked: Vec<String>,
         out: Vec<Value>,
     }
 
@@ -725,7 +730,7 @@ pub fn running_apps() -> Vec<Value> {
             return 1;
         }
         // User-blocked apps (managed in settings) never reach the dock.
-        if load()
+        if ctx
             .blocked
             .iter()
             .any(|b| b.eq_ignore_ascii_case(&exe))
@@ -754,6 +759,7 @@ pub fn running_apps() -> Vec<Value> {
 
     let mut ctx = Ctx {
         self_pid: std::process::id(),
+        blocked: load().blocked,
         out: Vec::new(),
     };
     unsafe {

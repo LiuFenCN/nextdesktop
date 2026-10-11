@@ -456,6 +456,24 @@ fn run_order_prune(alive: &std::collections::HashMap<isize, String>) {
     });
 }
 
+/// Decoded BGRA tiles keyed by the cached icon PNG path. Every WinEvent-flagged
+/// refresh re-walked the visible windows and re-decoded each icon PNG with a
+/// Lanczos resize — ten apps several times a second on a busy desktop. The PNG
+/// behind a path only changes when the exe does, so the decode is worth keeping
+/// for the life of the process; cloning 16 KB is not the same cost as decoding.
+static RUN_ICON_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn run_icon_bgra(icon_path: &str) -> Option<Vec<u8>> {
+    let mut memo = RUN_ICON_CACHE.lock().unwrap();
+    if let Some(hit) = memo.get(icon_path) {
+        return Some(hit.clone());
+    }
+    let px = crate::dock::icon_png_bgra_sized(icon_path, 64)?;
+    memo.insert(icon_path.to_string(), px.clone());
+    Some(px)
+}
+
 fn load_running_native() -> Vec<NativeRun> {
     let mut out: Vec<(u64, NativeRun)> = Vec::new();
     crate::blog("dock: running enum start");
@@ -479,7 +497,7 @@ fn load_running_native() -> Vec<NativeRun> {
         };
         let exe = v["exe"].as_str().unwrap_or("").to_string();
         // Load generous 64px sources; painting scales them per settings.
-        let Some(icon) = crate::dock::icon_png_bgra_sized(icon_path, 64) else {
+        let Some(icon) = run_icon_bgra(icon_path) else {
             continue;
         };
         let t = match title.trim() {
