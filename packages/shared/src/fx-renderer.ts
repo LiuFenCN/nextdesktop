@@ -906,6 +906,20 @@ export function startFxLoop(
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   };
   resize();
+  // The wallpaper window is grown with a raw Win32 SetWindowPos, which does not
+  // reliably dispatch a `resize` event into the WebView — so a window listener
+  // alone left the buffer stuck at the creation-time 1280×720 while the element
+  // filled 2560×1440, and the FX got drawn at full-screen coordinates into a
+  // half-size buffer (right half clipped, everything stretched, clouds ending
+  // up mid-screen). Observe the canvas box directly: it reflows when the window
+  // grows and fires for the settings preview canvas too. Keep the window
+  // listener as well, for DPR-only changes (a monitor-scale switch that doesn't
+  // move clientWidth) that ResizeObserver won't see.
+  let ro: ResizeObserver | undefined;
+  if (typeof ResizeObserver !== "undefined") {
+    ro = new ResizeObserver(() => resize());
+    ro.observe(canvas);
+  }
   window.addEventListener("resize", resize);
 
   const frame = (now: number) => {
@@ -949,5 +963,6 @@ export function startFxLoop(
   return () => {
     cancelAnimationFrame(raf);
     window.removeEventListener("resize", resize);
+    ro?.disconnect();
   };
 }
