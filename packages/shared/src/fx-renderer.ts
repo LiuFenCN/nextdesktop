@@ -217,6 +217,138 @@ function drawFish(
   ctx.restore();
 }
 
+// ---- 二次元 / anime sprite painters ----------------------------------------
+// These keep the existing physics untouched and change only the *look*: a
+// pastel cel palette, sakura petals, glossy teardrop rain, star-glow snow and
+// kirakira sparkles. All procedural — no external art, so there is nothing to
+// license and nothing to load at frame time.
+
+function sakuraPetal(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  s: number,
+  rot: number,
+  alpha: number,
+  deep: boolean,
+): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  // Two-tone teardrop: a pale face grading into a shaded edge is what makes it
+  // read as cel-shaded rather than a flat pink blob.
+  const g = ctx.createLinearGradient(-s, -s, s, s);
+  if (deep) {
+    g.addColorStop(0, `rgba(255, 186, 212, ${alpha})`);
+    g.addColorStop(1, `rgba(238, 126, 168, ${alpha})`);
+  } else {
+    g.addColorStop(0, `rgba(255, 228, 240, ${alpha})`);
+    g.addColorStop(1, `rgba(255, 176, 205, ${alpha})`);
+  }
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(0, -s);
+  ctx.bezierCurveTo(s * 0.95, -s * 0.65, s * 0.78, s * 0.72, 0, s);
+  ctx.bezierCurveTo(-s * 0.78, s * 0.72, -s * 0.95, -s * 0.65, 0, -s);
+  ctx.fill();
+  // Soft highlight near the tip — the anime petal gloss.
+  ctx.fillStyle = `rgba(255, 255, 255, ${alpha * 0.5})`;
+  ctx.beginPath();
+  ctx.ellipse(-s * 0.26, -s * 0.3, s * 0.2, s * 0.11, -0.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function raindrop(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  len: number,
+  tiltX: number,
+  alpha: number,
+): void {
+  // A tapered streak (faint at the tail, bright at the head) capped with a
+  // glossy dot, instead of the old thin geometric line. Pale cyan so it sits
+  // on the wallpaper without going grey.
+  const g = ctx.createLinearGradient(x - tiltX, y - len, x, y);
+  g.addColorStop(0, `rgba(198, 226, 255, 0)`);
+  g.addColorStop(0.6, `rgba(206, 230, 255, ${alpha * 0.75})`);
+  g.addColorStop(1, `rgba(232, 244, 255, ${alpha})`);
+  ctx.strokeStyle = g;
+  ctx.lineCap = "round";
+  ctx.lineWidth = 1.5 + alpha * 1.5;
+  ctx.beginPath();
+  ctx.moveTo(x - tiltX, y - len);
+  ctx.lineTo(x, y);
+  ctx.stroke();
+  ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.9, alpha + 0.2)})`;
+  ctx.beginPath();
+  ctx.arc(x, y, 1.3 + alpha, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function snowflake(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  alpha: number,
+  spin: number,
+): void {
+  // Fluffy glowing puff; nearer/bigger flakes also grow six sparkle arms so the
+  // fall reads as stylized anime snow rather than plain dots.
+  ctx.fillStyle = `rgba(206, 228, 255, ${alpha * 0.22})`;
+  ctx.beginPath();
+  ctx.arc(x, y, r * 2.1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = `rgba(248, 251, 255, ${alpha})`;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+  if (r > 3) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(spin);
+    ctx.strokeStyle = `rgba(255, 255, 255, ${alpha * 0.85})`;
+    ctx.lineWidth = 0.9;
+    ctx.lineCap = "round";
+    for (let k = 0; k < 6; k += 1) {
+      const a = (k / 6) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(a) * r * 1.7, Math.sin(a) * r * 1.7);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+}
+
+function sparkle(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  r: number,
+  alpha: number,
+): void {
+  // kirakira four-point glint over a warm glow — the old firefly was a bare
+  // circle that looked like a laser dot.
+  ctx.fillStyle = `rgba(255, 244, 186, ${alpha * 0.32})`;
+  ctx.beginPath();
+  ctx.arc(x, y, r * 2.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = `rgba(255, 250, 214, ${alpha})`;
+  ctx.beginPath();
+  ctx.moveTo(x, y - r * 2.6);
+  ctx.quadraticCurveTo(x + r * 0.4, y, x, y + r * 2.6);
+  ctx.quadraticCurveTo(x - r * 0.4, y, x, y - r * 2.6);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(x - r * 2.6, y);
+  ctx.quadraticCurveTo(x, y - r * 0.4, x + r * 2.6, y);
+  ctx.quadraticCurveTo(x, y + r * 0.4, x - r * 2.6, y);
+  ctx.fill();
+}
+
 function drawTaskbarPuddle(
   ctx: CanvasRenderingContext2D,
   state: FxDrawState,
@@ -515,24 +647,32 @@ export function drawFxFrame(
   if (preset === "cloudy") {
     ctx.save();
     if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
-    for (let i = 0; i < 9; i += 1) {
-      const cx = ((i * 197 + now * 0.012 * (8 + i)) % (w + 340)) - 170;
-      const cy = h * (0.05 + (i % 4) * 0.13);
-      const rx = 96 + (i % 3) * 52;
-      const ry = 26 + (i % 3) * 10;
-      // Radial falloff gives soft, cloud-like edges instead of hard blobs.
-      const g = ctx.createRadialGradient(cx, cy, 4, cx, cy, rx);
-      g.addColorStop(0, `rgba(206, 215, 229, ${0.16 + intensity * 0.15})`);
-      g.addColorStop(1, "rgba(206, 215, 229, 0)");
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.scale(1, ry / rx);
-      ctx.translate(-cx, -cy);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rx, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+    // Cel-shaded cumulus: a cool shaded base and a lighter, upward-offset lit
+    // pass give the flat two-tone silhouette anime clouds are drawn with,
+    // replacing the old single grey blob.
+    for (let i = 0; i < 8; i += 1) {
+      const cx = ((i * 205 + now * 0.012 * (7 + i)) % (w + 360)) - 180;
+      const cy = h * (0.06 + (i % 4) * 0.12);
+      const s = 30 + (i % 3) * 16;
+      const a = 0.5 + intensity * 0.28;
+      const puffs: number[][] = [
+        [-1.4, 0.2, 1.0],
+        [-0.5, -0.3, 1.25],
+        [0.6, -0.1, 1.05],
+        [1.4, 0.3, 0.85],
+      ];
+      ctx.fillStyle = `rgba(176, 196, 222, ${a * 0.7})`;
+      for (const [ox, oy, rad] of puffs) {
+        ctx.beginPath();
+        ctx.arc(cx + ox * s, cy + (oy + 0.18) * s, rad * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = `rgba(244, 248, 255, ${a})`;
+      for (const [ox, oy, rad] of puffs) {
+        ctx.beginPath();
+        ctx.arc(cx + ox * s, cy + (oy - 0.12) * s, rad * s * 0.94, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
   }
@@ -606,21 +746,14 @@ export function drawFxFrame(
         ctx.lineTo(x + 36, y - 3);
         ctx.stroke();
       } else if (preset === "leaves") {
-        const hue = (i * 37) % 70 + 8;
-        ctx.fillStyle = `hsla(${hue}, 75%, 48%, 0.9)`;
-        ctx.beginPath();
-        ctx.ellipse(x, y, 5, 2.8, (t + i) % Math.PI, 0, Math.PI * 2);
-        ctx.fill();
+        // 二次元: cherry-blossom petals tumbling down, alternating a pale and
+        // a deeper pink so the drift has depth.
+        const rot = (t * 0.9 + i) % (Math.PI * 2);
+        const s = 4 + (i % 5);
+        sakuraPetal(ctx, x, y, s, rot, 0.9, i % 3 === 0);
       } else if (preset === "fireflies") {
-        const a = 0.45 + 0.45 * Math.abs(Math.sin(t * 2 + i));
-        ctx.fillStyle = `rgba(210, 255, 140, ${a})`;
-        ctx.beginPath();
-        ctx.arc(x, y, 2.4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = `rgba(210, 255, 140, ${a * 0.25})`;
-        ctx.beginPath();
-        ctx.arc(x, y, 8, 0, Math.PI * 2);
-        ctx.fill();
+        const a = 0.4 + 0.5 * Math.abs(Math.sin(t * 2 + i));
+        sparkle(ctx, x, y, 2.2 + (i % 3) * 0.5, a);
       } else if (preset === "hail") {
         ctx.fillStyle = "rgba(240,248,255,0.9)";
         ctx.beginPath();
@@ -663,7 +796,7 @@ export function drawFxFrame(
     let a = 0;
     for (const v of state.flashes) a = Math.max(a, v);
     if (a > 0) {
-      ctx.fillStyle = `rgba(188, 208, 255, ${a * 0.3})`;
+      ctx.fillStyle = `rgba(216, 206, 255, ${a * 0.32})`;
       ctx.fillRect(0, 0, w, h);
     }
   }
@@ -712,42 +845,24 @@ export function drawFxFrame(
       if (p.x < -40) p.x = w + 24;
 
       if (isSnow) {
-        // Layered snowfall: far flakes are small/slow/dim, near ones big,
-        // fast and soft-glowed; lateral sway keeps it organic.
-        const r = 1.3 + p.z * 3.4;
-        const a = 0.32 + p.z * 0.55;
-        ctx.beginPath();
-        ctx.fillStyle = `rgba(240, 246, 255, ${a})`;
-        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
-        ctx.fill();
-        if (p.z > 0.72) {
-          ctx.beginPath();
-          ctx.fillStyle = `rgba(240, 246, 255, ${(a * 0.28).toFixed(3)})`;
-          ctx.arc(p.x, p.y, r * 2.2, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        const r = 1.4 + p.z * 3.6;
+        const a = 0.34 + p.z * 0.56;
+        snowflake(ctx, p.x, p.y, r, a, now / 1400 + p.seed * 6.28);
       } else if (preset === "hail") {
         ctx.beginPath();
-        ctx.fillStyle = `rgba(235, 245, 255, ${0.7 + p.z * 0.25})`;
+        ctx.fillStyle = `rgba(238, 246, 255, ${0.72 + p.z * 0.25})`;
         ctx.arc(p.x, p.y, 2.2 + p.z * 2.4, 0, Math.PI * 2);
         ctx.fill();
-      } else {
-        // Layered rain: long faint tails, brighter denser near-layer with a
-        // small highlight head so depth reads clearly.
-        const len = 12 + p.z * 34;
-        const a = 0.2 + p.z * 0.52;
-        ctx.strokeStyle = `rgba(172, 204, 246, ${a})`;
-        ctx.lineWidth = 0.9 + p.z * 1.35;
+        ctx.fillStyle = `rgba(255, 255, 255, ${0.5 + p.z * 0.3})`;
         ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(p.x - p.vx * 0.022, p.y - len);
-        ctx.stroke();
-        if (p.z > 0.82) {
-          ctx.fillStyle = "rgba(222, 238, 255, 0.5)";
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, 1.1, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        ctx.arc(p.x - 0.8, p.y - 0.8, 0.9 + p.z * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Layered rain, now drawn as glossy anime teardrops: far drops are
+        // short/faint, near ones long/bright with a lit head.
+        const len = 14 + p.z * 38;
+        const a = 0.22 + p.z * 0.56;
+        raindrop(ctx, p.x, p.y, len, p.vx * 0.022, a);
       }
     }
   }

@@ -619,20 +619,30 @@ fn rain_loop(
                         p.x = rand() * w;
                     }
                     if is_snow {
-                        put(buf_bits, buf_w, buf_h, p.x as i32, p.y as i32, 240, 245, 255, 180);
+                        // Fluffy anime flake: a bright core over a soft 4-way
+                        // glow, so near flakes read as puffs, not single pixels.
+                        let (cx, cy) = (p.x as i32, p.y as i32);
+                        put(buf_bits, buf_w, buf_h, cx, cy, 245, 248, 255, 215);
+                        let g = (40.0 + p.z * 90.0) as u8;
+                        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                            put(buf_bits, buf_w, buf_h, cx + dx, cy + dy, 240, 246, 255, g);
+                        }
                     } else {
+                        // Glossy teardrop streak: brighter at the head, fading
+                        // up the tail — matches the webview rain drop.
                         let len = (14.0 + p.z * 22.0) as i32;
                         for i in 0..len {
+                            let a = (220.0 - (i as f32 / len as f32) * 130.0) as u8;
                             put(
                                 buf_bits,
                                 buf_w,
                                 buf_h,
                                 p.x as i32,
                                 p.y as i32 - i,
-                                190,
-                                215,
+                                205,
+                                228,
                                 255,
-                                210,
+                                a,
                             );
                         }
                     }
