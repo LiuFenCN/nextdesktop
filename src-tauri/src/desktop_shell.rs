@@ -3,7 +3,7 @@
 //! CRITICAL: low-level mouse hook MUST stay cheap — never spawn processes,
 //! never lock long. Hook only sets a flag; a worker thread does the work.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -21,13 +21,21 @@ type WPARAM = usize;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
-const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_LBUTTONDOWN: u32 = 0x0201;
 const WH_MOUSE_LL: i32 = 14;
 const WM_APP_MENU: u32 = 0x8000 + 7; // WM_APP+n
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const HC_ACTION: i32 = 0;
 const WM_HOTKEY: u32 = 0x0312;
+/// LVM_FIRST(0x1000)+14. Takes no pointer args, so — unlike LVM_HITTEST, which
+/// hands a struct across by pointer and silently fails cross-process — this is
+/// safe to SendMessage to Explorer's list view. We only need "did the first
+/// click land on an icon", and Explorer answers that with the selected count.
+const LVM_GETSELECTEDCOUNT: u32 = 0x100E;
+/// If two left-button downs land within this many pixels, it's a double-click
+/// on the same spot, not a drag.
+const DBLCLICK_SLOP: i32 = 8;
 
 /// Hot-corner re-read rate while mouse events stream in.
 const CORNER_INTERVAL: Duration = Duration::from_millis(80);
@@ -48,6 +56,14 @@ static DBLCLICK_PENDING: AtomicBool = AtomicBool::new(false);
 static RCLICK_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOUSE_EVENT_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+/// Double-click window, read from the system once at hook install so the hook
+/// itself never calls GetDoubleClickTime on every click.
+static DBLCLICK_MS: AtomicU32 = AtomicU32::new(500);
+/// Last left-button down, for synthesising the double-click a low-level hook
+/// never reports (WH_MOUSE_LL sees BUTTONDOWN/UP only; the OS coalesces the
+/// second down into WM_LBUTTONDBLCLK *after* our hook).
+static LAST_DOWN_TIME: AtomicU32 = AtomicU32::new(0);
+static LAST_DOWN_XY: AtomicU64 = AtomicU64::new(0);
 
 static WORKER_TX: OnceLock<SyncSender<()>> = OnceLock::new();
 
@@ -81,6 +97,9 @@ extern "system" {
     ) -> isize;
     fn CallNextHookEx(hhk: isize, n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
     fn RegisterHotKey(hwnd: HWND, id: i32, modifiers: u32, vk: u32) -> BOOL;
+    fn GetDoubleClickTime() -> u32;
+    fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
+    fn IsWindowVisible(hwnd: HWND) -> BOOL;
 }
 
 #[repr(C)]
@@ -151,6 +170,19 @@ fn is_desktop_hwnd(hwnd: HWND) -> bool {
     hwnd == desktop
 }
 
+/// Pack a cursor point into one AtomicU64 so the hook compares it with a
+/// single swap. Coordinates are i32, so the high bits are the y as a u32
+/// bit pattern; subtraction happens on the decoded i32, not the raw words.
+fn pack_pt(pt: Point) -> u64 {
+    (pt.x as u32 as u64) | ((pt.y as u32 as u64) << 32)
+}
+fn unpack_x(v: u64) -> i32 {
+    v as u32 as i32
+}
+fn unpack_y(v: u64) -> i32 {
+    (v >> 32) as u32 as i32
+}
+
 /// Toggle icons. Safe to call from UI thread (not from mouse hook).
 pub fn toggle_desktop_icons() -> Result<bool, String> {
     let now = std::time::SystemTime::now()
@@ -205,6 +237,46 @@ pub fn icons_hidden() -> bool {
     ICONS_HIDDEN.load(Ordering::SeqCst)
 }
 
+/// Explorer's desktop list view (`SysListView32` under `SHELLDLL_DefView`).
+/// Walks Progman first, then WorkerW, mirroring `set_desktop_icons_hidden`.
+fn find_folder_view() -> HWND {
+    let progman_c = wide("Progman");
+    let progman = unsafe { FindWindowExW(0, 0, progman_c.as_ptr(), std::ptr::null()) };
+    let def_c = wide("SHELLDLL_DefView");
+    let list_c = wide("SysListView32");
+    let mut def = if progman != 0 {
+        unsafe { FindWindowExW(progman, 0, def_c.as_ptr(), std::ptr::null()) }
+    } else {
+        0
+    };
+    if def == 0 {
+        let worker_c = wide("WorkerW");
+        let worker = unsafe { FindWindowExW(0, 0, worker_c.as_ptr(), std::ptr::null()) };
+        if worker != 0 {
+            def = unsafe { FindWindowExW(worker, 0, def_c.as_ptr(), std::ptr::null()) };
+        }
+    }
+    if def == 0 {
+        return 0;
+    }
+    unsafe { FindWindowExW(def, 0, list_c.as_ptr(), std::ptr::null()) }
+}
+
+/// True when an icon is currently selected, i.e. the double-click landed on
+/// one rather than on blank wallpaper. `LVM_GETSELECTEDCOUNT` takes only
+/// integer args, so it is safe to `SendMessage` cross-process (unlike
+/// `LVM_HITTEST`, which passes a struct by pointer and silently fails).
+/// Conservative: an unreachable view reports "selected" so a stray probe never
+/// hides icons the user was trying to double-click onto.
+fn click_has_selection() -> bool {
+    let list = find_folder_view();
+    if list == 0 || unsafe { IsWindowVisible(list) } == 0 {
+        return true;
+    }
+    let n = unsafe { SendMessageW(list, LVM_GETSELECTEDCOUNT, 0, 0) };
+    n > 0
+}
+
 /// Mouse hook: ONLY sets a flag. Work happens on worker thread.
 unsafe extern "system" fn mouse_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if n_code == HC_ACTION && wparam as u32 == WM_MOUSEMOVE {
@@ -225,15 +297,26 @@ unsafe extern "system" fn mouse_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM
             }
         }
     }
-    if n_code == HC_ACTION && wparam as u32 == WM_LBUTTONDBLCLK {
+    if n_code == HC_ACTION && wparam as u32 == WM_LBUTTONDOWN {
+        // WH_MOUSE_LL never reports WM_LBUTTONDBLCLK — the OS coalesces the
+        // second down into it *after* our hook. Synthesise it here: two downs
+        // within GetDoubleClickTime() and DBLCLICK_SLOP pixels is a
+        // double-click. Everything is atomics + one cheap WindowFromPoint, so
+        // the hook still does no allocation, locking, or process spawn.
         let hook = lparam as *const MsllHook;
         if !hook.is_null() {
+            let time = (*hook).time;
             let pt = (*hook).pt;
-            // cheap hwnd check; no process spawn, no locks
-            let hwnd = WindowFromPoint(pt);
-            if is_desktop_hwnd(hwnd) {
-                DBLCLICK_PENDING.store(true, Ordering::SeqCst);
-                wake_worker();
+            let last_time = LAST_DOWN_TIME.swap(time, Ordering::SeqCst);
+            let last_xy = LAST_DOWN_XY.swap(pack_pt(pt), Ordering::SeqCst);
+            let near = unpack_x(last_xy).saturating_sub(pt.x).abs() <= DBLCLICK_SLOP
+                && unpack_y(last_xy).saturating_sub(pt.y).abs() <= DBLCLICK_SLOP;
+            if time.saturating_sub(last_time) <= DBLCLICK_MS.load(Ordering::Relaxed) && near {
+                // cheap hwnd check; no process spawn, no locks
+                if is_desktop_hwnd(WindowFromPoint(pt)) {
+                    DBLCLICK_PENDING.store(true, Ordering::SeqCst);
+                    wake_worker();
+                }
             }
         }
     }
@@ -244,6 +327,11 @@ pub fn install_desktop_dblclick_hook() {
     if HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // Cache the double-click interval once so the hook never calls
+    // GetDoubleClickTime per click. A zero (API failure) would make every
+    // single click look like a double-click, so clamp to a sane default.
+    let ms = unsafe { GetDoubleClickTime() };
+    DBLCLICK_MS.store(if ms == 0 { 500 } else { ms }, Ordering::Relaxed);
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
     let _ = WORKER_TX.set(tx);
     // A rejected install used to be discarded with `let _ =`, so the run log
@@ -297,7 +385,15 @@ fn shell_worker(rx: Receiver<()>) {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
         if DBLCLICK_PENDING.swap(false, Ordering::SeqCst) {
-            if let Ok(hidden) = toggle_desktop_icons() {
+            // Only a double-click on *blank* wallpaper toggles the icons.
+            // A double-click that landed on an icon selects it — leave it to
+            // Explorer. When icons are already hidden there is nothing to hit,
+            // so any desktop double-click means "show them again"; otherwise
+            // probe the selection. This runs on the worker, never in the hook.
+            let landed_on_icon = !icons_hidden() && click_has_selection();
+            if landed_on_icon {
+                crate::blog("desktop_shell: dblclick landed on an icon — not a hide/show");
+            } else if let Ok(hidden) = toggle_desktop_icons() {
                 crate::platform::emit_desktop_icons_event(hidden);
             }
         }
