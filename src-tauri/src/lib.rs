@@ -1223,6 +1223,7 @@ fn spawn_thumb_backfill(app: tauri::AppHandle) {
             // One measured wait instead of twelve: the first wallpaper frame owns
             // the CPU for the moment it takes to appear.
             let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            let mut last_park_note = u64::MAX;
             loop {
                 // A fullscreen app or battery saver is not the time to decode
                 // two-thousand-megapixel JPEGs.
@@ -1236,14 +1237,32 @@ fn spawn_thumb_backfill(app: tauri::AppHandle) {
                 if generated > 0 {
                     let _ = app.emit("thumbs://batch", &r);
                 }
-                if remaining > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(300));
+                if remaining == 0 {
+                    // Parked until a sequence change lands (see `config::save`).
+                    // The 5-minute ceiling only catches a nudge lost to a full
+                    // queue or a thumb file deleted from disk behind a
+                    // still-recorded path.
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(300));
                     continue;
                 }
-                // Parked until a sequence change lands (see `config::save`). The
-                // 5-minute ceiling only catches a nudge lost to a full queue or a
-                // thumb file deleted from disk behind a still-recorded path.
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(300));
+                if generated == 0 {
+                    // Nothing was produced and work still remains, i.e. these
+                    // sources cannot be decoded (or no longer exist). Retrying is
+                    // not progress: the old front-end loop stopped on exactly this
+                    // (`if (!r.generated) break`), and without the same guard the
+                    // thread re-read 141 entries and re-attempted the same dead
+                    // decodes forever. Say it once per distinct backlog, then park.
+                    if remaining != last_park_note {
+                        last_park_note = remaining;
+                        blog(&format!(
+                            "thumbs: {remaining} items have no cover and cannot be decoded — \
+                             parked until the sequence changes"
+                        ));
+                    }
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(300));
+                    continue;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
             }
         })
         .ok();

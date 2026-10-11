@@ -51,6 +51,24 @@ pub fn thumb_path_for(src: &str) -> PathBuf {
     thumb_dir().join(hash_name(src))
 }
 
+/// Why a source produced no cover, logged once per file per process. The backfill
+/// re-attempts a dead decode on every wake, so an unguarded log line grows the
+/// debug file forever over a source that will never make a thumbnail.
+fn thumb_complain(src: &str, why: &str) {
+    static COMPLAINED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+    let seen = COMPLAINED.get_or_init(Default::default);
+    if !seen
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(src.to_string())
+    {
+        return;
+    }
+    crate::blog(&format!("thumb: {why} — {src}"));
+}
+
 /// Generate one thumbnail (blocking). Call from a background task.
 pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
     use image::imageops::FilterType;
@@ -58,6 +76,7 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
 
     let src_p = Path::new(src);
     if !src_p.is_file() {
+        thumb_complain(src, "source is gone");
         return None;
     }
     let dest = thumb_path_for(src);
@@ -88,8 +107,13 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
                 &tmp.to_string_lossy(),
             ])
             .output()
+            .map_err(|e| {
+                thumb_complain(src, &format!("cannot run ffmpeg ({e})"));
+                e
+            })
             .ok()?;
         if !out.status.success() {
+            thumb_complain(src, &format!("ffmpeg stopped with {}", out.status));
             return None;
         }
         if let Ok(img) = image::open(&tmp) {
@@ -101,12 +125,44 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
         return Some(dest.to_string_lossy().to_string());
     }
 
-    // Fast-ish: open, resize to 192w, jpeg q72
-    let img = image::open(src).ok()?;
+    // Fast-ish: open, resize to 192w, jpeg q72.
+    // `image::open` picks the decoder from the file *extension*, and wallpaper
+    // dumps lie about theirs — here eleven ".png" covers hold JPEG bytes and the
+    // ".jpg" one holds a PNG, so every one of them failed to decode and the grid
+    // showed placeholders forever. Sniffing the magic bytes decodes them all.
+    let reader = match image::ImageReader::open(src) {
+        Ok(r) => r,
+        Err(e) => {
+            thumb_complain(src, &format!("cannot open ({e})"));
+            return None;
+        }
+    };
+    let img = match reader.with_guessed_format() {
+        Ok(r) => match r.decode() {
+            Ok(i) => i,
+            Err(e) => {
+                thumb_complain(src, &format!("cannot decode ({e})"));
+                return None;
+            }
+        },
+        Err(e) => {
+            thumb_complain(src, &format!("cannot read header ({e})"));
+            return None;
+        }
+    };
     let thumb = img.resize(256, 512, FilterType::Triangle);
-    let thumb = thumb.crop_imm(0, 0, thumb.width(), thumb.width() * 9 / 16);
-    thumb.save_with_format(&dest, ImageFormat::Jpeg).ok()?;
-    Some(dest.to_string_lossy().to_string())
+    // A panorama resized to 256x60 has no 144 rows to crop — `crop_imm` panics on
+    // out-of-bounds, and `panic = "abort"` in release means that panic takes the
+    // whole app down, not just this thread. The video branch already clamps.
+    let crop_h = (thumb.width() * 9 / 16).min(thumb.height());
+    let thumb = thumb.crop_imm(0, 0, thumb.width(), crop_h);
+    match thumb.save_with_format(&dest, ImageFormat::Jpeg) {
+        Ok(()) => Some(dest.to_string_lossy().to_string()),
+        Err(e) => {
+            thumb_complain(src, &format!("cannot write cover ({e})"));
+            None
+        }
+    }
 }
 
 /// If thumb already exists, return it; else None (don't decode).
@@ -722,6 +778,7 @@ pub fn thumbs_generate_batch(limit: usize) -> Value {
     let mut cfg = load();
     let mut done = 0usize;
     let mut skipped = 0usize;
+    let mut failed = 0usize;
     for it in cfg.sequence.iter_mut() {
         if done >= limit {
             break;
@@ -733,13 +790,22 @@ pub fn thumbs_generate_batch(limit: usize) -> Value {
             skipped += 1;
             continue;
         }
-        if let Some(t) = generate_thumb_blocking(&it.path, &it.kind) {
-            it.thumb = t;
-            done += 1;
+        match generate_thumb_blocking(&it.path, &it.kind) {
+            Some(t) => {
+                it.thumb = t;
+                done += 1;
+            }
+            // No log here: `generate_thumb_blocking` already named this source and
+            // the reason, and a batch that keeps failing re-runs on every wake.
+            None => failed += 1,
         }
     }
-    let _ = save(&cfg);
-    json!({ "ok": true, "generated": done, "skipped": skipped, "remaining": cfg
+    // Only a batch that produced something is worth a 50 KB rewrite. Without
+    // this, a source that never decodes turns the backfill into a disk hammer.
+    if done > 0 {
+        let _ = save(&cfg);
+    }
+    json!({ "ok": true, "generated": done, "skipped": skipped, "failed": failed, "remaining": cfg
         .sequence
         .iter()
         .filter(|i| i.thumb.is_empty() || !std::path::Path::new(&i.thumb).is_file())
@@ -883,5 +949,31 @@ mod tests {
         let empty: WeatherConfig = serde_json::from_str("{}").unwrap();
         assert!(!empty.enabled);
         assert_eq!(empty.city, WeatherConfig::default().city);
+    }
+
+    /// Wallpaper dumps label bytes by provenance, not by content: in the real
+    /// library eleven ".png" files carried JPEG bytes and a ".jpg" carried a PNG.
+    /// The extension-driven decoder rejected all twelve, so the grid showed
+    /// placeholders forever while the wallpaper itself played fine.
+    #[test]
+    fn a_cover_survives_an_extension_that_lies_about_the_bytes() {
+        let dir = sandbox_root();
+        let src = dir.join("mislabelled.png");
+        image::DynamicImage::new_rgb8(640, 360)
+            .save_with_format(&src, image::ImageFormat::Jpeg)
+            .expect("write a JPEG behind a .png name");
+
+        let made = generate_thumb_blocking(&src.to_string_lossy(), "image");
+        let made = made.expect("the name must not decide whether the file decodes");
+        assert!(
+            Path::new(&made).is_file(),
+            "a thumb path without a file behind it is how the grid gets its '…': {made}"
+        );
+
+        // Idempotent: the second call must reuse the cached cover, not re-decode.
+        assert_eq!(
+            existing_thumb(&src.to_string_lossy()).as_deref(),
+            Some(made.as_str())
+        );
     }
 }
