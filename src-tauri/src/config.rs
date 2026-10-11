@@ -12,6 +12,19 @@ use serde_json::{json, Value};
 /// just to find out.
 pub static SWITCH_WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
 
+/// Same idea for the thumbnail backfill thread: nudged by `save()`, because
+/// every sequence change goes through `save()` and a nudge there cannot land
+/// before the write it is announcing.
+pub static THUMB_WAKE: OnceLock<SyncSender<()>> = OnceLock::new();
+
+pub fn thumb_wake() {
+    if let Some(tx) = THUMB_WAKE.get() {
+        // Capacity 1 and `try_send`: a queue that is already full is announcing
+        // the same thing twice.
+        let _ = tx.try_send(());
+    }
+}
+
 const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const VID_EXT: &[&str] = &["mp4", "webm", "mov", "mkv", "avi"];
 
@@ -257,6 +270,12 @@ pub fn save(cfg: &AppConfig) -> Result<(), String> {
         crate::blog(&format!("config save: write error in {}: {e}", p.display()));
         e.to_string()
     })?;
+    // Only a sequence that still holds items without a thumb is backfill work.
+    // Checking it here also keeps `thumbs_generate_batch`'s own save from
+    // waking the thread that just called it.
+    if cfg.sequence.iter().any(|i| i.thumb.is_empty()) {
+        thumb_wake();
+    }
     Ok(())
 }
 

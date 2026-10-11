@@ -383,30 +383,6 @@ export default function App() {
     }
   };
 
-  const pumpThumbs = useCallback(async () => {
-    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-    try {
-      // Let startup settle (SPI / dock / WebView boot) before burning CPU.
-      await sleep(12000);
-      for (let i = 0; i < 60; i += 1) {
-        const r = await invoke<{ generated: number; remaining: number }>(
-          "thumbs_generate_batch",
-          { limit: 3 },
-        );
-        if (!r.generated || r.remaining === 0) break;
-        if (i % 5 === 4) {
-          const cfg2 = await invoke<AppConfig>("config_get");
-          setCfg(cfg2);
-        }
-        await sleep(220);
-      }
-      const cfg2 = await invoke<AppConfig>("config_get");
-      setCfg(cfg2);
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
   const [cityHits, setCityHits] = useState<
     { name: string; lat: number; lon: number; country: string; admin: string }[]
   >([]);
@@ -418,17 +394,47 @@ export default function App() {
       const need = !c.imageDir?.trim() && !c.videoDir?.trim();
       setReady(!need);
       setLog(need ? "请先设置壁纸目录" : `序列 ${c.sequence.length} 项`);
-      // Backfill thumbnails automatically; idempotent (mtime reuse).
-      if (!need) void pumpThumbs();
     } catch (e) {
       setLog(String(e));
       setReady(true);
     }
-  }, [pumpThumbs]);
+  }, []);
 
   useEffect(() => {
     void loadCfg();
   }, [loadCfg]);
+
+  // Thumbnails are backfilled by a Rust thread (`spawn_thumb_backfill`), which
+  // is the only place that can do it now that the settings window is built on
+  // demand. This merges just the resulting thumb paths into the local copy — a
+  // whole-config replace would roll back edits the page has not saved yet, such
+  // as a directory someone picked.
+  useEffect(() => {
+    let disposed = false;
+    let un: (() => void) | undefined;
+    void listen("thumbs://batch", () => {
+      void invoke<AppConfig>("config_get")
+        .then((fresh) => {
+          if (disposed) return;
+          const byPath = new Map(fresh.sequence.map((s) => [s.path, s.thumb]));
+          setCfg((c) => ({
+            ...c,
+            sequence: c.sequence.map((it) => ({
+              ...it,
+              thumb: byPath.get(it.path) ?? it.thumb,
+            })),
+          }));
+        })
+        .catch(() => undefined);
+    }).then((f) => {
+      if (disposed) f();
+      else un = f;
+    });
+    return () => {
+      disposed = true;
+      un?.();
+    };
+  }, []);
 
   // Auto wallpaper rotation runs on a Rust background thread; follow events.
   useEffect(() => {
@@ -533,7 +539,6 @@ export default function App() {
       setCfg(scanned);
       setReady(true);
       setLog(`已扫描：${scanned.sequence.length} 项（封面后台生成中）`);
-      void pumpThumbs();
     } catch (e) {
       setLog(String(e));
     } finally {
@@ -951,7 +956,6 @@ export default function App() {
                     const c = await invoke<AppConfig>("library_scan");
                     setCfg(c);
                     setLog(`已扫描 ${c.sequence.length} 项`);
-                    void pumpThumbs();
                   }}
                 >
                   重新扫描

@@ -774,11 +774,6 @@ fn wallpaper_report_viewport(w: u32, h: u32, dpr: f64) {
 }
 
 #[tauri::command]
-fn thumbs_generate_batch(limit: usize) -> serde_json::Value {
-    config::thumbs_generate_batch(limit.clamp(1, 24))
-}
-
-#[tauri::command]
 fn hide_panel_window(app: AppHandle) -> Result<String, String> {
     if let Some(w) = app.get_webview_window("panel") {
         let _ = w.hide();
@@ -1172,6 +1167,52 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
                 let app2 = app.clone();
                 let _ = wallpaper::apply(&app2, &state, req);
                 blog(&format!("auto-switch: {}", item.name));
+            }
+        })
+        .ok();
+}
+
+/// Thumbnail backfill, on its own thread.
+///
+/// It used to live in the settings page (`pumpThumbs`): sleep 12 s, then walk
+/// the sequence three items at a time with 220 ms pauses, re-fetching the whole
+/// config between batches. Two things were wrong with that. The 12 s was a blind
+/// guess at "let startup settle" (the same shape as the 1500 ms sleep this
+/// replaces), and since the settings window is now built on demand, that code
+/// only runs once someone opens settings — a machine with a fresh folder showed
+/// "…" placeholders in the wallpaper grid until then, which is what "壁纸预览
+/// 缓慢" actually was. Here the sequence gets its thumbs right after the desktop
+/// is up, and the page only has to listen.
+fn spawn_thumb_backfill(app: tauri::AppHandle) {
+    std::thread::Builder::new()
+        .name("nexdesk-thumbs".into())
+        .spawn(move || {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let _ = config::THUMB_WAKE.set(tx);
+            // One measured wait instead of twelve: the first wallpaper frame owns
+            // the CPU for the moment it takes to appear.
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            loop {
+                // A fullscreen app or battery saver is not the time to decode
+                // two-thousand-megapixel JPEGs.
+                if platform::suspend::is_suspended() {
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+                    continue;
+                }
+                let r = config::thumbs_generate_batch(3);
+                let generated = r["generated"].as_u64().unwrap_or(0);
+                let remaining = r["remaining"].as_u64().unwrap_or(0);
+                if generated > 0 {
+                    let _ = app.emit("thumbs://batch", &r);
+                }
+                if remaining > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    continue;
+                }
+                // Parked until a sequence change lands (see `config::save`). The
+                // 5-minute ceiling only catches a nudge lost to a full queue or a
+                // thumb file deleted from disk behind a still-recorded path.
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(300));
             }
         })
         .ok();
@@ -1571,7 +1612,6 @@ pub fn run() {
             start_menu_apps,
             dock_remove,
             dock_set_enabled,
-            thumbs_generate_batch,
             hide_panel_window,
             boxes_get,
             boxes_save,
@@ -1728,6 +1768,10 @@ pub fn run() {
                         "startup: start-menu webview warm +{}ms",
                         startup_ms()
                     ));
+                    // Third: thumbnails. Decode-heavy, invisible, and now that the
+                    // settings window is created on demand this is the only place
+                    // that could still generate them.
+                    spawn_thumb_backfill(app_handle.clone());
                 }
                 RunEvent::ExitRequested { code, .. } => {
                     // The gap between the tray click and the first `exit:` line
