@@ -1729,6 +1729,13 @@ pub fn run() {
                         startup_ms()
                     ));
                 }
+                RunEvent::ExitRequested { code, .. } => {
+                    // The gap between the tray click and the first `exit:` line
+                    // is all Tauri's: `app.exit()` only queues a proxy message,
+                    // and the loop tears the windows down before handing us
+                    // `RunEvent::Exit`. Nothing of ours runs in that window.
+                    blog(&format!("exit: request delivered (code={code:?})"));
+                }
                 RunEvent::Exit => {
                     // 关闭缓慢 gets logged step by step, so the slow one is a
                     // number in the debug log instead of a guess.
@@ -1945,7 +1952,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                     let _ = app.emit("desktop://icons", serde_json::json!({ "hidden": hidden }));
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                // The click itself gets a timestamp: everything between this
+                // line and the process actually disappearing is shutdown cost,
+                // and the gaps inside it are named by the lines below.
+                blog("exit: quit clicked in tray");
+                app.exit(0)
+            }
             _ => {}
         })
         .on_tray_icon_event(|_tray, event| {
