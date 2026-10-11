@@ -1,5 +1,36 @@
 # NexDesk 开发日志
 
+## 2026-10-12 · dock 该在什么时候消失：遮挡判定只查前台窗口
+
+用户提的是「全屏应用时、或有窗口遮挡时应该自动隐藏,或者不要在最上层」。两条路里我选了
+前者:常驻最上层是 dock 的立身之本(Finder / Windows 任务栏都这样),把它降到普通 Z 序等于
+让用户每次点窗口就得先找回它。真正该改的是"被别人占了地方还赖着"。
+
+判定的关键约束是不能再引入一次 `EnumWindows`——上一条刚把 dock 的枚举风暴按下去,自动收起
+是个每帧都要跑的状态机,要是每次唤醒都全量扫顶层窗口,等于把刚省下的钱加倍花回去。所以只查
+**前台那一个窗口**:GetForegroundWindow → 跳过自己进程、shell 窗口、最小化窗口 →
+GetWindowRect 看它是否压到 dock 所在的那条带。全屏游戏、最大化窗口都会命中;一个只盖住桌面
+上半部分的小窗不会,那是合理的——它没占 dock 的位置,dock 也没理由躲。
+
+"压到那条带"用 capsule 的 grace 边距判定:窗口底边要够到屏幕下沿往上 `CAP_MARGIN+GRACE` 之
+内才算数,否则一个悬在半空的窗口边缘擦到透明空气就触发收起,太敏感。收起是把 strip 沿 Y 滑到
+屏幕下沿外(tuck_offset 保证至少滑出一个自身高度,margin 情形下贴住 display bottom,绝不会出现
+滑一半露个头);鼠标探到边缘 `AUTOHIDE_EDGE_PX` 内就 hold 住不收回,离开超过
+`AUTOHIDE_LEAVE_MS` 才再滑进去——没有这个宽限,光标划过底部会来回抽搐。
+
+动画必须并进 `busy` 谓词,否则滑到一半就降到 250ms 空闲帧率,看着像卡帧。空闲 sleep 也从 250ms
+封到 `AUTOHIDE_POLL_MS`(50ms):边缘检测和前台切换要在下一帧被看见,不能等满四分之一个钟点。
+`slide != slide_applied` 决定是否需要 SetWindowPos:`UpdateLayeredWindow` 的 ptDst 传 null 时位置
+由 SetWindowPos 定,纯移动不必重画那 16KB 位图。
+
+默认开着(`auto_hide: true`),`DockSettings` 的 container-level default 让老配置直接获得这个能力。
+面板保存走 `dock_set_settings`,那里显式带上 `current.auto_hide` 才不会被整份覆盖冲掉;右键菜单
+和设置页共用一个专门的 `dock_set_auto_hide` 命令,是这条开关的唯一真源。
+
+验证:`cargo check --all-targets` 0 warning,31 个单测全过(新增 tuck_offset / band_in_use 两条几何
+判定),`tsc --noEmit` 干净,`scripts/check.cmd` All checks passed。真机手感(尤其多屏 + 全屏切换)
+待确认。
+
 ## 2026-10-12 · dock 的 EnumWindows 风暴：正主不是钩子范围，是每次枚举里的重复劳动
 
 挂在 #34 的那条：WinEvent 钩子第一段范围是 `EVENT_OBJECT_CREATE..EVENT_OBJECT_REORDER`
