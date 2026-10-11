@@ -76,14 +76,49 @@ WebView2 一起建好，钱花在 setup 之前。要改成按需创建，等于�
   把它叫醒去开设置。`CreateEventW/SetEvent/WaitForSingleObject` 的签名跟 `box_watch`
   那份逐字一致 —— 同一个 crate 里同名 FFI 符号只允许一种签名，改了就是 warning。
 
-代价写在这儿，别装看不见：第一次点开设置要多等一次 WebView2 初始化，日志里
-`settings window: created on demand in Nms` 就是它。要不要在 `Ready` 里把这笔钱
-提前付掉（壁纸之后、用户看不见的地方），等那条数字出来再定。
+真机换过 exe 再跑一次（同一个 `scripts/build.cmd` 暂存版，日志里仍是 debug），21:39
+那次：
+
+```
+[21:39:10.683] startup: entering builder +2ms
+[21:39:10.723] startup: … setup entered +42ms      ← 原来这里是 1391ms
+[21:39:10.747] startup: setup done +66ms           ← 原来 1800ms
+[21:39:10.747] restore: layer_enabled=true boxes=5 +66ms
+[21:39:12.104] restore: wallpaper window created +1422ms
+[21:39:12.134] restore: engine wallpaper shown +1453ms
+[21:39:12.350] startup: start-menu webview warm +1669ms
+[21:39:21.647] settings window: created on demand in 224ms
+```
+
+`setup entered` 从 1391ms 掉到 42ms，但那笔钱没消失，只是**搬家了**：1391ms 测的是
+"本进程第一次建 WebView 时初始化 WebView2 环境"，谁先建谁付。以前是 `main` 在
+`.build()` 里付，现在是壁纸窗在 `Ready` 里付 —— `wallpaper window created +1422ms`
+就是它。所以壁纸出现的总账是 2965ms → 2033ms → **1453ms**，而"程序开始干活"提前到
+66ms，这半秒里托盘、单实例、监听线程都已就位。
+
+按需创建那笔代价是 **224ms**，比预想的小一个数量级（环境已经由壁纸窗初始化过，
+第二次只是建窗 + 加载页面）。224ms 不值得在 `Ready` 里提前付，所以没有预热。
+
+`NexDeskOpenSettings` 的握手在真机上验过：测试时误启了第二个实例，老实例立刻把设置
+窗弹了出来 —— 这既是验证，也是那次打扰你桌面的原因，抱歉。
+
+关闭那半边拿到的数字：
+
+```
+[21:07:08.901] exit: native layers stopped +0ms
+[21:07:08.945] exit: desktop detached +44ms
+[21:07:09.081] exit: clean shutdown +179ms
+```
+
+179ms 里包含 `SPI_SETDESKWALLPAPER` 还原原壁纸和任务栏 accent 复位，注册表里
+`Wallpaper` 与配置存的 `originalWallpaper` 逐字一致，还原是真的落地了。结论：**退出
+慢不在这三行之中**。剩下的候选是 Tauri 在我们 handler 之后拆 WebView2 进程的时间
+（日志看不见）和桌面重绘的观感，这两者都不能靠改 `exit` 顺序来解决，所以那条路先停手，
+等一次具体描述（黑屏一闪？dock 残留？几秒点不动？）再决定要不要动壁纸还原时机。
 
 验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/check.cmd`
-`All checks passed`。上面那份 2.03s 来自已暂存的 `NexDesk.exe`（Ready 改动在内）；
-预热换位和这次的去窗口化还在应用外面 —— 运行中的实例先从托盘退出一次，
-`scripts/build.cmd` 才换得动仓库根那个 exe，顺带把 `exit:` 那三行数字带回来。
+`All checks passed`。上面两段时间戳来自已暂存并正在运行的 `NexDesk.exe`，本轮四个
+改动（删 sleep、`Ready` 落地、预热换位、去窗口化 + 第二实例握手）都在里面。
 
 ## 2026-10-11 · 天气链路：抓取被挂件的开关挡住了，预览被十分钟后的轮询改掉
 
