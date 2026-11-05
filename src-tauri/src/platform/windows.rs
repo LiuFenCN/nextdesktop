@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 
-use crate::AppState;
 use crate::win32::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, DwmSetWindowAttribute, GetDC, RegSetValueExW,
-    ReleaseDC, SelectObject, SetWindowRgn,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, DwmSetWindowAttribute,
+    GetDC, RegSetValueExW, ReleaseDC, SelectObject, SetWindowRgn,
 };
+use crate::AppState;
 
 #[allow(non_camel_case_types)]
 type HWND = isize;
@@ -26,12 +26,24 @@ const SW_HIDE: i32 = 0;
 const SW_SHOW: i32 = 5;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const RDW_INVALIDATE: u32 = 0x0001;
+const RDW_ERASE: u32 = 0x0004;
+const RDW_FRAME: u32 = 0x0400;
+const RDW_ALLCHILDREN: u32 = 0x0080;
+const RDW_UPDATENOW: u32 = 0x0100;
 const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_BOTTOM: HWND = 1;
 const HWND_TOPMOST: HWND = -1;
 const GWL_EXSTYLE: i32 = -20;
+const WS_CAPTION_STYLE: isize = 0x00C0_0000;
+const WS_THICKFRAME_STYLE: isize = 0x0004_0000;
+const WS_SYSMENU_STYLE: isize = 0x0008_0000;
+const WS_MINMAXBOX_STYLE: isize = 0x0003_0000;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+const WS_EX_APPWINDOW: isize = 0x0004_0000;
 const WS_EX_LAYERED: isize = 0x0008_0000;
 
 #[link(name = "user32")]
@@ -71,6 +83,21 @@ extern "system" {
 extern "system" {
     fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> *mut std::ffi::c_void;
 }
+
+#[repr(C)]
+struct DwmBlurBehind {
+    flags: u32,
+    enable: BOOL,
+    blur_region: isize,
+    transition_on_maximized: BOOL,
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmEnableBlurBehindWindow(hwnd: HWND, blur_behind: *const DwmBlurBehind) -> i32;
+}
+
+const DWM_BB_ENABLE: u32 = 0x1;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -121,28 +148,142 @@ fn work_area() -> Option<(i32, i32, u32, u32)> {
     ))
 }
 
-/// Park the panel just above the taskbar at the left edge of the primary work
-/// area — that is where the hot corner that opens it lives. Only called when
-/// the window is first built, so a position the user drags to is kept.
-pub fn place_panel(window: &WebviewWindow) {
-    let Some((x, y, w, h)) = work_area() else {
-        return;
-    };
-    let (w, h) = (w as i32, h as i32);
-    let (pw, ph) = match window.outer_size() {
-        Ok(s) => (s.width as i32, s.height as i32),
-        Err(_) => return,
-    };
-    if pw >= w || ph >= h {
-        return;
-    }
-    let _ = window.set_position(tauri::PhysicalPosition::new(x + 16, y + h - ph - 16));
-}
-
 // Win11 rounds top-level window corners by default — the wallpaper layer
 // must reach the screen corners.
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWCP_DONOTROUND: u32 = 1;
+// A decorated-looking 1px border DWM draws around top-level windows. On a
+// transparent, undecorated surface it can survive a hide/show as a white
+// outline until something forces a redraw.
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+/// Park a prewarmed-but-hidden surface far off-screen with raw Win32.
+///
+/// The builder's `.position(-32000.0, -32000.0)` is ignored for windows built
+/// with `.visible(false)` on this machine: the start surface came up hidden but
+/// still at its default (130, 130), and its 1px DWM outline survived as a white
+/// frame on the desktop. Moving the HWND after creation guarantees the surface
+/// has no on-screen footprint while it waits for its first show.
+pub fn park_offscreen(window: &WebviewWindow) {
+    let Some(hwnd) = hwnd_to_tauri(window) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Debug affordance: place a surface at an exact screen position.
+///
+/// Used only by the `NEXDESK_DEBUG_SHOW_START` path, so an automated harness can
+/// photograph the real glass corners of the launchpad instead of asking a human
+/// to open it, screenshot it and crop the corner. No effect when unused.
+pub fn move_raw(window: &WebviewWindow, x: i32, y: i32) {
+    let Some(hwnd) = hwnd_to_tauri(window) else {
+        return;
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            x,
+            y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Opt a transparent surface out of the DWM border entirely.
+pub fn remove_border(window: &WebviewWindow) {
+    let Some(hwnd) = hwnd_to_tauri(window) else {
+        return;
+    };
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const std::ffi::c_void,
+            4,
+        );
+    }
+}
+
+/// Re-assert the transparent frame and force a full non-client/content
+/// repaint. A prewarmed window can keep the DWM 1px outline (or a blank white
+/// WebView frame) from its first hidden creation until something invalidates
+/// it; doing this after every show clears both without a visible resize.
+pub fn repair_transparent_surface(window: &WebviewWindow) {
+    let Some(hwnd) = hwnd_to_tauri(window) else {
+        return;
+    };
+    unsafe {
+        // SWP_FRAMECHANGED re-runs the non-client calc and DWM can keep (or
+        // restore) a rounding preference across it. The page draws its own
+        // 22px arc, so DWM must never clip it.
+        disable_round_corners(hwnd);
+        // Belt to the creation-time braces: every show cycle is a chance for the
+        // shell to recreate the taskbar button, so re-assert here as well.
+        mark_tool_window(hwnd);
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const std::ffi::c_void,
+            4,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        // NOT `reassert_blur_behind`: the DWM blur is what smears the launchpad's
+        // corner arc over ~14px and fills the corner with a flat plate. The page
+        // paints the wallpaper itself instead, so the blur has to stay off.
+        // (This function is only used by the launchpad.)
+        disable_blur_behind(hwnd);
+        // The `SWP_FRAMECHANGED` above is exactly when DWM can repaint a live
+        // title bar over the client area; take the styles back afterwards.
+        strip_window_frame(hwnd);
+        extern "system" {
+            fn RedrawWindow(
+                hwnd: isize,
+                rect: *const std::ffi::c_void,
+                rgn: isize,
+                flags: u32,
+            ) -> i32;
+        }
+        RedrawWindow(
+            hwnd,
+            std::ptr::null(),
+            0,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+    }
+    // NO window region here. `SetWindowRgn` was tried as a belt for the corner
+    // and it is what broke the glass: with a region applied, DWM composites the
+    // whole surface against the desktop at ~30% alpha and ramps that alpha up
+    // in a ring hugging the region edge. Measured with an opaque `#ff00ff`
+    // page: rgb(76,16,83) mid-panel, rgb(130,4,133) on the arc, rgb(70,14,77)
+    // along the straight edge — i.e. a translucent panel with a bright rim,
+    // which is exactly the "两层 / 多一层壳" the user kept seeing. The same page
+    // without the region reads rgb(255,0,255) everywhere, and the corner still
+    // shows the desktop (d=0..8 desktop, d=9 into the glass), so the CSS
+    // radius alone is correct and needs no OS-side clip.
+}
 
 fn disable_round_corners(hwnd: HWND) {
     unsafe {
@@ -152,6 +293,633 @@ fn disable_round_corners(hwnd: HWND) {
             &DWMWCP_DONOTROUND as *const u32 as *const std::ffi::c_void,
             4,
         );
+    }
+}
+
+/// Opt a window OUT of DWM's native rounding — mandatory for every window that
+/// draws its own CSS radius.
+///
+/// Measured on this machine: with `DWMWCP_ROUND` the launchpad's visible
+/// silhouette was an arc of ~5px even though the CSS radius is 22px, because
+/// DWM clips the composited window to its own fixed radius *before* the page
+/// is composited. The result is not just a smaller corner: the 22px rim is cut
+/// off inside 8px, so the border appears to break and thin out exactly at the
+/// corners — the "圆角有问题 / 边框太宽" report.
+pub fn disable_window_rounding(window: &WebviewWindow) {
+    if let Some(hwnd) = hwnd_to_tauri(window) {
+        disable_round_corners(hwnd);
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &DWMWA_COLOR_NONE as *const u32 as *const std::ffi::c_void,
+                4,
+            );
+        }
+    }
+}
+
+/// Force WebView2's own surface to be transparent.
+///
+/// `transparent(true)` is applied by wry when the controller is created, but a
+/// controller created through an older environment can end up with an opaque
+/// default background. That surface is what leaked past the CSS border-radius
+/// as a rectangle in the four corners. A window region hid it, but window
+/// regions are 1-bit and produce hard, aliased arcs; setting the controller
+/// background keeps the webview's anti-aliased CSS edge intact.
+pub fn make_webview_transparent(window: &WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller2, COREWEBVIEW2_COLOR,
+    };
+    use windows_core::Interface;
+    let _ = window.with_webview(|webview| {
+        let controller = webview.controller();
+        if let Ok(controller) = controller.cast::<ICoreWebView2Controller2>() {
+            let color = COREWEBVIEW2_COLOR {
+                R: 0,
+                G: 0,
+                B: 0,
+                A: 0,
+            };
+            let _ = unsafe { controller.SetDefaultBackgroundColor(color) };
+        }
+    });
+}
+
+/// Turn the DWM blur-behind *off* for a window.
+///
+/// Tao enables it on every `transparent(true)` window as its transparency
+/// mechanism. On this machine that mechanism is what breaks the launchpad's
+/// rounded corners, in two separate ways — both measured on the real window:
+///
+/// 1. DWM paints a flat backdrop material where the page's alpha is 0. The
+///    corner outside the 22px arc came out as a constant rgb(18,19,21)
+///    (`#121315`) that did NOT change when the wallpaper slideshow switched —
+///    i.e. the corner showed a plate, never the desktop.
+/// 2. DWM feathers the window's content near its edges: the same arc that is
+///    a crisp 1-2px anti-aliased edge in the headless render came out as a
+///    ~14px soft ramp in the live window. That ramp is the "two layers" the
+///    user keeps seeing.
+///
+/// With the blur off, the arc matches the CSS radius exactly (verified
+/// against the headless render: alpha 0 up to d=5, ramp at d=6..7, solid from
+/// d=8 along the diagonal). The corner then shows the window's own surface,
+/// which the page covers with a replica of the desktop wallpaper.
+pub fn disable_blur_behind(hwnd: isize) {
+    unsafe {
+        let bb = DwmBlurBehind {
+            flags: DWM_BB_ENABLE,
+            enable: 0,
+            blur_region: 0,
+            transition_on_maximized: 0,
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd as HWND, &bb);
+    }
+}
+
+/// Screen-space rectangle of a window's **client area**, in physical pixels.
+///
+/// `GetWindowRect` is not good enough: on Windows 11 a frameless window still
+/// carries a 1px invisible border, so the client area and the window rect are
+/// off by a pixel. The launchpad paints the wallpaper behind its rounded
+/// corners using these rectangles, and a one-pixel error would show up as a
+/// visible seam where the replica meets the real desktop.
+pub fn client_rect_screen(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    #[repr(C)]
+    struct ClientPoint {
+        x: i32,
+        y: i32,
+    }
+    extern "system" {
+        fn GetClientRect(hwnd: isize, out: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: isize, pt: *mut ClientPoint) -> i32;
+    }
+    unsafe {
+        let mut rc = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let mut p = ClientPoint { x: 0, y: 0 };
+        if ClientToScreen(hwnd, &mut p) == 0 {
+            return None;
+        }
+        Some((p.x, p.y, rc.right - rc.left, rc.bottom - rc.top))
+    }
+}
+
+/// Clip the window itself to a rounded rectangle so the corner notches show
+/// the **live desktop** instead of the host window's black surface.
+///
+/// This replaces the captured corner tiles as the real fix: a tile is a still
+/// photo, and anything moving behind the window (the 30 s wallpaper slideshow,
+/// the weather FX canvas, a window dragged past) makes it mismatch and read as
+/// a square patch — the "直角" that survived the tile work. A window region is
+/// cut by the DWM itself, so outside the arc the actual desktop shows through,
+/// always current. GDI regions are hard-edged, so the clip arc is cut a few
+/// pixels **outside** the panel's own CSS arc: the anti-aliased glass edge
+/// stays fully inside the region and keeps its smooth ramp. The 2-3 px band
+/// between the two arcs is painted by the still-rendered corner tiles — a
+/// stale sliver that thin is invisible, unlike a stale whole-notch.
+pub fn apply_round_region(hwnd: isize, radius_css: f64) {
+    extern "system" {
+        fn GetClientRect(hwnd: isize, out: *mut Rect) -> i32;
+        fn GetDpiForWindow(hwnd: isize) -> u32;
+        fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> isize;
+        fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
+        fn CombineRgn(dest: isize, src1: isize, src2: isize, op: i32) -> i32;
+        fn SetWindowRgn(hwnd: isize, rgn: isize, redraw: i32) -> i32;
+    }
+    unsafe {
+        let mut rc = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            crate::blog("round region: GetClientRect failed");
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+        let rad = (radius_css * scale).round() as i32;
+        // +1 on right/bottom: GDI region bounds are exclusive.
+        // Region arc sits ~2px outside the CSS arc (gap ≈ 0.8px along the
+        // diagonal, never clipping more than the outermost antialias pixel),
+        // so the glass edge keeps its smooth ramp. See doc comment.
+        let rgn = CreateRoundRectRgn(
+            0,
+            0,
+            rc.right + 1,
+            rc.bottom + 1,
+            (rad + 2) * 2,
+            (rad + 2) * 2,
+        );
+        if rgn == 0 {
+            crate::blog("round region: CreateRoundRectRgn failed");
+            return;
+        }
+        // The host surface paints a 1px light line on the window's first and
+        // last client rows (measured +30/+9 luminance, survives
+        // DWMWA_BORDER_COLOR=NONE, disappears only when the row is clipped).
+        // Subtract those two rows from the region; the straight glass edges
+        // move 1px inward and every arc pixel below row 0 / above the last row
+        // is untouched.
+        const RGN_DIFF: i32 = 4;
+        extern "system" {
+            fn DeleteObject(rgn: isize) -> i32;
+        }
+        let strip_top = CreateRectRgn(0, 0, rc.right + 1, 1);
+        let strip_bottom = CreateRectRgn(0, rc.bottom - 1, rc.right + 1, rc.bottom + 1);
+        if strip_top != 0 {
+            CombineRgn(rgn, rgn, strip_top, RGN_DIFF);
+            DeleteObject(strip_top);
+        }
+        if strip_bottom != 0 {
+            CombineRgn(rgn, rgn, strip_bottom, RGN_DIFF);
+            DeleteObject(strip_bottom);
+        }
+        // On success SetWindowRgn takes ownership of the region handle.
+        if SetWindowRgn(hwnd, rgn, 1) == 0 {
+            DeleteObject(rgn);
+            crate::blog("round region: SetWindowRgn failed");
+        }
+    }
+}
+
+/// One captured corner of the desktop, in the window's own client coordinates.
+///
+/// `x`/`y` are the tile's top-left in **physical** pixels relative to the
+/// client area; `rgba` is `tile * tile * 4` bytes of straight (non-premultiplied)
+/// RGBA.
+pub struct CornerTile {
+    pub x: i32,
+    pub y: i32,
+    pub rgba: Vec<u8>,
+}
+
+/// Copy the four corner squares of a window's client area straight off the
+/// screen.
+///
+/// WHY THIS EXISTS — the launchpad cannot be per-pixel transparent on Windows:
+/// a WebView2 windowed controller shows the **host window's own painted
+/// surface** wherever the page is transparent, and Tauri paints that surface
+/// (tao's `WM_ERASEBKGND` fill plus tauri-runtime-wry's softbuffer `BitBlt`)
+/// with opaque black. Measured on the real window: the pixels outside the
+/// 22px arc read a flat rgb(3,4,6) instead of the desktop, and with DWM's
+/// blur-behind on they read a per-corner acrylic tint (rgb(18,19,21),
+/// rgb(13,14,16), rgb(15,17,19), rgb(20,22,23) — *four different plates*,
+/// which is exactly the "四个角各不相同" report).
+///
+/// So the page paints the desktop itself: this grabs the four corner squares
+/// off the screen while the launchpad is still hidden, and the page drops them
+/// back in as four little images. The window's own surface is then covered by
+/// real desktop pixels, so the rounded corner reads as a clean cut-out.
+///
+/// MUST be called while the window is hidden — otherwise the capture grabs the
+/// launchpad's own corners.
+pub fn capture_corner_tiles(
+    hwnd: isize,
+    tile: i32,
+) -> Option<(i32, i32, i32, i32, Vec<CornerTile>)> {
+    use crate::win32::Bmi;
+    use crate::win32::BmiHeader;
+
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const DIB_RGB_COLORS: u32 = 0;
+
+    let (cx, cy, w, h) = match client_rect_screen(hwnd) {
+        Some(v) => v,
+        None => {
+            crate::blog(&format!("corner cap: client_rect_screen failed for hwnd={hwnd}"));
+            return None;
+        }
+    };
+    if w <= 0 || h <= 0 || tile <= 0 || tile > w || tile > h {
+        crate::blog(&format!(
+            "corner cap: bad geometry rect=({cx},{cy},{w}x{h}) tile={tile}"
+        ));
+        return None;
+    }
+
+    unsafe {
+        let screen = GetDC(0);
+        if screen.is_null() {
+            crate::blog("corner cap: GetDC(0) null");
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            crate::blog("corner cap: CreateCompatibleDC null");
+            ReleaseDC(0, screen);
+            return None;
+        }
+        let mut bits: *mut u8 = std::ptr::null_mut();
+        let bmi = Bmi {
+            bmi_header: BmiHeader {
+                bi_size: std::mem::size_of::<BmiHeader>() as u32,
+                bi_width: tile,
+                // Negative height = top-down rows, so row 0 is the top row.
+                bi_height: -tile,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let dib = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if dib == 0 || bits.is_null() {
+            DeleteDC(mem);
+            ReleaseDC(0, screen);
+            return None;
+        }
+        let previous = SelectObject(mem, dib as isize);
+
+        let mut tiles: Vec<CornerTile> = Vec::with_capacity(4);
+        for (dx, dy, sx, sy) in [
+            (0, 0, cx, cy),
+            (w - tile, 0, cx + w - tile, cy),
+            (0, h - tile, cx, cy + h - tile),
+            (w - tile, h - tile, cx + w - tile, cy + h - tile),
+        ] {
+            if BitBlt(mem, 0, 0, tile, tile, screen, sx, sy, SRCCOPY) == 0 {
+                crate::blog(&format!(
+                    "corner blit failed at ({sx},{sy}) -> ({dx},{dy}): {:?}",
+                    std::io::Error::last_os_error().raw_os_error()
+                ));
+                continue;
+            }
+            // GDI hands back BGRA in the DIB; the page wants straight RGBA.
+            let mut rgba = vec![0u8; (tile as usize) * (tile as usize) * 4];
+            for i in 0..(tile as usize) * (tile as usize) {
+                rgba[i * 4] = *bits.add(i * 4 + 2);
+                rgba[i * 4 + 1] = *bits.add(i * 4 + 1);
+                rgba[i * 4 + 2] = *bits.add(i * 4);
+                rgba[i * 4 + 3] = 255;
+            }
+            tiles.push(CornerTile { x: dx, y: dy, rgba });
+        }
+
+        SelectObject(mem, previous);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(0, screen);
+
+        if tiles.is_empty() {
+            None
+        } else {
+            Some((cx, cy, w, h, tiles))
+        }
+    }
+}
+
+/// A blurred, darkened JPEG snapshot of the desktop *behind* the launchpad,
+/// captured while it is hidden.
+///
+/// The user wants the launchpad to read as liquid glass — "看不到启动台背后的
+/// 东西". True per-pixel transparency is off the table on this machine: the
+/// windowed WebView2 controller composites over the host surface (see
+/// `capture_corner_tiles`), and setting `DWMWA_SYSTEMBACKDROP_TYPE` to Acrylic
+/// on the live window changed nothing (measured: panel pixels stayed flat
+/// rgb(21,21,23) over a bright wallpaper). The only way to show what is
+/// behind is to show it ourselves: grab the whole window rect plus a margin,
+/// blur + darken it, and let the page paint it as the bottom glass layer.
+///
+/// Returns (screen_x, screen_y, width, height, jpeg) in *device* pixels —
+/// the page maps them back with `devicePixelRatio`.
+pub fn capture_behind_snapshot(
+    hwnd: isize,
+    margin: i32,
+    blur_radius: f32,
+) -> Option<(i32, i32, i32, i32, f32, Vec<u8>)> {
+    use crate::win32::Bmi;
+    use crate::win32::BmiHeader;
+
+    const SRCCOPY: u32 = 0x00CC_0020;
+
+    extern "system" {
+        fn IsWindowVisible(hwnd: isize) -> i32;
+    }
+    // A visible launchpad occludes exactly the rect this grabs, so the
+    // "snapshot" would be a blurred photo of the glass itself and the panel
+    // would paint that as its backdrop — a dark plate. Callers must only ask
+    // for this while the window is hidden.
+    if unsafe { IsWindowVisible(hwnd) } != 0 {
+        crate::blog("behind: window visible, refusing self-capture");
+        return None;
+    }
+
+    let (cx, cy, w, h) = client_rect_screen(hwnd)?;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let (sx, sy, sw, sh) = (cx - margin, cy - margin, w + 2 * margin, h + 2 * margin);
+
+    unsafe {
+        let screen = GetDC(0);
+        if screen.is_null() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            ReleaseDC(0, screen);
+            return None;
+        }
+        let mut bits: *mut u8 = std::ptr::null_mut();
+        let bmi = Bmi {
+            bmi_header: BmiHeader {
+                bi_size: std::mem::size_of::<BmiHeader>() as u32,
+                bi_width: sw,
+                bi_height: -sh,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let dib = CreateDIBSection(screen, &bmi, 0, &mut bits, 0, 0);
+        if dib == 0 || bits.is_null() {
+            DeleteDC(mem);
+            ReleaseDC(0, screen);
+            return None;
+        }
+        let previous = SelectObject(mem, dib as isize);
+        let ok = BitBlt(mem, 0, 0, sw, sh, screen, sx, sy, SRCCOPY);
+        // Downsample to half size *during* the BGRA→RGB copy: the snapshot is
+        // only ever shown blurred, so full resolution is wasted work — and in
+        // the unoptimized dev profile a full-size pass measured 6 s, which
+        // delayed the whole launchpad show.
+        let (ow, oh) = (((sw + 1) / 2) as usize, ((sh + 1) / 2) as usize);
+        let mut rgb: Vec<u8> = Vec::new();
+        if ok != 0 {
+            rgb.resize(ow * oh * 3, 0);
+            for oy in 0..oh {
+                for ox in 0..ow {
+                    let mut sum = [0u32; 3];
+                    let mut cnt = 0u32;
+                    for dy in 0..2 {
+                        let py = oy * 2 + dy;
+                        if py >= sh as usize {
+                            continue;
+                        }
+                        for dx in 0..2 {
+                            let px = ox * 2 + dx;
+                            if px >= sw as usize {
+                                continue;
+                            }
+                            let i = py * (sw as usize) + px;
+                            // GDI gives BGRA. Keep the desktop's true
+                            // brightness — the old 74% press-down turned any
+                            // dark wallpaper into a flat near-black plate and
+                            // the glass read as opaque ("根本不是液态玻璃效
+                            // 果"). Contrast for the icons comes from the CSS
+                            // tint stack instead. Push the dominant channel up
+                            // and the rest down a touch for a saturated,
+                            // frosted look.
+                            sum[0] += *bits.add(i * 4 + 2) as u32;
+                            sum[1] += *bits.add(i * 4 + 1) as u32;
+                            sum[2] += *bits.add(i * 4) as u32;
+                            cnt += 1;
+                        }
+                    }
+                    let c = cnt.max(1);
+                    let (r, g, b) = (sum[0] / c, sum[1] / c, sum[2] / c);
+                    // x + (x - mean)/4 = 1.25x - 0.25*mean: push each channel
+                    // away from the local grey (saturation), keep brightness.
+                    let mean = (r + g + b) / 3;
+                    // Signed: a dark channel next to a bright mean underflows u32.
+                    let adj = |v: u32| (v as i64 + v as i64 / 4 - mean as i64 / 4).clamp(0, 255) as u8;
+                    let o = (oy * ow + ox) * 3;
+                    rgb[o] = adj(r);
+                    rgb[o + 1] = adj(g);
+                    rgb[o + 2] = adj(b);
+                }
+            }
+        }
+        SelectObject(mem, previous);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(0, screen);
+        if ok == 0 {
+            return None;
+        }
+        let img = match image::RgbImage::from_raw(ow as u32, oh as u32, rgb) {
+            Some(v) => v,
+            None => return None,
+        };
+        let blurred = image::imageops::blur(&img, blur_radius / 2.0);
+        // Mean luminance of what the page will actually paint under the tiles.
+        // The page flips its label ink to dark when this is bright: white
+        // labels over a white-ish wallpaper were unreadable (the tint stack
+        // only darkens by ~25%, nowhere near enough for 12px text).
+        let mut luma_sum: u64 = 0;
+        let mut luma_n: u64 = 0;
+        for px in blurred.pixels() {
+            let [r, g, b] = px.0;
+            luma_sum += (299 * r as u64 + 587 * g as u64 + 114 * b as u64) / 1000;
+            luma_n += 1;
+        }
+        let luma = if luma_n == 0 {
+            0.0
+        } else {
+            luma_sum as f32 / luma_n as f32
+        };
+        let mut jpg: Vec<u8> = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 72)
+            .encode(
+                blurred.as_raw(),
+                blurred.width(),
+                blurred.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .ok()?;
+        Some((sx, sy, sw, sh, luma, jpg))
+    }
+}
+
+/// Ask the shell to drop the taskbar button for an HWND that already has one.
+///
+/// This is the only reliable way to remove a button that has already been
+/// created: flipping `WS_EX_TOOLWINDOW` on a shown window makes the shell stop
+/// creating *new* buttons, but the existing one is cached and survives until
+/// the window is hidden. `ITaskbarList::DeleteTab` is what Explorer itself
+/// calls, so there is nothing to guess at.
+fn taskbar_delete_tab(hwnd: HWND) {
+    #[repr(C)]
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            p_unk_outer: *mut std::ffi::c_void,
+            dw_cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    const CLSCTX_ALL: u32 = 0x17;
+    // {56FDF344-FD6D-11d0-958A-006097C9A090} / {56FDF342-FD6D-11d0-958A-006097C9A090}
+    const CLSID_TASKBAR_LIST: Guid = Guid {
+        d1: 0x56FD_F344,
+        d2: 0xFD6D,
+        d3: 0x11D0,
+        d4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    const IID_ITASKBAR_LIST: Guid = Guid {
+        d1: 0x56FD_F342,
+        d2: 0xFD6D,
+        d3: 0x11D0,
+        d4: [0x95, 0x8A, 0x00, 0x60, 0x97, 0xC9, 0xA0, 0x90],
+    };
+    unsafe {
+        let mut obj: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_TASKBAR_LIST,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_ITASKBAR_LIST,
+            &mut obj,
+        );
+        if hr < 0 || obj.is_null() {
+            return;
+        }
+        // vtable: 0 QueryInterface, 1 AddRef, 2 Release, 3 HrInit,
+        //         4 AddTab, 5 DeleteTab, 6 ActivateTab, 7 SetActiveAlt
+        let vt = *(obj as *mut *const usize);
+        let hr_init: extern "system" fn(*mut std::ffi::c_void) -> i32 =
+            std::mem::transmute(*vt.add(3));
+        let delete_tab: extern "system" fn(*mut std::ffi::c_void, HWND) -> i32 =
+            std::mem::transmute(*vt.add(5));
+        let release: extern "system" fn(*mut std::ffi::c_void) -> u32 =
+            std::mem::transmute(*vt.add(2));
+        let _ = hr_init(obj);
+        let _ = delete_tab(obj, hwnd);
+        let _ = release(obj);
+    }
+}
+
+/// Keep a window out of the taskbar (and out of Alt+Tab / Task View) for good.
+///
+/// `skip_taskbar(true)` on the builder is not enough on Windows: tao implements
+/// it with `ITaskbarList::DeleteTab`, which is a no-op for a window that has not
+/// been shown yet. The launchpad is deliberately prewarmed with
+/// `visible(false)`, so its button appeared the first time the menu opened —
+/// that is the stray "NexDesk" entry in the taskbar. `WS_EX_TOOLWINDOW` is the
+/// persistent form: the shell never creates the button at all, and clearing
+/// `WS_EX_APPWINDOW` stops a window that owns the foreground from being
+/// promoted into the bar.
+/// Strip the caption and sizing frame from a borderless window.
+///
+/// Tao re-adds `WS_CAPTION | WS_THICKFRAME` when a window is made resizable,
+/// and DWM then paints a *live* title bar over the top ~32px of the client
+/// area — the launchpad showed "NexDesk Start" + a close button floating on
+/// its glass (worst at the moment of closing, when `SWP_FRAMECHANGED` makes
+/// DWM redraw the non-client area). The client rect already equals the window
+/// rect, so removing the styles costs nothing but that overlay.
+pub fn strip_window_frame(hwnd: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let mask = WS_CAPTION_STYLE | WS_THICKFRAME_STYLE | WS_SYSMENU_STYLE | WS_MINMAXBOX_STYLE;
+        let want = (style & !mask) | WS_POPUP;
+        if want != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, want);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn mark_tool_window(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if want != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+            let _ = SetWindowPos(
+                hwnd,
+                0,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        taskbar_delete_tab(hwnd);
+    }
+}
+
+/// Same, for a Tauri window handle.
+pub fn hide_from_taskbar(window: &WebviewWindow) {
+    if let Some(hwnd) = hwnd_to_tauri(window) {
+        mark_tool_window(hwnd);
     }
 }
 
@@ -394,12 +1162,7 @@ fn taskbar_key_enable(resample: bool) -> Result<String, String> {
         cached
     };
     extern "system" {
-        fn SetLayeredWindowAttributes(
-            hwnd: HWND,
-            cr_key: u32,
-            b_alpha: u8,
-            dw_flags: u32,
-        ) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
     }
     const LWA_COLORKEY: u32 = 1;
     unsafe {
@@ -508,8 +1271,7 @@ extern "system" {
 }
 
 /// Wallpaper-window WebView viewport, reported by the page for diagnostics.
-static WALLPAPER_VIEWPORT: std::sync::Mutex<(u32, u32, f64)> =
-    std::sync::Mutex::new((0, 0, 0.0));
+static WALLPAPER_VIEWPORT: std::sync::Mutex<(u32, u32, f64)> = std::sync::Mutex::new((0, 0, 0.0));
 
 static TASKBAR_MODE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static TASKBAR_THREAD: std::sync::Once = std::sync::Once::new();
@@ -545,7 +1307,11 @@ fn apply_taskbar(tray: HWND, set_wca: SetWCA, mode: &str) -> bool {
         let mut policy = AccentPolicy {
             accent_state: state,
             // TranslucentTB always draws with the full border-flag set.
-            accent_flags: if state == ACCENT_DISABLED { 0 } else { ACCENT_FLAG_DRAW_ALL },
+            accent_flags: if state == ACCENT_DISABLED {
+                0
+            } else {
+                ACCENT_FLAG_DRAW_ALL
+            },
             // ABGR: 0x00000000 = fully transparent; blur/acrylic ignore it.
             gradient_color: 0x00000000,
             animation_id: 0,
@@ -570,10 +1336,9 @@ fn apply_taskbar(tray: HWND, set_wca: SetWCA, mode: &str) -> bool {
     let alts: &[u32] = match state {
         ACCENT_ENABLE_BLURBEHIND => &[ACCENT_ENABLE_ACRYLICBLURBEHIND],
         ACCENT_ENABLE_ACRYLICBLURBEHIND => &[ACCENT_ENABLE_BLURBEHIND],
-        ACCENT_ENABLE_TRANSPARENTGRADIENT => &[
-            ACCENT_ENABLE_BLURBEHIND,
-            ACCENT_ENABLE_ACRYLICBLURBEHIND,
-        ],
+        ACCENT_ENABLE_TRANSPARENTGRADIENT => {
+            &[ACCENT_ENABLE_BLURBEHIND, ACCENT_ENABLE_ACRYLICBLURBEHIND]
+        }
         _ => &[],
     };
     alts.iter().any(|alt| apply(*alt) != 0)
@@ -584,12 +1349,7 @@ fn apply_taskbar(tray: HWND, set_wca: SetWCA, mode: &str) -> bool {
 /// exactly what the user rejected, so nothing sets them any more.
 fn taskbar_alpha_disable(tray: HWND) {
     extern "system" {
-        fn SetLayeredWindowAttributes(
-            hwnd: HWND,
-            cr_key: u32,
-            b_alpha: u8,
-            dw_flags: u32,
-        ) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: HWND, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
     }
     const LWA_ALPHA: u32 = 2;
     unsafe {
@@ -629,11 +1389,17 @@ fn taskbar_reapply_loop() {
         }
         // "key" and "keyblur" leave the XAML layer visible so the icons keep
         // painting at full strength; only the background colour is keyed out.
-        let Some(set_wca) = resolve_wca() else { continue };
+        let Some(set_wca) = resolve_wca() else {
+            continue;
+        };
         if mode == "key" || mode == "keyblur" {
             let _ = taskbar_xaml_set_visible(true);
             let _ = taskbar_key_enable(false);
-            let _ = apply_taskbar(tray, set_wca, if mode == "keyblur" { "blur" } else { "off" });
+            let _ = apply_taskbar(
+                tray,
+                set_wca,
+                if mode == "keyblur" { "blur" } else { "off" },
+            );
         }
     }
 }
@@ -698,7 +1464,9 @@ fn start_taskbar_thread() {
 }
 
 fn set_taskbar_mode(mode: &str) -> Result<(), String> {
-    let mut g = TASKBAR_MODE.lock().map_err(|_| "任务栏状态锁不可用".to_string())?;
+    let mut g = TASKBAR_MODE
+        .lock()
+        .map_err(|_| "任务栏状态锁不可用".to_string())?;
     *g = Some(mode.to_string());
     Ok(())
 }
@@ -778,6 +1546,249 @@ pub fn taskbar_accent_set(mode: &str) -> Result<String, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Desktop adoption: make the wallpaper surface a child of SHELLDLL_DefView
+// ---------------------------------------------------------------------------
+//
+// A top-level always-on-bottom window is a constant fight with the shell:
+// every new window, every Explorer restart and every "show desktop" reshuffles
+// the Z-order, so the surface has to be re-shoved to HWND_BOTTOM forever. It
+// also has to stay click-through, which then costs a `WH_MOUSE_LL` global hook
+// just to notice right-clicks that the OS sent to Explorer instead of to us.
+//
+// Coodesker solves this by making its surface a *child* of `SHELLDLL_DefView`
+// (verified on this machine: `_cls_desk_`, style 0x96000000, is the topmost
+// child of DefView with `SysListView32` hidden beneath it). Parenting there
+// hands the whole problem to the shell: the surface rides with the wallpaper,
+// sits above the wallpaper and below every app window by construction, and its
+// mouse input arrives before anything else on the desktop.
+//
+// An earlier attempt at `SetParent(Progman)` failed (no paint + UI freeze), so
+// this targets `SHELLDLL_DefView` — a plain child window with normal client
+// coordinates — and is gated behind `NEXDESK_ADOPT_DESKTOP=1` until verified.
+
+const GWL_STYLE: i32 = -16;
+const WS_CHILD: isize = 0x4000_0000;
+const WS_POPUP: isize = 0x8000_0000;
+const GA_PARENT: u32 = 1;
+const HWND_TOP: HWND = 0;
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetAncestor(hwnd: HWND, flags: u32) -> HWND;
+    fn GetClientRect(hwnd: HWND, out: *mut Rect) -> BOOL;
+    fn IsWindow(hwnd: HWND) -> BOOL;
+    fn IsWindowVisible(hwnd: HWND) -> BOOL;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLastError() -> u32;
+    fn SetLastError(code: u32);
+}
+
+/// Locate Explorer's desktop icon view.
+///
+/// On Win10/11 it hangs either directly under `Progman` or under one of the
+/// `WorkerW` windows that carry the wallpaper. Both are checked.
+pub fn find_defview() -> Option<HWND> {
+    let progman_c = wide("Progman");
+    let def_c = wide("SHELLDLL_DefView");
+    let worker_c = wide("WorkerW");
+
+    let progman = unsafe { FindWindowExW(0, 0, progman_c.as_ptr(), std::ptr::null()) };
+    if progman != 0 {
+        let d = unsafe { FindWindowExW(progman, 0, def_c.as_ptr(), std::ptr::null()) };
+        if d != 0 {
+            return Some(d);
+        }
+    }
+    let mut worker = unsafe { FindWindowExW(0, 0, worker_c.as_ptr(), std::ptr::null()) };
+    while worker != 0 {
+        let d = unsafe { FindWindowExW(worker, 0, def_c.as_ptr(), std::ptr::null()) };
+        if d != 0 {
+            return Some(d);
+        }
+        worker = unsafe { FindWindowExW(0, worker, worker_c.as_ptr(), std::ptr::null()) };
+    }
+    None
+}
+
+/// Is adoption requested for this run?
+///
+/// **Off by default — measured, not assumed.** Parenting into `SHELLDLL_DefView`
+/// works and paints correctly (verified on this machine: the whole WebView2
+/// chain, down to `Intermediate D3D Window`, came back `vis=True` and
+/// `PrintWindow` returned real pixels). It is still not the better plan here,
+/// for one structural reason:
+///
+/// A child window is destroyed with its parent, so every Explorer restart kills
+/// the surface. Recovering means dropping the window from Tauri's registry and
+/// rebuilding the whole WebView — and `WebviewWindow::destroy()` does *not*
+/// remove that registry entry synchronously, so `ensure_wallpaper` short-circuits
+/// on `is_some()` and a plain rebuild loop produces no window at all. Making it
+/// real needs a per-generation label across ~17 call sites, and even then every
+/// Explorer restart costs a WebView reload with the boxes' state lost.
+///
+/// Coodesker pays that price because its surface is a native GDI window it can
+/// recreate in microseconds. Ours is a WebView2, so the always-on-bottom
+/// top-level surface stays. `NEXDESK_ADOPT_DESKTOP=1` re-enables the experiment.
+pub fn adopt_requested() -> bool {
+    matches!(
+        std::env::var("NEXDESK_ADOPT_DESKTOP").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+/// Set once the wallpaper surface is known to be a child of DefView.
+///
+/// `desktop_shell` needs this: hiding the icon layer normally means
+/// `ShowWindow(SHELLDLL_DefView, SW_HIDE)`, but an adopted surface is a *child*
+/// of that view, so hiding the parent hides us too (measured: every window in
+/// the tree came back `vis=False` and the wallpaper vanished). When adoption is
+/// active the icon layer is hidden at `SysListView32` instead and the parent
+/// stays visible.
+static ADOPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set the first time this process adopts, and never cleared. Distinguishes
+/// "the surface was adopted and then died" (rebuild it) from "the wallpaper
+/// layer was never on in this session" (leave it alone).
+static ADOPT_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True when the wallpaper surface currently lives inside `SHELLDLL_DefView`.
+pub fn adopt_active() -> bool {
+    ADOPTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn set_adopt_active(on: bool) {
+    ADOPTED.store(on, std::sync::atomic::Ordering::SeqCst);
+    if on {
+        ADOPT_SESSION.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// True when this session ever adopted the surface.
+pub fn adopt_session() -> bool {
+    ADOPT_SESSION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Parent `hwnd` into `SHELLDLL_DefView` and size it to the view's client area.
+///
+/// Returns a short status string for the diagnostics panel.
+pub fn adopt_into_desktop(hwnd: HWND) -> Result<String, String> {
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return Err("窗口句柄无效".into());
+    }
+    let def = find_defview().ok_or_else(|| "SHELLDLL_DefView 未找到".to_string())?;
+
+    // Already adopted and still alive? Just re-assert geometry.
+    let parent = unsafe { GetAncestor(hwnd, GA_PARENT) };
+    if parent == def {
+        return Ok(reassert_adopted_geometry(hwnd, def));
+    }
+
+    unsafe {
+        SetLastError(0);
+        let old = SetParent(hwnd, def);
+        // `SetParent` returns the previous parent, which is legitimately 0 for a
+        // top-level window — only a non-zero last-error means it failed.
+        if old == 0 {
+            let gle = GetLastError();
+            if gle != 0 {
+                return Err(format!("SetParent 失败 GLE={gle}"));
+            }
+        }
+    }
+
+    // A popup stays a popup: Coodesker keeps WS_POPUP on its adopted window and
+    // it works, while flipping to WS_CHILD changes how WebView2's composition
+    // host is clipped. Record the style for the diagnostics string only.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+    let kind = if (style & WS_CHILD) != 0 {
+        "child"
+    } else if (style & WS_POPUP) != 0 {
+        "popup"
+    } else {
+        "overlapped"
+    };
+
+    let geo = reassert_adopted_geometry(hwnd, def);
+    set_adopt_active(true);
+
+    // `desktop_shell` hid the icon layer *before* this surface existed, by
+    // hiding `SHELLDLL_DefView` — which now hides us as well. Re-express that
+    // same intent one level down: hide `SysListView32`, keep the view alive.
+    if unsafe { IsWindowVisible(def) } == 0 {
+        let list_c = wide("SysListView32");
+        let list = unsafe { FindWindowExW(def, 0, list_c.as_ptr(), std::ptr::null()) };
+        unsafe {
+            if list != 0 {
+                let _ = ShowWindow(list, SW_HIDE);
+            }
+            let _ = ShowWindow(def, SW_SHOW);
+        }
+    }
+
+    Ok(format!("已挂进 SHELLDLL_DefView（{kind}）；{geo}"))
+}
+
+/// Size the adopted surface to the view's client rect, above any sibling.
+fn reassert_adopted_geometry(hwnd: HWND, def: HWND) -> String {
+    let mut rc = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetClientRect(def, &mut rc) } == 0 {
+        return "客户区读取失败".into();
+    }
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    format!("{w}x{h} 置顶于 DefView")
+}
+
+/// Detach when the adopted parent disappears (Explorer restart) or on teardown.
+///
+/// A child window whose parent is destroyed is destroyed with it, so callers
+/// must check `GetAncestor` before assuming the surface is still alive.
+pub fn unadopt_from_desktop(hwnd: HWND) {
+    set_adopt_active(false);
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return;
+    }
+    unsafe {
+        SetLastError(0);
+        let _ = SetParent(hwnd, 0);
+    }
+}
+
+/// True when `hwnd` still refers to a live window.
+pub fn hwnd_alive(hwnd: HWND) -> bool {
+    hwnd != 0 && unsafe { IsWindow(hwnd) } != 0
+}
+
+/// True when `hwnd` is currently parented under Explorer's desktop view.
+pub fn is_adopted(hwnd: HWND) -> bool {
+    if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
+        return false;
+    }
+    let Some(def) = find_defview() else {
+        return false;
+    };
+    unsafe { GetAncestor(hwnd, GA_PARENT) == def }
+}
+
 pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
     // Full virtual desktop = the bounding box of every display, so a second
     // monitor gets engine wallpaper instead of black. The rain layer now sits
@@ -792,6 +1803,12 @@ pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
     let (vx, vy, vw, vh) = virtual_display();
     let (px, py, pw2, ph2) = (vx - 48, vy - 48, vw + 96, vh + 96);
     let _ = app;
+    // Adoption only makes sense while `SHELLDLL_DefView` spans the whole
+    // desktop. With more than one display the view covers the primary monitor
+    // only, so a child surface would be clipped at the seam and the second
+    // screen would lose its wallpaper — stay top-level there until a per-screen
+    // surface exists.
+    let single_display = super::monitors::all().len() <= 1;
     if let Some(hwnd) = hwnd_to_tauri(window) {
         disable_round_corners(hwnd);
         // Toolwindow: keeps the fullscreen wallpaper layer out of Alt+Tab /
@@ -800,17 +1817,32 @@ pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
         }
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                px,
-                py,
-                pw2,
-                ph2,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOW);
+        let mut adopted = false;
+        if adopt_requested() && single_display {
+            match adopt_into_desktop(hwnd) {
+                Ok(msg) => {
+                    crate::blog(&format!("wallpaper: adopt -> {msg}"));
+                    adopted = true;
+                }
+                Err(e) => {
+                    crate::blog(&format!("wallpaper: adopt failed ({e}) — 回退顶层置底"));
+                    unadopt_from_desktop(hwnd);
+                }
+            }
+        }
+        if !adopted {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    px,
+                    py,
+                    pw2,
+                    ph2,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
         }
     } else {
         // Fallback: framework APIs (rare — hwnd available on Windows).
@@ -818,7 +1850,12 @@ pub(crate) fn place_wallpaper_bottom(app: &AppHandle, window: &WebviewWindow) {
         let _ = window.set_position(tauri::PhysicalPosition::new(px, py));
         let _ = window.show();
     }
-    let _ = window.set_always_on_bottom(true);
+    // An adopted child takes its Z-order from the parent, so `always_on_bottom`
+    // would only fight the shell (it moves the window to the bottom of *DefView's*
+    // children, under the icon list). Leave it to the parent instead.
+    if !adopt_requested() || !single_display {
+        let _ = window.set_always_on_bottom(true);
+    }
     let _ = window.set_always_on_top(false);
     let _ = window.set_ignore_cursor_events(true);
     raise_taskbar();
@@ -1139,10 +2176,7 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         items: Vec::new(),
     };
     unsafe {
-        EnumWindows(
-            Some(enum_occluder),
-            &mut ctx as *mut Ctx as LPARAM,
-        );
+        EnumWindows(Some(enum_occluder), &mut ctx as *mut Ctx as LPARAM);
     }
     let mut items: Vec<Item> = ctx.items;
     // EnumWindows returns windows front→back, topmost band first. Group
@@ -1162,12 +2196,7 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
     }
 
     // Clip each window's top/bottom edges against all windows in front of it.
-    fn clip_segs(
-        start: i64,
-        end: i64,
-        edge_y: i64,
-        front: &[Item],
-    ) -> Vec<(i64, i64)> {
+    fn clip_segs(start: i64, end: i64, edge_y: i64, front: &[Item]) -> Vec<(i64, i64)> {
         let mut segs = vec![(start, end)];
         for f in front.iter() {
             // Does this front window cover the edge point y?
@@ -1293,8 +2322,7 @@ pub fn weather_occluders_debug() -> String {
             let ratio = if got != 0 && w > 0 && h > 0 {
                 let m = super::monitors::from_point(rc.left + w / 2, rc.top + h / 2)
                     .unwrap_or_else(super::monitors::primary);
-                let pct =
-                    (w as i64 * h as i64 * 100) / (m.width as i64 * m.height as i64).max(1);
+                let pct = (w as i64 * h as i64 * 100) / (m.width as i64 * m.height as i64).max(1);
                 if pct >= 95 {
                     covering += 1;
                 }
@@ -1358,7 +2386,9 @@ fn cleanup_temp_wallpapers_quick() {
     // Only the user's temp dir — never a developer's checkout path.
     let dirs = [std::env::temp_dir()];
     for dir in dirs {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten().take(64) {
             let name = e.file_name().to_string_lossy().to_string();
             if name.starts_with("nexdesk_wallpaper") || name.starts_with("nexdesk_live_") {
@@ -1415,10 +2445,7 @@ fn spi_set_blocking(path: &str) -> Result<String, String> {
 
     set_wallpaper_style_fill_cached();
 
-    let wide: Vec<u16> = abs_str
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide: Vec<u16> = abs_str.encode_utf16().chain(std::iter::once(0)).collect();
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_SETDESKWALLPAPER,
@@ -1504,14 +2531,7 @@ pub fn set_wallpaper_style_registry(style: &str, tile: &str) {
         unsafe {
             let mut hkey: isize = 0;
             let sub = wide(r"Control Panel\Desktop");
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                sub.as_ptr(),
-                0,
-                KEY_SET_VALUE,
-                &mut hkey,
-            ) == 0
-            {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hkey) == 0 {
                 for (name, val) in [("WallpaperStyle", style), ("TileWallpaper", tile)] {
                     let n = wide(name);
                     let mut data = wide(val);

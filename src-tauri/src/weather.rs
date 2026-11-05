@@ -83,7 +83,13 @@ fn fx_from_wmo(code: i32) -> &'static str {
     }
 }
 
-fn compute_intensity(precipitation_mm: f64, rain_mm: f64, snowfall_cm: f64, code: i32, fx: &str) -> f64 {
+fn compute_intensity(
+    precipitation_mm: f64,
+    rain_mm: f64,
+    snowfall_cm: f64,
+    code: i32,
+    fx: &str,
+) -> f64 {
     match fx {
         "thunder" => 0.85,
         "fog" => 0.45,

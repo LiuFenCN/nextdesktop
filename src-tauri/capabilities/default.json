@@ -5,8 +5,8 @@
   "windows": [
     "main",
     "wallpaper",
-    "panel",
-    "start"
+    "start",
+    "flyout"
   ],
   "permissions": [
     "core:default",
@@ -19,6 +19,12 @@
     "core:window:allow-set-focus",
     "core:window:allow-unminimize",
     "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-is-maximized",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:event:allow-listen",
     "core:event:allow-emit",
     "dialog:default"

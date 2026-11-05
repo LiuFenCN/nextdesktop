@@ -18,15 +18,14 @@ static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 /// Prime the data root. Idempotent — first call wins, later calls are no-ops.
 /// Pass `None` to use the platform default (derived from env vars).
 pub fn init(root: Option<PathBuf>) -> PathBuf {
-    DATA_ROOT.get_or_init(|| root.unwrap_or_else(default_root)).clone()
+    DATA_ROOT
+        .get_or_init(|| root.unwrap_or_else(default_root))
+        .clone()
 }
 
 /// Return the configured root, or the platform default if `init` never ran.
 pub fn root() -> PathBuf {
-    DATA_ROOT
-        .get()
-        .cloned()
-        .unwrap_or_else(default_root)
+    DATA_ROOT.get().cloned().unwrap_or_else(default_root)
 }
 
 fn default_root() -> PathBuf {
@@ -60,10 +59,6 @@ fn default_root() -> PathBuf {
 
 pub fn config_path() -> PathBuf {
     root().join("nexdesk-config.json")
-}
-
-pub fn zones_path() -> PathBuf {
-    root().join("nexdesk-zones.json")
 }
 
 /// Launch marker for dirty-exit detection (see `config::write_run_marker`).

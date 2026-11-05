@@ -1,5 +1,5 @@
 // Dock management card — pin apps, toggle the strip, remove entries.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type React from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -112,26 +112,42 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     }
   }, [enabled, onLog, reload]);
 
+  // Slider drags fire an onChange per pixel. Updating the local state at once
+  // keeps the control responsive, while the IPC save (which rewrites the dock
+  // config and pokes the native strip) is coalesced to the last value.
+  const saveTimer = useRef<number | null>(null);
   const saveSettings = useCallback(
-    async (next: DockSettings) => {
+    (next: DockSettings) => {
       setSettings(next);
-      try {
-        await invoke("dock_set_settings", {
-          align: next.align,
-          iconSize: next.iconSize,
-          iconSpacing: next.iconSpacing,
-          cornerRadius: next.cornerRadius,
-          yOffset: next.yOffset,
-          autohideTaskbar: next.autohideTaskbar === true,
-          monitor: next.monitor ?? -1,
-        });
-        onLog("Dock 外观已更新");
-      } catch (e) {
-        onLog(String(e));
-      }
+      if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+      saveTimer.current = window.setTimeout(() => {
+        saveTimer.current = null;
+        void (async () => {
+          try {
+            await invoke("dock_set_settings", {
+              align: next.align,
+              iconSize: next.iconSize,
+              iconSpacing: next.iconSpacing,
+              cornerRadius: next.cornerRadius,
+              yOffset: next.yOffset,
+              autohideTaskbar: next.autohideTaskbar === true,
+              monitor: next.monitor ?? -1,
+            });
+            onLog("Dock 外观已更新");
+          } catch (e) {
+            onLog(String(e));
+          }
+        })();
+      }, 160);
     },
     [onLog],
   );
+
+  useEffect(() => {
+    return () => {
+      if (saveTimer.current !== null) window.clearTimeout(saveTimer.current);
+    };
+  }, []);
 
   // Auto-hide rides its own command for the same reason the clock flags do:
   // `dock_set_settings` carries appearance only, so a slider save can never

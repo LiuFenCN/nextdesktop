@@ -1,5 +1,394 @@
 # NexDesk 开发日志
 
+## 2026-11-04 · 桌面双击隐藏图标：五个根因，最后一个是修完前四个才暴露的
+
+用户一句"桌面双击隐藏显示图标为啥不在桌面点击也会响应啊"，底下压着四条各自独立的
+原因；把前四条修好以后自己做回归验证，又挖出第五条——而且第五条是我自己改出来的。
+
+**根因1 类名撞车**。`is_desktop_hwnd` 顺着祖先链匹配 `SHELLDLL_DefView` /
+`SysListView32`，命中就算"桌面"。问题是**资源管理器的文件夹窗口就是用这同两个类名
+摆图标列表的**（`CabinetWClass ← ShellTabWindowClass ← DUIViewWndClassName ←
+DirectUIHWND / SHELLDLL_DefView ← SysListView32`），于是每一个文件夹窗口都是"桌面"，
+在它中间双击当然会切图标。现在只信顶层 owner：`Progman`、`WorkerW`（外加
+`GetDesktopWindow()`），别的类名一律不算桌面——只有 shell 自己会拥有这两个顶层。
+
+**根因2 自家的全屏穿透层骗过 hit-test**。天气特效层是 `WS_EX_LAYERED |
+WS_EX_TRANSPARENT` 的全屏 `WS_POPUP`，建的时候挂 `HWND_TOP`，而
+`WindowFromPoint` **不管穿透**：只要点在它矩形里就把它交回来。所以下雨的时候在 Qoder
+里双击，hit-test 拿到的是自家天气层 → 旧代码判成"桌面"。修法是新加
+`click_target_at()`：从 `WindowFromPoint` 出发，按 Z 序 `GetWindow(GW_HWNDNEXT)`
+往下走，跳过每一个"自家进程 + `WS_EX_TRANSPARENT` + 覆盖该点"的窗口，停在第一个真
+正吃输入的窗口上；worker 在**做任何 UI 决定之前**用它重新判一次
+（`click_lands_on_desktop`）。这条对右键菜单同样有效。
+
+**根因3 `&&` 短路把盒子判定整个跳过**：
+`on_box = !icons_hidden() && point_in_box(x, y)`。图标隐藏时（恰恰是用户最想用的状
+态）`point_in_box` 压根没被调用，于是双击整理盒子的标题栏就把图标显示出来。改成
+`on_desktop`、`on_box` 各自独立计算，判定顺序
+`another window → box → icon → blank wallpaper`。
+
+**根因4 在鼠标钩子里取窗口标题**（最难发现的一条）。钩子要判"这点是不是桌面"就得看
+标题，而 `GetWindowTextW` 对**别的进程**的窗口是发 `WM_GETTEXT` 然后等对方线程回话。
+低层钩子的 proc 一旦超过 `LowLevelHooksTimeout`，Windows 的做法是**静默解绑钩子**——
+不报错、不崩、不写日志，之后桌面双击再也不响应。日志上的形状就是：20:53 还在正常拒
+绝别人的窗口，21:06 注入的双击之后**永久沉默**。现在钩子只做一件事：把坐标打进原子
+变量、置 pending、唤醒 worker，一个窗口查询都不发（`WindowFromPoint`/`GetAncestor`/
+`GetWindow`/`GetWindowLongPtrW` 这类读内核窗口数据的才留在钩子里）；所有要标题、要
+发消息的判定全在 worker。worker 里对 Explorer 的 `LVM_GETSELECTEDCOUNT` 也从裸
+`SendMessageW` 换成 `SendMessageTimeoutW(SMTO_ABORTIFHUNG |
+SMTO_NOTIMEOUTIFNOTHUNG, 200ms)`，超时当作"有选中"保守拒绝；`title_of()` 对外来窗口
+先过 `IsHungAppWindow`。
+
+**根因5 是第 4 条修完才露出来的**，而且是功能反方向坏掉：判"这次双击有没有落在图标
+上"用的是 Explorer 的选中数，可钩子跑在消息送到 Explorer **之前**——worker 被唤醒那
+一刻读到的选中数是这次双击**之前**遗留的值（图标隐藏时那个选中项不会消失）。于是图标
+一显示出来，右下角随便点哪儿都是 `landed on an icon`，"再隐藏回去"整条路不通
+（`(2500,1350)`、`(2350,1250)`、`(2500,900)` 六个点全部被拒，`hidden=false`）。
+先按"等 150 ms 再读选中数"补过一版，能跑，但它终究是**代理指标**：任何一次没被清掉
+的选中（比如刚用方向键选过图标）都会把空白处双击永久判成图标。所以正解是别再猜，直
+接问 Explorer——`icon_index_at()` 用 `LVM_SUBITEMHITTEST` 拿"这个屏幕点压着第几号图
+标"，`-1` 就是真空白；选中数只在该探针跑不起来时（比如拿不到 Explorer 的进程权限）才
+退回，并且只有这一支付 150 ms 的等待。
+
+**跨进程读图标这件事本身的四个坑**（`icon_index_at` / `--iconprobe` 这轮才真正跑
+通）：
+- `LVM_SUBITEMHITTEST` 的 `lParam` 是**指向 `LVHITTESTINFO` 的指针**，而指针必须指在
+  **Explorer 的地址空间**里——本进程的地址发过去对面读不到。要 `OpenProcess` +
+  `VirtualAllocEx` + `WriteProcessMemory` 把点写过去，再把结果读回来。
+- **`OpenProcess` 需要的权限是 `VM_READ|VM_WRITE|VM_OPERATION`**，不是 `QUERY_INFORMATION`
+  那几样。而 agent 这边 Git Bash 起的子进程跑在 **Low IL**（`elevated=false`），对
+  Explorer 一律 `err 5`；NexDesk 自己是 High，所以**探针必须提权跑**，否则症状是"每
+  一个点都答不上来"，看起来像探针坏了。`probe_access_ladder()` 就是把 4 个权限位逐个
+  试一遍打出来，一眼看出卡在哪个权限还是卡在 IL。
+- `VirtualAllocEx` **别按点分配**：一屏幕 1590 个点alloc/free 来回几千次之后直接失
+  败。改成**每个 Explorer pid 缓存一块 4 KiB** 的 scratch，点、结构体、结果都往固定
+  偏移里塞（`REMOTE_TEXT/REMOTE_FIND/REMOTE_POINT`）。
+- **Explorer 重排图标的那段时间不回消息**：桌面上新增/删除一个图标会让它重新铺 679 个
+  图标，这期间 `SendMessageTimeoutW` 超时（`err 1460`），紧接着还可能一片 `err 6`。
+  这些点是"shell 正忙"，不是"不知道是不是桌面"；所以只有**写/读失败**才丢弃缓存的
+  scratch（那块内存或句柄本身可疑），**发送失败**绝不丢弃——否则一次重排就把后面每个
+  点都拖成"双重失败"。脚本侧同样要"探到 inconclusive 很少为止"再采信。
+
+日志现在一次双击一行、直接说结论（下面是真跑出来的，不是示意）：
+
+```
+desktop_shell: dblclick at (348,588) hidden=true  hit=None    probe=not-asked -> blank wallpaper | raw=0x65190c:'Progman' target=0x65190c:'Progman' "Program Manager"
+desktop_shell: dblclick toggled desktop icons -> shown
+desktop_shell: dblclick at (348,588) hidden=false hit=Some(-1) probe=ok        -> blank wallpaper | raw=0x360d12:'SysListView32' target=0x65190c:'Progman' "Program Manager"
+desktop_shell: dblclick toggled desktop icons -> hidden
+desktop_shell: dblclick at (247,600) hidden=false hit=Some(30) probe=ok        -> landed on an icon
+desktop_shell: dblclick at (388,484) hidden=false hit=None    probe=not-asked -> landed on a box | raw=0x6304b8:'Chrome_RenderWidgetHostHWND' target=0x3510ea:'Tauri Window' "NexDesk Wallpaper"
+desktop_shell: dblclick at (300,684) hidden=false hit=None    probe=not-asked -> belongs to another window | raw=0x7a08c6:'DirectUIHWND' target=0x4e075e:'CabinetWClass' "zzzNexDeskHitProof - 文件资源管理器"
+desktop_shell: dblclick at (268,972) hidden=true  hit=None    probe=not-asked -> belongs to another window | raw=0x1cd0f8e:'WindowsForms10.Static.app…' target=0x6409c0:'WindowsForms10.Window.8.app…' "NexDeskHitProofHolder"
+```
+
+`raw=` 是 `WindowFromPoint` 的原始回答（用来看它又被自家哪层骗了），`target=` 是走完
+Z 序之后的真实归属，四种结论里只有 `blank wallpaper` 会动图标。倒数第二行正是**用户报的
+那个泄漏**：`raw` 指着文件夹窗口的 `DirectUIHWND`（它和桌面图标列表同名同类），但 `target`
+爬到顶层 owner 认出 `CabinetWClass` → 拒绝。最后一行是同一个判定的另一种形态——`target`
+是测试脚本自己造的 WinForms 窗口，说明"别人家的窗口"这条路不依赖资源管理器。第三行则相反：
+`target` 一路爬到自家壁纸窗口 `NexDesk Wallpaper`，但因为该点落在盒子矩形里，被
+`point_in_box` 判成盒子；这一条是**对的**，只是我的验证脚本原先不知道盒子在哪，把它当成了
+"空白桌面"（见下面第 10 轮的坑）。
+
+`hit=` 是图标探针给的答案：`Some(-1)` = 这里确实没图标，`Some(n)` = 压着第 n 号图标，
+`None` = 探针没跑或跑不通。`probe=` 把"没跑"和"跑不通"分开：图标已经隐藏时**不需要**问
+Explorer（`not-asked`），图标开着却没答上来才给失败原因（`failed:SendMessageTimeout` 这
+样，取自 `probe_where_name`）——以前这里打的是 `probe=?`，读日志的人分不清"这次没问"和
+"问了但废了"。
+
+**验证矩阵**（第 10/11/12 轮全在同一个 build 上：`NexDesk.exe` SHA256 前缀
+`4C09C86AA87C`，2560×1440、`GetDoubleClickTime()=500`、图标列铺到 679 项，每一次点击
+的 `SetCursorPos` 实测 `drift=0`）：
+
+| 想要的行为 | 真跑出来的点 | App 自己那行日志 |
+| --- | --- | --- |
+| 空白处双击 → 显示 | `(292,876)`、`(252,876)` | `hidden=true … -> blank wallpaper` + `toggled -> shown` |
+| 空白处双击 → 隐藏 | `(252,1068)`、`(364,972)` | `hit=Some(-1) probe=ok -> blank wallpaper` + `toggled -> hidden` |
+| 落在图标上 → 不动 | `(348,788)`，`find:` 确认过是自家 `zzzNexDeskHitProof` 的 item 663 | `hit=Some(663) probe=ok -> landed on an icon` |
+| 落在别人窗口里 → 不动 | `(268,972)` 被自家 WinForms 测试窗盖住 | `target=…'WindowsForms10.Window.8…' "NexDeskHitProofHolder" -> belongs to another window` |
+| 落在整理盒子上 → 不动 | `(388,484)`、`(348,404)`（盒子矩形 `118,184→923,547`） | `-> landed on a box` |
+| 同一个像素挪开窗口后 → 又能动 | `(268,972)` 窗口关掉再点 | `-> blank wallpaper` + `toggled -> shown` |
+
+最后一行是**反向对照**：拒绝只有在"把窗口挪开、同一点立刻就能切换"时才算证明了归属判
+定，否则可能只是那个点本来就不行。另外资源管理器文件夹窗口的文件区、任务栏
+`Shell_TrayWnd` 在更早几轮同样全部拒绝，闲置 60 秒以后再双击仍然有日志——钩子没被解绑。
+
+**验证脚本自己踩的坑**（这轮返工四次全是它）：
+- 天气层建的时候传的是类名 `"STATIC"`，`GetClassNameW` 报回来的是 **`Static`**；按
+  `STATIC` 找永远找不到，害得我判定"雨没开"。按标题 `NexDeskWeather` 找才对。
+- 图标隐藏时 `LVM_GETSELECTEDCOUNT` 拿到的是**隐藏前遗留的选中项**（非 0），探针里
+  凡写"必须等于 0 才算空白点"就会拒绝屏幕上每一个点，看起来像"找不到空白桌面"。
+- 从脚本里拉 NexDesk 会挂：manifest 是 `highestAvailable`，未提权的调用方要等
+  consent，而 `-WindowStyle Hidden` 的授权框很容易被错过。已经提权的调用方直接用
+  `UseShellExecute=false`（=裸 `CreateProcess`）最稳。
+- **计划任务拉起来的实例是半启动**：`schtasks /Create /RL HIGHEST` + `/Run` 确实不
+  卡，dock 和天气层都在，但壁纸层、盒子层和 `WH_MOUSE_LL` 永远不来，日志停在
+  `webview2 args: --disable-http-cache`。别用计划任务拉它；自启动走的是 HKCU Run
+  键，不受影响。
+- **隐藏脚本 + `Say` 未定义 = 零输出**：拼接脚本时 `sed` 切片少了 `function Say`，
+  于是隐藏窗口里每一行上报都是"命令不认识"（非终止错误），脚本跑完了、桌面也重启好
+  了，结果文件里只有第一行。以后拼脚本必须 `grep -c '^function '` 验一遍再上机。
+  更稳的是用 AST 而不是 grep：`Parser::ParseFile` 收集所有 `FunctionDefinitionAst`
+  的名字，再把脚本里每个 `CommandAst` 对着"本地函数 + cmdlet 白名单"核一遍——能查出
+  名字拼错、别名遮蔽这类 grep 看不到的问题（`.workbuddy/psparse.ps1`）。
+- **`mcp/agent` 侧的 bash 会把 PowerShell 变量吃掉**：`pwsh -Command "... $i++"`
+  里的 `$i` 被 bash 展开成空字符串，PowerShell 收到裸 `++` 直接语法报错，等待脚本立
+  刻退出——症状是"我起的 waiter 秒退"。给 `pwsh -Command` 传参一律用**单引号**包。
+- **PowerShell 数组扁平化**（这轮返工的主因）：`$gaps += $pair` 会把 `$pair` 摊平成
+  两个元素，于是 `$g[1]` 是 `$null`，`Dbl([int]$x,[int]$y)` 静默把 `y` 收成 0——日志
+  里每一条都是 `dblclick at (x,0)`，看起来像"探针全在拒绝"。累加器要用 `+= ,@(...)`；
+  哈希表**值**用 `@(a,b)` 才对（那条路径不摊平）。
+- **`$null` 当字符串参数会被 marshal 成 `""`**：`FindWindowExW(0,0,'Progman',$null)`
+  实际在找"标题为空"的 Progman。P/Invoke 签名里标题写成 `IntPtr` 就没这个歧义。
+- **注入的点击会漂**：`SetCursorPos(252,588)` 之后 `GetCursorPos` 报 `(247,600)`，
+  实测最大 ~12 px。所以"探针说这点是空白"不足够，脚本必须要求**这点周围一圈**（±12 和
+  ±24 的 8 个邻居）全空白才拿它当双击靶子，并且每次点击都把 asked/actual 两个坐标打进
+  报告。
+- **"哪个图标是我新建的"不能用 blank→icon 差分找**：`LVM_SUBITEMHITTEST` 回的是
+  item 的**序号**，而序号取决于排序；桌面 679 项里插进去一个会把后面全部挪位，差分只能
+  说"这一片变了"。要认准自己的图标只能 `LVM_FINDITEMW`（`wParam=-1`，`LVFI_STRING`）
+  拿 index + `LVM_GETITEMPOSITION` 拿位置，再用同一支探针反查"哪个像素命中的是这个
+  index"。`--iconprobe find:<名字>` 就是为此加的。
+- **`find:` 第一次跑出来是 `index=0 pos=0,0`**——三个常量全是我凭印象写的：
+  `LVM_GETITEMPOSITION` 我写成 `WM_USER+0`（那其实是 `LVM_GETBKCOLOR`，它把**背景色
+  0** 写进我准备的 POINT 里，于是"位置"就是 (0,0)）；`LVM_FINDITEMW` 写成 `WM_USER+19`
+  （正确 `WM_USER+83`=4179）；`LVF_STRING` 写成 `0x0001`（`0x0001` 是 `LVFI_PARAM`，
+  比的是 lParam，而我那边正好是 0）。改完对上一个真存在的桌面文件 `11.png` 当**对照
+  品**：`index=12 pos=13,1080 clickable=13,1088` 才对。**教训**：原始 Win32 常量必须在
+  本机的 `windows`/`winapi` crate 绑定里 grep（`~/.cargo/registry/src/*/windows-0.57.0/...`），
+  并且要用一个已知答案的输入验证，不能只测"我要测的那个案例"——错的常量在正确答案上
+  也可能看起来对。
+- **桌面图标的列会跑到屏幕外面**：679 个图标按 95×107 铺，纵向填满 1440 px 只需要
+  ~13 个，剩下的列一直排到 4800+ px。上一轮新建的 marker 就落在 `x=2563`（屏宽 2560）
+  ——探针能回答这个点（hit-test 不裁剪屏幕），但脚本**点不到**。所以 `--iconprobe` 又加了
+  `move:<名字>,<屏幕x>,<屏幕y>`：`LVM_SETITEMPOSITION`（4111，`lParam` 是 `MAKEPOINT`
+  **值**不是指针，因此不需要远端内存）把自家图标搬到有空位的地方，再 `find:` 确认。
+- **±24 px 的"空白环"在这种桌面上根本不存在**：图标 75×82 放在 95×107 的格子里，
+  相邻图标之间的缝隙只有 ~20 px，所以"周围一圈都空白"的候选点为 0（上一轮就是这么
+  FATAL 的）。改成实测**余量**：以候选点为中心做 8 px 步长的细网格，取"离最近的图标
+  命中点最远"的那个点，扣掉网格本身的 8 px 采样误差。阈值最后落到 **≥4 px**——不是
+  要求松了，而是这台桌面上余量的上限就只有 8 px，而 pwsh 7 的 `SetCursorPos` 连续三
+  轮实测 `drift=0`；真正说了算的是 App 自己为这次点击打的那行日志，不是几何猜测。
+- **探针只问 Explorer"这里有没有图标"，它不知道自家盒子的存在**：第 10 轮两个"空白
+  点" `(388,484)`、`(348,404)` 被拒成 `landed on a box`，看着像误判，其实**是 App 对
+  的**——`nexdesk-boxes.json` 里"桌面"盒子占 `118,184 → 923,547`，而 679 个图标的列
+  正好也在那一片。脚本必须自己读盒子矩形并把它们扣掉（CSS px 在这台 96 dpi 的机器上
+  就等于屏幕 px，另外再留 40~60 px 余量）。顺带一条：marker 的**落点**也要扣掉盒子，
+  否则"双击自己那个图标"测的其实是"双击盒子"。
+- **marker 别做成文件夹**：双击桌面文件夹图标会让 Explorer 把新位置**并成用户已开窗口
+  的一个 tab**（第 10 轮就是这么把 `T4` 搞丢的）。改成一个指向不存在路径的 `.lnk`：
+  最坏只弹一个"Windows 正在查找…"对话框。但要注意这个对话框是 **Explorer 自己线程的
+  模态框**，卡住之后 `LVM_SUBITEMHITTEST` 会全线超时，所以脚本要轮询把它关掉，不能只
+  看一眼。
+- **`DllImport` 光写 `W` 结尾的函数名不等于 Unicode 编组**：`[DllImport("user32",
+  ExactSpelling=true)] extern IntPtr FindWindowW(IntPtr cls, string title)` 和
+  `GetWindowTextW(IntPtr, StringBuilder, int)` 少了 `CharSet=CharSet.Unicode`，字符串就按
+  **ANSI 单字节**送进 API，而 API 按 UTF-16 读回来——于是 `FindWindowW` 永远匹配不到（第
+  12 轮 `holder window never appeared` 就是这个，窗口明明 `EnumWindows` 能数出来），
+  `GetWindowTextW` 读回来的标题是 `:\隸wc筫_` 这种字节汤。**判别式**：同一份脚本里
+  `GetClassNameW`（声明时写了 Unicode）一直正常、只有标题乱码，那就是自己的声明漏了
+  `CharSet`，不是跨进程/跨 IL 的锅。控制台是 GBK，所以真 Unicode 标题打印出来也会花脸，
+  两种"花脸"要分开看——把字符打回 UTF-16 hex 一眼就能分辨。
+
+
+## 2026-11-02 · 混音器"没有应用在使用声音"：三个 COM IID 是我记出来的，不是查出来的
+
+用户两张截图两条抱怨：混音器只有主音量，下面写着"当前没有应用在使用声音"；面板本身"太丑"。
+
+**空列表的根因是 IID 和 vtable 槽位写错**。`IAudioSessionManager2` 我写成
+`{77AA99A0-1BD6-48F8-853B-4445E5E55288}`（正确尾段是 `-8BC7-2C654C9A9B6F`），
+`IAudioSessionControl2`、`ISimpleAudioVolume` 的 d4 也一样是"看着眼熟"填的，
+`GetSessionEnumerator` 的槽位记成了 6（正确是 5）。错的后果**不是崩溃也不是报错，
+是静默空列表**：`Activate` 返回失败 → manager 是 null → 后面一行都走不到，UI 只能显示
+"没有应用"。而主音量走的是另一条路（endpoint 自己的 `ISimpleAudioVolume`），一直是好的 ——
+它恰好把问题盖住了，看起来像"功能正常，只是这台机没应用在出声"。
+- 权威来源就在本机：`windows` crate 0.57/0.61 生成的 vtable 就是逐字节的槽位表，
+  再对 MSDN 的方法表；raw FFI 的 IID 不能凭记忆。
+- 一个容易记错的地方：**`IAudioSessionControl` 没有 `GetType`**（很多人以为有）。
+  以为有它，就会把下面所有槽位整体错位一格，读出来的名字全是别的方法的返回值。
+- 现在 `collect_raw()` 收尾打一行 `audio: enum=true count=3 rows=3`，空列表能一眼看出
+  断在哪一步；另外加了 `examples/mixer_dump.rs`（`--play` 自己发一个 6 秒正弦，
+  `--master=N` 绝对设主音量），不开 UI 也能证明枚举是对的。
+- 系统声音那行的 `GetDisplayName` 返回的是资源引用 `@%SystemRoot%\System32\AudioSrv.Dll,-202`
+  而不是文案，以 `@` 开头就当没有名字，直接给"系统声音"。
+
+**"太丑"是 460px 的固定玻璃**。一个预热窗口服务所有 dock 面板，尺寸写死 380×460，
+两行音量的面板就是一大片空。改成面板自报内容高度：行数变化时 `invoke("flyout_fit", {height})`，
+Rust 用 `SetWindowPos` **保持底边不动**改高度（面板锚在点开的键正上方，动底边就等于飘走），
+然后**必须重新 `apply_round_region`** —— 圆角裁剪区是按旧 client rect 建的，不重切的话
+窗口变矮了、四个角还留着旧高度的弧。实测：混音器 380×253（三行）/221（两行），
+托盘 380×257，网络保持 380×460（列表长，高度是在干活的）。
+
+**面板开着时 dock 的悬浮提示压在面板角上**（截图里"音量 10%"那块）。tip 的 dwell 规则是
+"同一个 slot 只触发一次"，所以只要在算 `tip_want` 时加一个 `!platform::flyout_showing()`：
+面板开着 → `tip_want` 变 None → 走已有的 `tip_hide()` 分支；面板关掉 → slot 从 None 变回 Some
+→ 自己重新计时。不用新增状态位，也不会把提示永久弄没。三态验证：悬停 `True` / 面板开着 `False` /
+关闭后 `True`。
+
+**验证脚本自己踩的坑**（这轮返工三次都是它）：
+- PowerShell 函数会把 Win32 的 `bool` 返回值漏进输出流：`SetCursorPos` 的 22 次调用变成
+  21 个"点击 (0,0)"，看上去像"音量键点不开面板"。所有 Win32 调用都要 `[void](...)`。
+- dock 鼠标一离开就滑到屏幕外，记住的 y 下一次点下去打在壁纸上**且不报错**。每次注入点击前
+  都要重新唤醒 dock、重新取 rect。
+- dock 的 tip 是 GDI 画的，UIA 只暴露窗口标题 `NexDesk Dock Label`，读不到文案。键的身份
+  只能靠几何（音量键 = dock 右边缘 − 116）+ Rust 日志 `flyout: show {kind} @({ax},{ay})`。
+- 刚链接出来的未签名 exe 往共享 temp 目录写文件会被拒（os error 5），项目目录有 Defender
+  白名单 —— 诊断产物写到 `.workbuddy/`。
+- 收尾恢复用户音频**不能依赖 UI**（面板可能已经关不掉）：用 `mixer_dump --master=N` 绝对设置，
+  再 `vol_check` 复核一遍。这轮实测退出时 `Some((10, false))`，和测试前一致。
+
+
+## 2026-10-24 · 启动台圆角、玻璃统一、盒子分类型、任务栏与桌面图标
+
+一轮用户反馈打包处理,核心是三件事:**启动台的圆角一直是错的、三个界面的玻璃各画一套、
+好几处行为和系统状态打架**。
+
+**启动台圆角**。截图左上角那块"黑方块缺口"不是 CSS 没写圆角,是**窗体和面板两层都不圆**:
+窗口是 opaque + 靠 DWM 圆角,但 `decorations(false)` 把 frame 去掉了,而 DWM 只给带 frame 的
+窗口做圆角,于是四个角是窗体的深色底;`.lp-panel` 又写着 `border-radius: 0` 指望 DWM,
+两处都指望对方,结果谁也没圆。改成和 panel 窗口同一套:窗口 per-pixel 透明、CSS 自己画圆角
+(`--glass-radius`),`make_webview_transparent` 保证 WebView2 表面不漏黑。
+`.lp-backdrop`(模糊壁纸)原来是 panel 的**兄弟节点**,`inset:-14%` 直接铺到窗口四角,
+这也是缺口的一部分 —— 挪进 panel 里,由同一个圆角裁掉。
+
+**玻璃统一**。三处各写一套:启动台 rgba(58,62,70)/…,盒子 rgba(16,24,38)/…(偏蓝),
+dock 是软件光栅(26..40 + 蓝 22)。在 `glass.css` 立了 token(`--glass-radius/-tint/--glass-border/
+--glass-sheen/--glass-shadow/--glass-blur`),启动台、盒子、下拉菜单全部引用;盒子边框从 0.20 收到
+0.14(和启动台一致)。启动台改成标准三层:模糊壁纸 → 染色+高光 → 内容,`::after` 承担染色和
+inset 高光。**dock 例外**:它是纯软件光栅、没有 backdrop-filter,要真正一致得先做"抓背景条
+再模糊",这轮没动,单独列进待办。
+
+**盒子按类型子分类**。盒子增加了 `filter` 字段(`image/video/audio/doc/archive/exe/folder`),
+右键"按文件类型拆分子盒子"会按当前文件夹里实际存在的类型生成若干子盒子,各自只看自己那一族;
+文件不动,只是同一文件夹的不同视图。`filter` 进了 Rust 的 `DesktopBoxDto`,否则拖拽/改名/换主题
+的 JSON 往返会把它丢掉。过滤放在前端 `boxes-layer` 的 `folder_list` 之后,切筛选不用往返。
+
+**启动台合并桌面盒子**。新增 `launchpad_import_desktop_boxes`:把每个带 folder 的桌面盒子
+导成一个启动台盒子(按 folder 去重,tabs 一并带过来)。单向导入,两边之后各自独立。
+入口在"添加"菜单里。
+
+**原生任务栏自己消失又出现**。根因在 `dock_set_enabled`:`want = autohide_taskbar || enabled`
+—— 只要开 dock 就**改写系统任务栏的自动隐藏**,哪怕用户没勾。这是系统级状态,Windows 之后
+（全屏切换、explorer 重启）又会自己恢复,于是"消失 → 点个软件又回来"。现在只有勾选框能碰它,
+`dock_set_settings` 里同样的 `|| dock_on` 也去掉了(存个图标大小不该重新隐藏任务栏)。
+
+**桌面图标偶发重现**。Explorer 在 shell 重启/分辨率变化时会重建 `SHELLDLL_DefView`,新窗口
+默认可见,图标就回来了。`desktop_shell` 的 worker 现在每 2s 用一个 `IsWindowVisible` 校对:
+`ICONS_HIDDEN` 为真但图层又可见时立刻重新隐藏,并记日志。
+
+**动画**。加了 macOS 那套曲线(`--ease-mac` 0.32/0.72/0/1 用于位移,`--ease-mac-out` 用于到达,
+`--ease-mac-spring` 用于按压),启动台每次打开会重放一个 320ms 的入场:面板 18px 上浮 + 0.982
+缩放,盒子和图标按 nth-child 逐级 18ms 递延。窗口是预热的,只在 show 时重挂 `lp-in` class
+（强制 reflow 重启动画),否则这个动画一辈子只在预热那一次播。
+
+## 2026-10-24 · 时钟跟音量隔了 80px:系统区宽度不该是常量
+
+用户截图问"时间和音量中间为啥相隔那么远"。量一下才发现不是间距没调,是**右边那块区域
+被写死成了 118 设计 px**:`SYS_W` 当初按"电池 + 日期 + 秒针 + 天气"最宽的情形留的,
+理由是"插电源不该让 dock 变宽"。但这台机没有电池(桌面机)、没开秒、没开天气,
+真实内容只有 70 多 px —— 多出来的 40 多 px 就变成了音量键和时间之间的一段空白,
+再加上文字是**右对齐**,更窄的时间行左边缘又往里缩了 30px,实际距离 80px 开外。
+
+- **宽度改成实测**:新 `sys_col_w()` 用 `text_mask` 量三条样例串的最大值
+  (`00:00` / `00:00:00`、`00月00日` + gap + `周三`),加两侧 inset,有电池时再加
+  `BATT_W + BATT_GAP`。样例取全数字和最长星期,所以真实读数永远不会比预留宽。
+  `compute_width` 不再拼常量,改成接收算好的 `sys_block`;`SharedDock.sys_w` 存下来给
+  `sys_span` / `media_span` / 命中测试共用,布局只在 apply_layout 里做一次。
+- **文字改左对齐**:Win11 的时钟两行共用左边缘。右对齐时窄的时间行被推向右侧,
+  左边就空出一条 —— 空间不是消失了,是挪到了错的一侧。左对齐后时间紧贴托盘,
+  参差落在整条的右端(也就是原本的右内边距位置)。
+- 结果:音量键 → 时间 80px 缩到 18px(= `SEP_W 12` + `SYS_INSET 6`),整条 dock 收窄 32px。
+- `--selftest` 加了一行 `clock column: Npx reserved, widest line Npx, tray->text gap Npx`,
+  字体度量一变就能在日志里看见,不用等截图。
+- `tools_tray_preview.py` 改成同时渲染新旧两种布局,校样图上下对照。
+
+## 2026-10-24 · 托盘照 Win11 重画一遍:格子不够宽,图标才会挤成一坨
+
+上一版的托盘是"自己发明"的比例:四个键塞在 96 设计 px 里,每键 24px,而扇形外径画到了 12px
+半径 —— 一个键的宽度正好等于图标宽度,图标左右都顶到格子边上,视觉上就等于没有间距;
+输入法又是一个 13px 的裸字,和图标不是一个量纲的东西,看过去像夹在图标中间的一个字。
+截图里那块"挤、乱、不像系统"的来源就是这两件事,不是配色。
+
+于是按 Windows 11 任务栏托盘的规格重排:
+
+- **格子**:一键 32 设计 px(条高 64、应用图标 48,和 Win11 的 32 键 / 16 字形是同比例放大),
+  字形统一压在 20px 见方的光箱里。扇形的三段环半径从 2/6/10 收到 2/4 · 5/7 · 8/10,
+  圆点顶点从 +6 提到 +5,整个 WiFi 字形 20px 宽、15px 高 —— 不再顶到格子边。
+  地球收到 8px 半径,喇叭锥形与两道波纹整体 19px 宽。
+  波纹起点从 `cx-2` 挪到 `cx-1`、半径改 4/7/10、张角 ±1.1:原来第一道弧贴着锥形,
+  两条弧糊成了 `|)`,现在是两个清楚的 `))`。
+- **顺序**改成 Win11 的 `^ | 中 | 网络 | 音量`(输入法在箭头右边、网络左边)。
+  命中测试、hover 提示、右键菜单、滚轮改音量的索引全部跟着这四格走,只改这一处。
+- **输入法做成小徽标**:22×17 的圆角描边方框,里面 11px 的字。裸字看着像浮在图标中间,
+  有了框就是一个有尺寸的键 —— 和旁边三个字形等重。
+- **整条单色**:扇形原来带蓝调(150,206,255),喇叭波纹也是蓝的,和白色箭头/徽标并列时
+  像出现了第二种强调色。现在统一 `(232,240,252)`,断开/无音频端点才降灰。
+- **静音不再用斜杠**:喇叭的锥形本来就在往右张开,斜杠方向和它同一条对角线,两笔一叠就成了
+  一个箭头。改成在波纹位置画一个 `×`(两条 1.5px 交叉线),20px 下也读得出"没输出"。
+- **悬停板改成方形**:原来按整条高做(26×42),Win11 亮的是方形键,现在是 26×26 居中;
+  时钟区也补了同一块悬停板 —— 否则那块静态文字看着像贴在条上、没有交互感。
+- **溢出面板对着箭头开**:`open_tray_overflow` 原来把面板居中在整个 dock 上,条一宽面板就
+  飘到离箭头很远的地方,像一块无关的浮窗。现在算箭头键中心(`tray_span` + 半个键宽)当锚点,
+  面板底边离条 8px,再夹进工作区。
+
+离线校样脚本 `tools_tray_preview.py` 跟着同一套坐标改了,顺带在最左边画一个 48px 应用图标
+占位,这样"应用行 → 托盘"的分组过渡能一起看。
+
+## 2026-10-24 · Dock 托盘加音量键、时钟分色,顺手把「每帧画一遍」改成「变了才画」
+
+托盘块原来只有三个键:溢出箭头、三格信号柱、输入法徽标。三个键都是"摆设"——信号柱只会亮/灭,
+点了开网络面板;输入法只有字。这次扩成四键,并且把每键都做成有状态的：
+
+- **网络**：从 `InternetGetConnectedState` 一个布尔值,升级到 `NetKind{Offline,Wifi,Wired}`。
+  Wi-Fi 走 `wlanapi` 的 `WlanEnumInterfaces`,遍历接口看 `state == connected || ad_hoc`;
+  没有关联的 WLAN 才退回 wininet 的连通标志判有线。图标按类型分三种:三段扇形(无线)、
+  地球(有线)、灰地球(断开)。断开原本画的是"扇形 + 红斜杠",和右边音量键的静音斜杠并排时
+  两条斜杠连成一根长笔画,整块看着像坏了 —— 于是断开只换颜色,全条最多留一个斜杠。
+  扇形的纵向留白最容易画歪,所以圆心压在格子底部,三段环半径 2/6/10 设计 px,底部补一个圆点当顶点。
+- **音量**(新键)：`IAudioEndpointVolume` 的 `GetMasterVolumeLevelScalar` + `GetMute`,
+  点一下切静音,格子里那颗喇叭的波纹条数跟着百分比走(0 / ≤33 / ≤66 / 其余)。
+  静音斜杠用中性灰而不是红色 —— 静音是正常状态,红杠像在报警。
+  这一路是手写 COM vtable 派发 —— 本仓库不带 `windows` crate,只能用固定槽位调用
+  (枚举器 4 = GetDefaultAudioEndpoint,设备 3 = Activate,音量 7/9/14/15)。
+  槽位号写错不会有编译错误,只会在运行期读到垃圾值,所以 `--selftest` 里加了一行
+  `tray probe: volume=… network=…`,真机跑一次就知道槽位对不对。
+- **提示**：托盘四键和时钟都有 hover 提示(300ms 停留),托盘键显示"音量 42%""无线网络 已连接",
+  时钟显示带年份与完整星期的日期 —— 两行胶囊放不下,提示里补全。tip 窗口是全局共用的一个,
+  所以托盘逻辑在 pin 标签抢走它时要把自己的 `tip_slot` 清掉,否则下一帧"指针离开我的槽位"
+  会把别人的提示一起拆了。
+
+时钟那块只改了两处观感:时间 15px → 16px,日期行**拆成两个 mask** —— 日期数字用浅灰、
+星期用强调蓝,一个色块的日期看着像占位符。日期宽度没变(原来中间那个空格换成了 4px 间距),
+带电池的机器 `SYS_W` 仍放得下。
+
+这些图标的几何没法靠"读代码"确认,而启动 NexDesk 会隐藏系统任务栏、重挂壁纸,不该拿用户的
+桌面当测试画布。所以补了 `tools_tray_preview.py`:按 `paint_tray_area`/`paint_sys_area` 的
+同一套坐标(2x 超采样 + 盒式降采样)离线画一张托盘/时钟预览,调形状时看它就行。
+
+**性能**这一半的根子是同一个观察:这条 dock 每帧都在软件光栅化一张 2x 画布,
+空闲时也按 250ms 节拍重画一遍,而绝大多数帧的内容和上一帧**逐像素相同**。四处改动:
+
+1. **变了才画**。`visual_stamp` 把 paint 会读到的所有动态量(悬停 x、swell 的量化值、slide、
+   前景 hwnd、运行列表长度、图标数、托盘/时钟/媒体的 rev 计数、电池、遮挡态、有无 flash)
+   哈希成一个 u64;指纹没变且没有动画在跑,就整帧跳过。mask 缓冲不能用指针当身份
+   (Vec 释放后 malloc 会复用同一地址),所以 refresh 时递增 `clock_rev`/`tray_rev` 代替。
+   另加每 30 秒一次的强制重画兜底,免得驱动重置后留下一张空白条。
+2. **capsule 逐行算跨度**。原来对 2x 画布每个像素跑一次 `in_round_rect`(含 sqrt),
+   1920 宽的条一次 40 万次;而每行填充色只跟 y 有关,于是按行算左右两个圆角内缩量、
+   中间直接连续填。视觉不变,悬停帧的成本掉一个量级。
+3. **mask 与探测都上缓存**。时钟/日期/天气的 mask 按源字符串做 key,分钟没跳就不重建 ——
+   老版本每秒重建 3 个 TextOut DIB。网络探测 5s、音量 2s(键盘/混音器改音量不发事件)、
+   输入法标签 1s;原来 wininet 每秒一次、音量根本没有。
+4. **work area 不再每帧查**。`dock_rect` 被自动收起的 tick 每帧调用,连带
+   `MonitorFromWindow` + `GetMonitorInfoW` 每帧两次。改成把工作区与显示器底边缓存进
+   SharedDock,只在启动、配置重载、DISPLAYCHANGE/DPICHANGED 时刷新。顺带把空闲 sleep
+   从"永远 50ms 一醒"改成只有自动收起开着时才 50ms,否则 250ms。
+
+还有一个**卡死隐患**顺手修掉了：输入法徽标原来用 `SendMessageW` 问 IME 窗口开没开,
+这是跨进程同步调用,前台某个卡住的程序(安装器、全屏游戏)会把 dock 线程一起挂在那里 ——
+整条 dock 都不动了。换成 `SendMessageTimeoutW` + `SMTO_ABORTIFHUNG`,40ms 拿不到就按语言默认值画。
+
 ## 2026-10-12 · 拖动 dock 又卡又抖:窗口跟着动,参考系就不能再是窗口
 
 现象是整条 dock 拖起来卡顿且持续水平抖动。根因不在性能,在参考系选错了。`WM_MOUSEMOVE` 里算新位置

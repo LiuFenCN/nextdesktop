@@ -56,12 +56,7 @@ extern "system" {
 
 #[link(name = "shcore")]
 extern "system" {
-    fn GetDpiForMonitor(
-        monitor: isize,
-        dpi_type: i32,
-        dpi_x: *mut u32,
-        dpi_y: *mut u32,
-    ) -> i32;
+    fn GetDpiForMonitor(monitor: isize, dpi_type: i32, dpi_x: *mut u32, dpi_y: *mut u32) -> i32;
 }
 
 /// One physical display, in screen coordinates (top-left origin, x grows
@@ -284,12 +279,7 @@ pub fn from_hwnd(hwnd: isize) -> Option<Monitor> {
 }
 
 pub fn from_point(x: i32, y: i32) -> Option<Monitor> {
-    let hmon = unsafe {
-        MonitorFromPoint(
-            Point { x, y },
-            MONITOR_DEFAULTTONEAREST,
-        )
-    };
+    let hmon = unsafe { MonitorFromPoint(Point { x, y }, MONITOR_DEFAULTTONEAREST) };
     if hmon == 0 {
         return None;
     }
@@ -344,7 +334,14 @@ pub fn work_union() -> (i32, i32, i32, i32) {
 pub fn summary() -> String {
     let list = all();
     let (vx, vy, vw, vh) = virtual_bounds();
-    let mut out = format!("displays={} virtual={}x{}+{}+{}", list.len(), vw, vh, vx, vy);
+    let mut out = format!(
+        "displays={} virtual={}x{}+{}+{}",
+        list.len(),
+        vw,
+        vh,
+        vx,
+        vy
+    );
     for m in &list {
         out.push_str(&format!(
             " | [{}] {} {}x{}+{}+{} work={}x{}+{}+{} dpi={}",

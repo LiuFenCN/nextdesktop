@@ -24,16 +24,20 @@ const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_LAYERED: isize = 0x0008_0000;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 const WS_EX_TOPMOST: isize = 0x0000_0008;
+/// Lets OLE hand us a file drag as WM_DROPFILES — how an Explorer icon (or a
+/// desktop shortcut) gets pinned onto the dock.
+const WS_EX_ACCEPTFILES: isize = 0x0000_0010;
+const WM_DROPFILES: u32 = 0x0233;
 const WM_CLOSE: u32 = 0x0010;
 const WM_PAINT: u32 = 0x000F;
 const WM_LBUTTONDOWN: u32 = 0x201;
 const WM_DESTROY: u32 = 0x0002;
 const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSELEAVE: u32 = 0x02A2;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
 /// Empty message — used only to wake the owner after a modal menu loop.
-const WM_NULL: u32 = 0x0000;
 const WM_NCHITTEST: u32 = 0x0084;
 /// Broadcast when the resolution or monitor topology changes.
 const WM_DISPLAYCHANGE: u32 = 0x007E;
@@ -43,6 +47,9 @@ const WM_DPICHANGED: u32 = 0x02E0;
 /// thread because a layered window must only be moved/painted by its own
 /// thread, and the caller may already be holding SHARED.
 const WM_APP_RELOAD: u32 = 0x8000 + 3;
+/// Posted by the glass context menu's page: wParam is the command id. Same
+/// reason as `WM_APP_RELOAD` — the pick arrives on an IPC thread.
+const WM_APP_MENU: u32 = 0x8000 + 7;
 const HTCLIENT: isize = 1;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_SHOWWINDOW: u32 = 0x40;
@@ -255,14 +262,25 @@ struct NativeRun {
     icon: Vec<u8>,
     /// Executable path — the identity used for blocking.
     exe: String,
-    /// Some(until) while a title change (incoming message/notify) keeps the
-    /// icon flashing — taskbar-flash style, driven per frame.
+    /// Some(until) while this app asked for attention (a new message). Painted
+    /// as a green blinking dot under the icon; cleared early once the window
+    /// comes to the foreground.
     flash_until: Option<std::time::Instant>,
 }
 
 struct SharedDock {
     items: Vec<NativeItem>,
     running: Vec<NativeRun>,
+    /// Attention state for the pinned row, parallel to `items`. An app that
+    /// hides itself to the tray — the usual state of an IM client waiting for
+    /// messages — has no entry in `running`, so its blink has to land on the
+    /// icon the user actually pinned. Kept off `NativeItem` because that is
+    /// reloaded from config, and a reload must not cancel a live notification.
+    pinned_flash: Vec<Option<std::time::Instant>>,
+    /// Attention for the tray chevron: a notification came in on an app that
+    /// has no icon on the strip at all (it lives in the notification area), so
+    /// the only place the dock can report it is the key that opens that area.
+    tray_flash: Option<std::time::Instant>,
     /// Persisted free-drag x (screen-absolute px) when align == "custom" (-1 = unset).
     custom_x: i32,
     hover_x: Option<i32>,
@@ -306,6 +324,47 @@ struct SharedDock {
     date_mask: Option<(Vec<u8>, i32, i32)>,
     /// `Some((percent, on_ac))` only on a machine with a battery.
     battery: Option<(u8, bool)>,
+    /// Width of the clock column in device px, measured from the current
+    /// format by `sys_col_w` at layout time. Everything to its left is
+    /// positioned off it, so dead air here becomes dead air between the tray
+    /// and the clock.
+    sys_w: i32,
+    /// Input-method label and its pre-rendered glyph ("中" / "英" / "EN").
+    tray_ime: String,
+    tray_ime_mask: Option<(Vec<u8>, i32, i32)>,
+    /// Network link kind and master volume, re-probed on the once-a-second
+    /// tick (each with its own cache window — see [`refresh_tray_status`]).
+    tray_net: crate::platform::tray_probe::NetKind,
+    tray_vol: Option<(u8, bool)>,
+    /// When the network / volume probes last ran.
+    net_probe_at: Option<std::time::Instant>,
+    vol_probe_at: Option<std::time::Instant>,
+    /// Bumped whenever a pre-rendered glyph or a tray reading changes. The
+    /// frame loop folds it into the visual fingerprint: the 2x rasterizer only
+    /// runs for a frame that would actually look different.
+    tray_rev: u64,
+    clock_rev: u64,
+    /// Source strings behind the clock/date/weather masks. A mask is rebuilt
+    /// only when its string changes, so the once-a-second tick costs no GDI on
+    /// a steady clock (the second only moves the string once a minute unless
+    /// seconds are on).
+    clock_key: String,
+    date_key: String,
+    weather_key: Option<(String, String)>,
+    /// Weekday half of the date line, drawn in the accent tint.
+    date_wd_mask: Option<(Vec<u8>, i32, i32)>,
+    /// Work area and display bottom of the anchor display. Cached: the autohide
+    /// state machine asks for them on every frame (~20 Hz even when idle), and
+    /// each miss is a `MonitorFromWindow` + `GetMonitorInfoW` pair.
+    wa: Rect,
+    mon_bottom: i32,
+    /// Fingerprint of the last composited frame. Equal to the current one means
+    /// this frame would be pixel-identical, so it is skipped entirely.
+    last_stamp: Option<u64>,
+    /// Tray/clock tooltip: which slot owns the visible tip and since when the
+    /// pointer has been resting on it.
+    tip_slot: Option<u8>,
+    tip_at: Option<std::time::Instant>,
     /// Weather column, pushed in by the refresh task via [`native_set_weather`]
     /// as `(temperature, condition, when)`; the masks follow the same rule as
     /// the clock — rendered once a second by `refresh_clock_text`, never in the
@@ -335,6 +394,9 @@ struct SharedDock {
     slide: i32,
     slide_target: i32,
     slide_applied: i32,
+    /// Reused 2x/1x DIB pair for the strip. GDI handles are isize, so this
+    /// keeps `SharedDock: Send` without hand-written unsafe impls.
+    paint: PaintSurface,
 }
 
 static SHARED: Mutex<Option<SharedDock>> = Mutex::new(None);
@@ -345,6 +407,47 @@ static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Set by the WinEvent hook whenever a top-level window appeared, vanished,
 /// minimized or reordered; the dock thread consumes it.
 static RUNNING_DIRTY: AtomicBool = AtomicBool::new(false);
+/// A config reload was requested; consumed once per frame after the message
+/// queue drains, so a burst of slider ticks does one reload, not N.
+static RELOAD_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Mirror of `SharedDock::auto_hide`. The frame loop sizes its idle sleep from
+/// it (an armed strip has to notice the pointer reaching the screen edge
+/// within ~50 ms) and doing that through SHARED would add a lock per frame.
+static AUTOHIDE_ARMED: AtomicBool = AtomicBool::new(true);
+/// Day/night, from the same wallpaper luma the webview pages read
+/// (`theme_luma`). The dock's satellite windows are painted, not laid out, so
+/// they cannot pick up a CSS token — this is where the tone reaches them.
+static TONE_LIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The pages flip to the light plate at the same number; keep it here too so
+/// the preview card and the flyout never disagree about which half of the
+/// wallpaper they are answering to.
+pub const TONE_LIGHT_LUMA: u8 = 138;
+
+pub fn set_tone(light: bool) {
+    // Deliberately no repaint here: the card belongs to the dock's own thread
+    // and a second `UpdateLayeredWindow` from the IPC thread tears it. The next
+    // hover repaints it with the new tone, which is soon enough.
+    TONE_LIGHT.store(light, Ordering::SeqCst);
+}
+
+pub fn tone_light() -> bool {
+    tone_pin().unwrap_or_else(|| TONE_LIGHT.load(Ordering::SeqCst))
+}
+
+/// `NEXDESK_TONE=light|dark` pins the painted surfaces to one palette. A
+/// night-dark wallpaper makes the day variant of the preview card, the tooltip
+/// and the scroll thumb otherwise unreachable for a screenshot.
+fn tone_pin() -> Option<bool> {
+    static PIN: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *PIN.get_or_init(|| {
+        match std::env::var("NEXDESK_TONE").ok().as_deref() {
+            Some("light") => Some(true),
+            Some("dark") => Some(false),
+            _ => None,
+        }
+    })
+}
 static WEVENT_HOOKS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 const EVENT_OBJECT_CREATE: u32 = 0x8000;
@@ -418,6 +521,112 @@ fn wevent_remove() {
     }
 }
 
+/// The unread count a title advertises: `"(2) 微信"`, `"微信(3)"`, `"【1】"`.
+/// Zero when it carries none. Apps that only update the title and never ask
+/// the OS to blink (older IM clients, some Electron builds) still land here.
+fn title_unread_count(title: &str) -> u32 {
+    const OPEN: [char; 3] = ['(', '（', '【'];
+    const CLOSE: [char; 3] = [')', '）', '】'];
+    let cs: Vec<char> = title.chars().collect();
+    let mut best = 0u32;
+    let mut i = 0;
+    while i < cs.len() {
+        let Some(kind) = OPEN.iter().position(|o| *o == cs[i]) else {
+            i += 1;
+            continue;
+        };
+        let mut n = 0u32;
+        let mut digits = 0usize;
+        let mut j = i + 1;
+        while j < cs.len() && cs[j].is_ascii_digit() && digits < 4 {
+            n = n * 10 + (cs[j] as u8 - b'0') as u32;
+            digits += 1;
+            j += 1;
+        }
+        if digits > 0 && j < cs.len() && cs[j] == CLOSE[kind] {
+            best = best.max(n);
+            i = j + 1;
+            continue;
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Whether a title change reads as "something arrived" rather than the window
+/// renaming itself (a browser retitling on navigation is not a notification).
+fn title_asks_attention(old: &str, new: &str) -> bool {
+    if title_unread_count(new) > title_unread_count(old) {
+        return true;
+    }
+    ["新消息", "未读", "unread"]
+        .iter()
+        .any(|k| new.contains(k) && !old.contains(k))
+}
+
+fn exe_name_of_path(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(".lnk")
+        .to_lowercase()
+}
+
+/// Tray icons that repainted since the frame loop last looked, oldest first.
+/// Filled by [`tray_watch`] on its own thread; the loop turns each name into a
+/// blinking dot on whichever icon the name belongs to.
+static TRAY_HITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Called by the tray watcher when a notification-area icon changed its pixels.
+pub fn tray_attention(name: &str) {
+    let name = name.trim().to_lowercase();
+    // Single characters match half the window titles on this machine.
+    if name.chars().count() < 2 {
+        return;
+    }
+    if let Ok(mut v) = TRAY_HITS.lock() {
+        // A chatty app (an animated icon) must not grow this without bound.
+        if v.len() < 16 {
+            v.push(name);
+        }
+    }
+}
+
+/// Fold the watcher's hits into the strip: an exact title match wins, then a
+/// pinned label, and anything left over is an app with no icon here at all.
+fn route_tray_hits(sh: &mut SharedDock, now: std::time::Instant) {
+    let hits = TRAY_HITS
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default();
+    if hits.is_empty() {
+        return;
+    }
+    let until = now + std::time::Duration::from_millis(6000);
+    for name in &hits {
+        let mut landed = false;
+        for r in sh.running.iter_mut() {
+            let title = r.title.trim().to_lowercase();
+            if !title.is_empty() && (title == *name || title.starts_with(name) || name.starts_with(&title)) {
+                r.flash_until = Some(until);
+                landed = true;
+            }
+        }
+        if !landed {
+            for (i, it) in sh.items.iter().enumerate() {
+                if it.name.trim().to_lowercase() == *name {
+                    sh.pinned_flash[i] = Some(until);
+                    landed = true;
+                }
+            }
+        }
+        if !landed {
+            sh.tray_flash = Some(until);
+        }
+    }
+    crate::blog(&format!("dock: tray attention {hits:?}"));
+}
+
 #[derive(Clone, Copy)]
 struct DockMoveState {
     start_mouse_x: i32,
@@ -485,68 +694,43 @@ fn run_order_prune(alive: &std::collections::HashMap<isize, String>) {
     });
 }
 
-/// Decoded BGRA tiles keyed by the cached icon PNG path. Every WinEvent-flagged
-/// refresh re-walked the visible windows and re-decoded each icon PNG with a
-/// Lanczos resize — ten apps several times a second on a busy desktop. The PNG
-/// behind a path only changes when the exe does, so the decode is worth keeping
-/// for the life of the process; cloning 16 KB is not the same cost as decoding.
-static RUN_ICON_CACHE: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Vec<u8>>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
-
+/// Decoded 64px BGRA tile for a cached icon PNG. The PNG→BGRA decode (with a
+/// Lanczos resize) lives in `dock::icon_png_bgra_sized`, which memoizes per
+/// `(path, size)` — this is the same icon the pinned strip uses at 48px, so a
+/// window refresh now reuses the decode instead of redoing it.
 fn run_icon_bgra(icon_path: &str) -> Option<Vec<u8>> {
-    let mut memo = RUN_ICON_CACHE.lock().unwrap();
-    if let Some(hit) = memo.get(icon_path) {
-        return Some(hit.clone());
-    }
-    let px = crate::dock::icon_png_bgra_sized(icon_path, 64)?;
-    memo.insert(icon_path.to_string(), px.clone());
-    Some(px)
+    crate::dock::icon_png_bgra_sized(icon_path, 64)
 }
 
 fn load_running_native() -> Vec<NativeRun> {
     let mut out: Vec<(u64, NativeRun)> = Vec::new();
-    crate::blog("dock: running enum start");
     let apps = crate::dock::running_apps();
     // Every handle seen this pass and who owns it. Windows the icon load below
     // skips still belong here — pruning them would cost them their dock slot
     // for one failed icon read.
     let mut alive = std::collections::HashMap::new();
-    for v in &apps {
-        if let Some(hwnd) = v["hwnd"].as_i64() {
-            alive.insert(hwnd as isize, v["exe"].as_str().unwrap_or("").to_string());
-        }
+    for app in &apps {
+        alive.insert(app.hwnd, app.exe.clone());
     }
     run_order_prune(&alive);
-    for v in &apps {
-        let (Some(hwnd), Some(title)) = (v["hwnd"].as_i64(), v["title"].as_str()) else {
-            continue;
-        };
-        let Some(icon_path) = v["icon"].as_str() else {
-            continue;
-        };
-        let exe = v["exe"].as_str().unwrap_or("").to_string();
+    for app in apps {
         // Load generous 64px sources; painting scales them per settings.
-        let Some(icon) = run_icon_bgra(icon_path) else {
+        let Some(icon) = run_icon_bgra(&app.icon) else {
             continue;
         };
-        let t = match title.trim() {
-            "" | "Tauri App" => std::path::Path::new(icon_path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| title.to_string()),
-            _ => title.to_string(),
-        };
-        let order = run_order_assign(hwnd as isize, &exe);
-        out.push((order, NativeRun {
-            hwnd: hwnd as isize,
-            title: t,
-            icon,
-            exe,
-            flash_until: None,
-        }));
+        let order = run_order_assign(app.hwnd, &app.exe);
+        out.push((
+            order,
+            NativeRun {
+                hwnd: app.hwnd,
+                title: app.title,
+                icon,
+                exe: app.exe,
+                flash_until: None,
+            },
+        ));
     }
     out.sort_by_key(|(order, _)| *order);
-    crate::blog(&format!("dock: running enum done n={}", out.len()));
     out.into_iter().map(|(_, r)| r).collect()
 }
 
@@ -555,15 +739,29 @@ fn load_running_native() -> Vec<NativeRun> {
 // ---------------------------------------------------------------------------
 
 const START_W: i32 = 52;
-/// Clock/battery system area at the right end of the capsule (design px at
-/// 100% scale). Fixed width so plugging in a charger never resizes the dock.
-const SYS_W: i32 = 118;
+/// Insets inside the clock column (design px): the text keeps this much air
+/// from either end of its own column, so the neighbouring key never touches it.
+const SYS_INSET: i32 = 6;
+/// Battery pill and the gap that separates it from the text column.
+const BATT_W: i32 = 26;
+const BATT_GAP: i32 = 8;
+/// One tray key. Windows sizes a taskbar tray button 32×32 design px around a
+/// 16px glyph; this bar is 84 tall with 48px app icons, so the same proportion
+/// lands on 32 wide with a 20px glyph box. The old 24px cell left the glyphs
+/// touching both cell edges, which is why the block read as a cramped pile.
+const TRAY_KEY_W: i32 = 32;
+/// Tray key count — hit testing, painting and the tooltip all step by this, so
+/// adding a key here is the only place that needs touching. Order follows the
+/// Windows 11 tray: hidden-icon chevron, input method, network, volume.
+const TRAY_KEYS: i32 = 4;
+/// Hidden-icon chevron, input method, network and volume (design px).
+const TRAY_W: i32 = TRAY_KEY_W * TRAY_KEYS;
 /// Extra system-area width for the weather column (design px at 100% scale).
 const WEATHER_W: i32 = 58;
 /// Media transport block: three keys plus a one-line title guess (design px).
 const MEDIA_W: i32 = 132;
 
-// Context-menu command ids (returned by TrackPopupMenu with TPM_RETURNCMD).
+// Context-menu command ids (the glass menu reports them as `flyout_menu_pick`).
 const MENU_PIN_REMOVE: u32 = 101;
 const MENU_RUN_BLOCK: u32 = 103;
 const MENU_RUN_CLOSE: u32 = 104;
@@ -587,15 +785,17 @@ const MENU_SYS_WEATHER: u32 = 124;
 const MENU_SYS_MEDIA: u32 = 125;
 /// 自动收起 toggle, on the strip's own menus (start button and blank band).
 const MENU_DOCK_AUTOHIDE: u32 = 126;
+const MENU_WIN_TASKBAR_SETTINGS: u32 = 127;
+/// Tray key context actions (network / volume keys).
+const MENU_NET_SETTINGS: u32 = 128;
+const MENU_SOUND_SETTINGS: u32 = 129;
+/// Kill the process behind a running-app window (Task Manager's "End task").
+const MENU_RUN_KILL: u32 = 131;
 
-/// Context menu payload (segment + index) for WM_COMMAND, set right before
-/// TrackPopupMenu and consumed in handle_menu_command.
+/// Context menu payload (segment + index), set right before the menu opens and
+/// consumed by the command it selects — the id alone does not say which key it
+/// was drawn for.
 static MENU_CTX: Mutex<Option<(Segment, usize)>> = Mutex::new(None);
-
-/// One menu at a time. `TrackPopupMenu` runs a modal loop on the dock's only
-/// thread, so a second right-click arriving inside that loop would stack a
-/// nested menu that nothing can dismiss.
-static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn pin_cell(sh: &SharedDock) -> i32 {
     sh.icon_size + sh.spacing
@@ -615,8 +815,7 @@ fn compute_width(
     pins: usize,
     runs: usize,
     scale: f32,
-    sys_area: bool,
-    weather: bool,
+    sys_block: i32,
     media: bool,
 ) -> i32 {
     let run_w = if runs == 0 {
@@ -624,21 +823,86 @@ fn compute_width(
     } else {
         dpix(SEP_W, scale) + runs as i32 * (icon_size * 2 / 3 + spacing)
     };
-    let sys_w = if sys_area {
-        dpix(SEP_W + SYS_W + if weather { WEATHER_W } else { 0 }, scale)
+    // Its own separator, so the block reads as a third column even with the
+    // clock hidden.
+    let media_w = if media {
+        dpix(SEP_W + MEDIA_W, scale)
     } else {
         0
     };
-    // Its own separator, so the block reads as a third column even with the
-    // clock hidden.
-    let media_w = if media { dpix(SEP_W + MEDIA_W, scale) } else { 0 };
     (dpix(START_W, scale)
         + pins as i32 * (icon_size + spacing)
         + dpix(PAD + 12, scale)
         + run_w
-        + sys_w
+        + sys_block
         + media_w)
         .max(dpix(320, scale))
+}
+
+/// Width of `text` in device px, rendered at `font_px` canvas size.
+fn text_w_px(text: &str, font_px: i32) -> i32 {
+    text_mask(text, font_px).map(|(_, w, _)| w).unwrap_or(0) / 2
+}
+
+/// Reserved width of the clock column, in device px.
+///
+/// Measured from the widest string the current format can produce instead of
+/// the old fixed SYS_W = 118, which was sized for battery + date + seconds and
+/// left the difference as dead air between the volume key and the time. On a
+/// desktop with no battery that was ~40px, which is exactly why the clock
+/// looked stranded from the tray. Sample strings are all-digit / widest
+/// weekday, so a real reading is never wider than the reservation.
+fn sys_col_w(scale: f32, seconds: bool, date: bool, battery: bool) -> i32 {
+    let time = if seconds { "00:00:00" } else { "00:00" };
+    let mut w = text_w_px(time, dpix(16, scale) * 2);
+    if date {
+        let line = text_w_px("00月00日", dpix(11, scale) * 2)
+            + dpix(4, scale)
+            + text_w_px("周三", dpix(11, scale) * 2);
+        w = w.max(line);
+    }
+    2 * dpix(SYS_INSET, scale) + w + if battery { dpix(BATT_W + BATT_GAP, scale) } else { 0 }
+}
+
+/// Whether this machine reports a battery at all — decides whether the clock
+/// column reserves room for the pill.
+pub(crate) fn sys_has_battery() -> bool {
+    battery_now().is_some()
+}
+
+/// Diagnostics for `--selftest`, all in device px: (reserved clock column,
+/// widest text line, tray-to-text gap). Measured through the same GDI path the
+/// live bar uses, so a font-metric surprise shows up in the log instead of on
+/// screen.
+pub(crate) fn sys_metrics(scale: f32, seconds: bool, date: bool, battery: bool) -> (i32, i32, i32) {
+    let col = sys_col_w(scale, seconds, date, battery);
+    let chrome = 2 * dpix(SYS_INSET, scale)
+        + if battery {
+            dpix(BATT_W + BATT_GAP, scale)
+        } else {
+            0
+        };
+    (
+        col,
+        col - chrome,
+        dpix(SEP_W, scale) + dpix(SYS_INSET, scale),
+    )
+}
+
+/// Whole right-hand block in device px: separator + tray keys + clock column
+/// (+ weather column). Zero when the clock is hidden, which is also when the
+/// tray and the media block are dropped.
+fn sys_block_w(scale: f32, show_clock: bool, show_weather: bool, clock_col: i32) -> i32 {
+    if !show_clock {
+        return 0;
+    }
+    dpix(SEP_W + TRAY_W, scale)
+        + clock_col
+        + if show_weather {
+            dpix(WEATHER_W, scale)
+        } else {
+            0
+        }
 }
 
 /// Horizontal placement per the alignment setting, inside `wa` (the anchor
@@ -674,6 +938,7 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
     sh.show_weather = st.show_weather;
     sh.show_media = st.show_media;
     sh.auto_hide = st.auto_hide;
+    AUTOHIDE_ARMED.store(st.auto_hide, Ordering::SeqCst);
     if !st.auto_hide {
         // Turning the feature off mid-tuck must bring the strip all the way
         // back, not leave it parked below the display with no state machine
@@ -685,27 +950,29 @@ fn apply_layout(sh: &mut SharedDock, st: &crate::dock::DockSettings, scale: f32)
         sh.slide_target = 0;
         sh.slide_applied = 0;
     }
+    sh.sys_w = sys_col_w(scale, sh.clock_seconds, sh.clock_date, battery_now().is_some());
     sh.width = compute_width(
         sh.icon_size,
         sh.spacing,
         sh.items.len(),
         sh.running.len(),
         scale,
-        sh.show_clock,
-        sh.show_weather,
+        sys_block_w(scale, sh.show_clock, sh.show_weather, sh.sys_w),
         sh.show_media,
     );
     // The masks are sized in this display's px, so a DPI change invalidates
     // them along with the layout.
+    refresh_display(sh);
     refresh_clock_text(sh);
     refresh_media_text(sh, true);
 }
 
 /// Where the dock belongs right now: (x, y, w, h) in screen-absolute px on the
-/// display it sits on.
+/// display it sits on. Uses the cached work area — this runs inside the
+/// autohide tick on every frame.
 fn dock_rect(sh: &SharedDock) -> (i32, i32, i32, i32) {
     dock_rect_for(
-        &work_area_of(sh.hwnd),
+        &sh.wa,
         &sh.align,
         sh.custom_x,
         sh.width,
@@ -713,6 +980,20 @@ fn dock_rect(sh: &SharedDock) -> (i32, i32, i32, i32) {
         sh.y_off,
         sh.scale,
     )
+}
+
+/// Re-read the anchor display's work area and bottom edge into the shared
+/// state. Called at startup, on config reload and on DISPLAYCHANGE/DPICHANGED —
+/// never from the frame loop, which is exactly what makes `dock_rect` cheap.
+fn refresh_display(sh: &mut SharedDock) {
+    let m = if sh.hwnd != 0 {
+        crate::platform::monitors::from_hwnd(sh.hwnd)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| crate::platform::monitors::at(crate::dock::load().settings.monitor));
+    sh.wa = work_rect(&m);
+    sh.mon_bottom = m.y + m.height;
 }
 
 /// The placement rule, split out from the live window so `--selftest` can
@@ -742,14 +1023,14 @@ pub(crate) fn dock_preview(
     let scale = m.scale();
     let icon_size = dpix(st.icon_size, scale);
     let spacing = dpix(st.icon_spacing, scale);
+    let clock_col = sys_col_w(scale, st.clock_seconds, st.clock_date, battery_now().is_some());
     let width = compute_width(
         icon_size,
         spacing,
         pins,
         runs,
         scale,
-        st.show_clock,
-        st.show_weather,
+        sys_block_w(scale, st.show_clock, st.show_weather, clock_col),
         st.show_media,
     );
     dock_rect_for(
@@ -818,14 +1099,7 @@ fn tuck_offset(mon_bottom: i32, rest_y: i32, height: i32, margin: i32) -> i32 {
 }
 
 fn dock_tuck_offset(sh: &SharedDock, rest_y: i32) -> i32 {
-    let m = crate::platform::monitors::from_hwnd(sh.hwnd)
-        .unwrap_or_else(crate::platform::monitors::primary);
-    tuck_offset(
-        m.y + m.height,
-        rest_y,
-        sh.height,
-        dpix(8, sh.scale),
-    )
+    tuck_offset(sh.mon_bottom, rest_y, sh.height, dpix(8, sh.scale))
 }
 
 /// Pure half of the occlusion test: does `win` reach far enough into the band
@@ -980,9 +1254,25 @@ fn sys_span(shared: &SharedDock) -> Option<(i32, i32)> {
     if !shared.show_clock {
         return None;
     }
-    let w = SYS_W + if shared.show_weather { WEATHER_W } else { 0 };
+    let w = shared.sys_w
+        + if shared.show_weather {
+            dpix(WEATHER_W, shared.scale)
+        } else {
+            0
+        };
     let x1 = shared.width - dpix(14, shared.scale);
-    Some((x1 - dpix(w, shared.scale), x1))
+    Some((x1 - w, x1))
+}
+
+/// System-tray block: hidden-icon chevron, network and input method. It sits
+/// between the media keys and the clock and disappears with the clock.
+fn tray_span(shared: &SharedDock) -> Option<(i32, i32)> {
+    if !shared.show_clock {
+        return None;
+    }
+    let (s0, _) = sys_span(shared)?;
+    let right = s0 - dpix(SEP_W, shared.scale);
+    Some((right - dpix(TRAY_W, shared.scale), right))
 }
 
 /// Media block: right-anchored just left of the system area, so hiding the
@@ -991,11 +1281,34 @@ fn media_span(shared: &SharedDock) -> Option<(i32, i32)> {
     if !shared.show_media {
         return None;
     }
-    let right = match sys_span(shared) {
-        Some((s0, _)) => s0 - dpix(SEP_W, shared.scale),
-        None => shared.width - dpix(14, shared.scale),
+    let right = match tray_span(shared) {
+        Some((t0, _)) => t0 - dpix(SEP_W, shared.scale),
+        None => match sys_span(shared) {
+            Some((s0, _)) => s0 - dpix(SEP_W, shared.scale),
+            None => shared.width - dpix(14, shared.scale),
+        },
     };
     Some((right - dpix(MEDIA_W, shared.scale), right))
+}
+
+/// Tooltip text for one tray key. Kept next to the spans so the key order
+/// (chevron / input method / network / volume) lives in one place.
+fn tray_tip_text(sh: &SharedDock, i: usize) -> String {
+    match i {
+        0 => "隐藏的图标".to_string(),
+        1 => match sh.tray_ime.as_str() {
+            "中" => "输入法：中文".to_string(),
+            "英" => "输入法：英文".to_string(),
+            other if other.is_empty() => "输入法".to_string(),
+            other => format!("输入法：{other}"),
+        },
+        2 => sh.tray_net.label().to_string(),
+        _ => match sh.tray_vol {
+            Some((_, true)) => "静音".to_string(),
+            Some((pct, false)) => format!("音量 {pct}%"),
+            None => "音量不可用".to_string(),
+        },
+    }
 }
 
 fn hit_test(shared: &SharedDock, x: i32) -> Option<(Segment, usize)> {
@@ -1024,6 +1337,15 @@ fn hit_test(shared: &SharedDock, x: i32) -> Option<(Segment, usize)> {
             return Some((Segment::Media, ((x - m0) / cell).min(2) as usize));
         }
     }
+    if let Some((t0, t1)) = tray_span(shared) {
+        if x >= t0 && x < t1 {
+            let cell = ((t1 - t0) / TRAY_KEYS).max(1);
+            return Some((
+                Segment::Tray,
+                ((x - t0) / cell).min(TRAY_KEYS - 1) as usize,
+            ));
+        }
+    }
     if let Some((s0, s1)) = sys_span(shared) {
         if x >= s0 && x < s1 {
             return Some((Segment::System, 0));
@@ -1039,6 +1361,8 @@ enum Segment {
     Running,
     /// Clock / battery block at the right end of the capsule.
     System,
+    /// Tray keys: 0 = hidden icons, 1 = network, 2 = volume, 3 = input method.
+    Tray,
     /// Transport keys: 0 = previous, 1 = play/pause, 2 = next.
     Media,
 }
@@ -1310,23 +1634,39 @@ fn blend_mask(
 
 /// Clock / date / battery text lines for the system area. Runs on the dock
 /// thread, once a second — never from the paint path.
-fn clock_lines(sh: &SharedDock) -> (String, String) {
+/// Clock lines for the system area: (time, date, weekday). Split so the
+/// weekday can be painted in the accent tint instead of sharing one flat
+/// grey with the date — the two lines are the dock's only always-on text, and
+/// a single-colour block reads as a placeholder.
+fn clock_lines(sh: &SharedDock) -> (String, String, String) {
     let now = chrono::Local::now();
     let time = if sh.clock_seconds {
         now.format("%H:%M:%S").to_string()
     } else {
         now.format("%H:%M").to_string()
     };
-    let date = if sh.clock_date {
-        use chrono::Datelike;
-        const WD: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
-        // 0=Monday, which lines up with WD above.
-        let wd = WD[now.weekday().num_days_from_monday() as usize % 7];
-        format!("{}月{}日 周{}", now.month(), now.day(), wd)
-    } else {
-        String::new()
-    };
-    (time, date)
+    if !sh.clock_date {
+        return (time, String::new(), String::new());
+    }
+    use chrono::Datelike;
+    const WD: [&str; 7] = ["一", "二", "三", "四", "五", "六", "日"];
+    // 0=Monday, which lines up with WD above.
+    let wd = WD[now.weekday().num_days_from_monday() as usize % 7];
+    (time, format!("{}月{}日", now.month(), now.day()), format!("周{wd}"))
+}
+
+/// Full date line for the clock tooltip (year and weekday spelled out).
+fn clock_tooltip() -> String {
+    let now = chrono::Local::now();
+    use chrono::Datelike;
+    const WD: [&str; 7] = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"];
+    let wd = WD[now.weekday().num_days_from_monday() as usize % 7];
+    format!(
+        "{}年{}月{}日 {wd}",
+        now.year(),
+        now.month(),
+        now.day()
+    )
 }
 
 /// `Some((percent, on_ac))` only on a machine that reports a battery.
@@ -1335,24 +1675,150 @@ fn battery_now() -> Option<(u8, bool)> {
     available.then_some((percent, ac))
 }
 
+fn tray_ime_label() -> String {
+    extern "system" {
+        fn GetKeyboardLayout(thread: u32) -> isize;
+        fn GetForegroundWindow() -> HWND;
+        fn SendMessageTimeoutW(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
+    }
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmGetDefaultIMEWnd(hwnd: HWND) -> HWND;
+    }
+    const WM_IME_CONTROL: u32 = 0x0283;
+    const IMC_GETOPENSTATUS: usize = 0x0005;
+    // SMTO_ABORTIFHUNG | SMTO_BLOCK: the IME window belongs to whatever app is
+    // in front. A plain `SendMessageW` is a cross-process rendezvous — one
+    // busy foreground process (an installer, a hung game) parked the dock
+    // thread inside this probe, which froze the whole strip, not just the
+    // badge. A 40 ms ceiling with the hung-window bail-out keeps the badge
+    // stale instead.
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const SMTO_BLOCK: u32 = 0x0001;
+
+    // Primary language id 0x04 is Chinese; everything else gets a compact EN.
+    let lang = unsafe { GetKeyboardLayout(0) as u32 & 0xFFFF };
+    if lang & 0xFF != 0x04 {
+        return "EN".to_string();
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    let ime = unsafe { ImmGetDefaultIMEWnd(fg) };
+    if ime == 0 {
+        return "中".to_string();
+    }
+    let mut result: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            ime,
+            WM_IME_CONTROL,
+            IMC_GETOPENSTATUS,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            40,
+            &mut result,
+        )
+    };
+    if ok == 0 {
+        // Timed out or the target window died: `result` was never written, so
+        // report the language default instead of a stale reading.
+        return "中".to_string();
+    }
+    if result != 0 { "中" } else { "英" }.to_string()
+}
+
+/// Refresh the tray readings without putting GDI, IME or network probes in the
+/// paint path. Runs from the same once-a-second tick as the clock, but each
+/// reading keeps its own cache window: the IME label is a cheap registry-free
+/// check, while a WLAN handle open and a Core Audio activation are not.
+fn refresh_tray_status(sh: &mut SharedDock) {
+    let ime = tray_ime_label();
+    if ime != sh.tray_ime {
+        sh.tray_ime = ime;
+        // 11 design px inside the chip's 22×17 box: the character used to be a
+        // bare 13px glyph floating among the icons, which read as oversized.
+        // Inside a bound box the same optical size now sits level with them.
+        sh.tray_ime_mask = text_mask(&sh.tray_ime, dpix(11, sh.scale) * 2);
+        sh.tray_rev += 1;
+    }
+    let now = std::time::Instant::now();
+    // 5 s: a Wi-Fi association/drop is the slowest thing this block shows, and
+    // the probe opens a WLAN handle plus a COM apartment.
+    if sh
+        .net_probe_at
+        .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(5))
+        .unwrap_or(true)
+    {
+        sh.net_probe_at = Some(now);
+        let kind = crate::platform::tray_probe::net_kind();
+        if kind != sh.tray_net {
+            sh.tray_net = kind;
+            sh.tray_rev += 1;
+        }
+    }
+    // 2 s: the level can be moved from the keyboard, the shell mixer or a
+    // headset's own buttons, and none of those reach us as an event.
+    if sh
+        .vol_probe_at
+        .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(2))
+        .unwrap_or(true)
+    {
+        sh.vol_probe_at = Some(now);
+        let vol = crate::platform::tray_probe::volume();
+        // A silent endpoint reports `Some((0, true))`, a machine with no
+        // endpoint at all `None` — different glyphs, so compare the whole tuple.
+        if vol != sh.tray_vol {
+            sh.tray_vol = vol;
+            sh.tray_rev += 1;
+        }
+    }
+}
+
 /// Re-render the clock/date glyph masks and re-probe the battery. Runs on the
-/// dock thread once a second (frame pump) and on every layout change — never
+/// dock thread once a second (frame pump) and on every layout change �� never
 /// from `paint_dock`, which would create two fonts and two DIBs per frame.
+///
+/// Each mask is keyed by the string it was rendered from: at 4 Hz idle the old
+/// version rebuilt three TextOut DIBs every second even though the clock only
+/// changes its minute once in sixty.
 fn refresh_clock_text(sh: &mut SharedDock) {
     if !sh.show_clock {
         return;
     }
-    let (time, date) = clock_lines(sh);
-    // 2x canvas px, matching paint_dock's supersampling factor.
-    sh.clock_mask = text_mask(&time, dpix(15, sh.scale) * 2);
-    sh.date_mask = if sh.clock_date && !date.is_empty() {
-        text_mask(&date, dpix(10, sh.scale) * 2)
-    } else {
-        None
-    };
+    let (time, date, wd) = clock_lines(sh);
+    if sh.clock_key != time {
+        sh.clock_key = time.clone();
+        // 2x canvas px, matching paint_dock's supersampling factor.
+        sh.clock_mask = text_mask(&time, dpix(16, sh.scale) * 2);
+        sh.clock_rev += 1;
+    }
+    let date_key = format!("{date}|{wd}");
+    if sh.date_key != date_key {
+        sh.date_key = date_key;
+        if sh.clock_date && !date.is_empty() {
+            sh.date_mask = text_mask(&date, dpix(11, sh.scale) * 2);
+            sh.date_wd_mask = if wd.is_empty() {
+                None
+            } else {
+                text_mask(&wd, dpix(11, sh.scale) * 2)
+            };
+        } else {
+            sh.date_mask = None;
+            sh.date_wd_mask = None;
+        }
+        sh.clock_rev += 1;
+    }
     let b = battery_now();
     if b != sh.battery {
         sh.battery = b;
+        sh.clock_rev += 1;
     }
     // Weather strings arrive from the refresh task on another thread; glyph
     // rendering stays here so the paint path never touches GDI. A reading
@@ -1363,21 +1829,32 @@ fn refresh_clock_text(sh: &mut SharedDock) {
             .weather
             .as_ref()
             .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(6 * 3600))
-            .cloned();
-        match fresh {
-            Some((temp, cond, _)) => {
-                sh.weather_temp_mask = text_mask(&temp, dpix(15, sh.scale) * 2);
-                sh.weather_cond_mask = text_mask(&cond, dpix(10, sh.scale) * 2);
+            .map(|(temp, cond, _)| (temp.clone(), cond.clone()));
+        if sh.weather_key != fresh {
+            sh.weather_key = fresh.clone();
+            match fresh {
+                Some((temp, cond)) => {
+                    sh.weather_temp_mask = text_mask(&temp, dpix(16, sh.scale) * 2);
+                    sh.weather_cond_mask = text_mask(&cond, dpix(10, sh.scale) * 2);
+                }
+                None => {
+                    sh.weather_temp_mask = None;
+                    sh.weather_cond_mask = None;
+                }
             }
-            None => {
-                sh.weather_temp_mask = None;
-                sh.weather_cond_mask = None;
-            }
+            sh.clock_rev += 1;
         }
     } else {
-        sh.weather_temp_mask = None;
-        sh.weather_cond_mask = None;
+        // Bitwise or on purpose: every stale piece has to be cleared, and `||`
+        // would short-circuit past the rest once one of them is present.
+        let had = sh.weather_key.take().is_some()
+            | sh.weather_temp_mask.take().is_some()
+            | sh.weather_cond_mask.take().is_some();
+        if had {
+            sh.clock_rev += 1;
+        }
     }
+    refresh_tray_status(sh);
 }
 
 /// Re-probe the playing-media title and re-render its glyph mask. `force`
@@ -1440,19 +1917,60 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
     };
     // Canvas is 2x the window (see `paint_dock`'s SS).
     let u = |v: i32| dpix(v, sh.scale) * 2;
-    let right = sx1 * 2 - u(6);
-    let gap = u(3);
+    let right = sx1 * 2 - u(SYS_INSET);
+    let gap = u(4);
 
-    // Battery first, so the text can right-align against whatever is left.
+    // Same hover plate as the tray keys: Windows 11 lights the whole clock cell,
+    // and without it the block looked like static text glued to the bar.
+    if sh
+        .hover_x
+        .map(|x| x >= sx0 && x < sx1)
+        .unwrap_or(false)
+    {
+        let bx = sx0 * 2 + u(4);
+        let bw = (sx1 - sx0) * 2 - u(8);
+        let by = cap_y + u(11);
+        let bh = cap_h - u(22);
+        for py in by..by + bh {
+            for px in bx..bx + bw {
+                if px < 0 || px >= dw || py < 0 || py >= dh {
+                    continue;
+                }
+                if in_round_rect(
+                    px as f32 + 0.5,
+                    py as f32 + 0.5,
+                    bx as f32,
+                    by as f32,
+                    bw as f32,
+                    bh as f32,
+                    u(7) as f32,
+                ) {
+                    let di = (py as usize * dw as usize + px as usize) * 4;
+                    blend_pixel(&mut surface[di..di + 4], 200, 210, 224, 26);
+                }
+            }
+        }
+    }
+
+    // Battery first: it owns the right end of the column, and the column was
+    // measured to leave exactly `BATT_W + BATT_GAP` for it.
     if let Some((percent, ac)) = sh.battery {
-        let bw = u(26);
+        let bw = u(BATT_W);
         let bh = u(13);
         let bx = right - bw;
         let by = cap_y + (cap_h - bh) / 2;
         let border = u(2).max(1);
         let low = percent <= 20 && !ac;
-        let (lr, lg, lb) = if low { (255, 122, 106) } else { (222, 231, 244) };
-        let (fr, fg, fb) = if low { (255, 118, 100) } else { (116, 214, 142) };
+        let (lr, lg, lb) = if low {
+            (255, 122, 106)
+        } else {
+            (222, 231, 244)
+        };
+        let (fr, fg, fb) = if low {
+            (255, 118, 100)
+        } else {
+            (116, 214, 142)
+        };
         for py in by..by + bh {
             for px in bx..bx + bw {
                 if px < 0 || px >= dw || py < 0 || py >= dh {
@@ -1483,7 +2001,13 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
                 if inner {
                     let fill_w = (bw - border * 2) as f32 * (percent.min(100) as f32 / 100.0);
                     if (px - bx - border) as f32 <= fill_w {
-                        blend_pixel(&mut surface[di..di + 4], fr, fg, fb, if low { 240 } else { 215 });
+                        blend_pixel(
+                            &mut surface[di..di + 4],
+                            fr,
+                            fg,
+                            fb,
+                            if low { 240 } else { 215 },
+                        );
                     }
                 } else {
                     blend_pixel(&mut surface[di..di + 4], lr, lg, lb, 210);
@@ -1503,13 +2027,18 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
         }
     }
 
-    // Text column: right-aligned, and stepped left of the battery when there
-    // is one (so the two never overlap at any percent label width).
-    let text_right = if sh.battery.is_some() {
-        right - u(26) - u(8)
-    } else {
-        right
-    };
+    // Text column: left-aligned at the start of the clock column, the way the
+    // Windows 11 clock stacks its two lines. Right-aligning put the shorter
+    // time line's left edge ~30px inside the column, which is what read as a
+    // gap between the volume key and the clock — the space was there all
+    // along, it just sat on the wrong side of the text.
+    let col_x0 = sx0
+        + if sh.show_weather {
+            dpix(WEATHER_W, sh.scale)
+        } else {
+            0
+        };
+    let text_x0 = col_x0 * 2 + u(SYS_INSET);
 
     let block_h = match (&sh.clock_mask, &sh.date_mask) {
         (Some((_, _, th)), Some((_, _, dh2))) => *th + gap + *dh2,
@@ -1522,18 +2051,51 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
     let mut y = cap_y + (cap_h - block_h) / 2;
     if let Some((cov, tw, th)) = &sh.clock_mask {
         blend_mask(
-            surface, dw, dh, cov, *tw, *th, text_right - tw, y, 245, 249, 255, 240,
+            surface,
+            dw,
+            dh,
+            cov,
+            *tw,
+            *th,
+            text_x0,
+            y,
+            245,
+            249,
+            255,
+            240,
         );
         y += th + gap;
     }
     if let Some((cov, tw, th)) = &sh.date_mask {
-        blend_mask(surface, dw, dh, cov, *tw, *th, text_right - tw, y, 196, 208, 226, 220);
+        // The weekday sits right of the date in the accent tint. One flat grey
+        // across the whole line made the block read as a placeholder word, and
+        // splitting it costs one extra 11px mask that is cached with the date.
+        let wd_w = sh.date_wd_mask.as_ref().map(|(_, w, _)| *w).unwrap_or(0);
+        let wd_gap = if wd_w > 0 { gap } else { 0 };
+        let dx = text_x0;
+        blend_mask(surface, dw, dh, cov, *tw, *th, dx, y, 196, 208, 226, 220);
+        if let Some((wcov, ww, wh)) = &sh.date_wd_mask {
+            blend_mask(
+                surface,
+                dw,
+                dh,
+                wcov,
+                *ww,
+                *wh,
+                dx + tw + wd_gap,
+                y,
+                150,
+                206,
+                255,
+                238,
+            );
+        }
     }
 
     // Weather column: temperature big, condition small — the same two-line
     // rhythm as the clock, but left-aligned at the start of the system area so
-    // the two columns can't collide (SYS_W + WEATHER_W is their combined
-    // budget and each label is short enough to stay inside its half).
+    // the two columns can't collide (WEATHER_W plus the measured clock column
+    // is their combined budget, and each label is short enough for its half).
     if sh.show_weather {
         let wx = sx0 * 2 + u(10);
         let wh = match (&sh.weather_temp_mask, &sh.weather_cond_mask) {
@@ -1564,6 +2126,546 @@ fn paint_sys_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, 
 }
 
 /// Flat vertical bar, used for the key "bars" (|◀ ▶| and the pause half of ⏯).
+fn draw_line(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    width: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let steps = (x1 - x0).abs().max((y1 - y0).abs()).max(1);
+    let half = width.max(1) / 2;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let px = x0 + ((x1 - x0) as f32 * t) as i32;
+        let py = y0 + ((y1 - y0) as f32 * t) as i32;
+        for yy in py - half..=py + half {
+            for xx in px - half..=px + half {
+                if xx < 0 || xx >= dw || yy < 0 || yy >= dh {
+                    continue;
+                }
+                let di = (yy as usize * dw as usize + xx as usize) * 4;
+                blend_pixel(&mut surface[di..di + 4], r, g, b, a);
+            }
+        }
+    }
+}
+
+/// Filled annulus sector. Angles are radians with y pointing down, so the
+/// upward fan of a Wi-Fi glyph is -3π/4 … -π/4.
+#[allow(clippy::too_many_arguments)]
+fn fill_arc(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cx: i32,
+    cy: i32,
+    r_in: i32,
+    r_out: i32,
+    a0: f32,
+    a1: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    if r_out <= r_in || r_in < 0 {
+        return;
+    }
+    // One column per canvas px along the outer radius keeps the arc solid at
+    // every DPI instead of dotting it.
+    let steps = (((a1 - a0).abs() * r_out as f32).max(8.0)) as i32;
+    for i in 0..=steps {
+        let t = a0 + (a1 - a0) * (i as f32 / steps as f32);
+        let (s, c) = (t.sin(), t.cos());
+        for rad in r_in..=r_out {
+            let px = cx + (c * rad as f32) as i32;
+            let py = cy + (s * rad as f32) as i32;
+            if px < 0 || px >= dw || py < 0 || py >= dh {
+                continue;
+            }
+            let di = (py as usize * dw as usize + px as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], r, g, b, a);
+        }
+    }
+}
+
+/// Disc of radius `rad` — the Wi-Fi apex dot.
+fn fill_disc(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cx: i32,
+    cy: i32,
+    rad: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) {
+    let rr = rad * rad;
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            if dx * dx + dy * dy > rr {
+                continue;
+            }
+            let px = cx + dx;
+            let py = cy + dy;
+            if px < 0 || px >= dw || py < 0 || py >= dh {
+                continue;
+            }
+            let di = (py as usize * dw as usize + px as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], r, g, b, a);
+        }
+    }
+}
+
+/// Network key glyph. `k` is the canvas size of one design pixel. Wi-Fi gets
+/// the three-arc fan, a wired link the shell's monitor-and-cable mark, and no
+/// link the grey globe with a slash — the same three readings Windows' own tray
+/// uses, so the dock does not need a tooltip to say which one it is.
+fn paint_net_glyph(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cx: i32,
+    cy: i32,
+    k: i32,
+    kind: crate::platform::tray_probe::NetKind,
+) {
+    use crate::platform::tray_probe::NetKind;
+    let live = kind != NetKind::Offline;
+    // One tone for the whole row: the chevron, the chip and the speaker are all
+    // neutral white, and a blue fan next to them read as a second accent colour.
+    let (cr, cg, cb, ca) = if live {
+        (232u8, 240u8, 252u8, 238u8)
+    } else {
+        (144u8, 152u8, 166u8, 210u8)
+    };
+    match kind {
+        NetKind::Wifi => {
+            // Centre sits low so the fan opens upward from a small apex dot.
+            // Radii stop at 10 design px: a 20px box inside the 32px key, the
+            // same optical size as the other two glyphs (the old 12px outer
+            // radius spanned the whole cell and touched its neighbours).
+            let base = cy + k * 5;
+            for (ri, ro) in [(k * 2, k * 4), (k * 5, k * 7), (k * 8, k * 10)] {
+                // -3π/4 … -π/4 with y down is the upward 90° fan.
+                fill_arc(
+                    surface,
+                    dw,
+                    dh,
+                    cx,
+                    base,
+                    ri,
+                    ro,
+                    -2.356,
+                    -0.785,
+                    cr,
+                    cg,
+                    cb,
+                    ca,
+                );
+            }
+            fill_disc(surface, dw, dh, cx, base, (k * 2).max(1), cr, cg, cb, ca);
+        }
+        // A wired link is a machine on a LAN, and that is what the shell draws:
+        // a monitor with a cable. Reusing the globe here made Ethernet look
+        // like "no link at all", which is exactly how the user read it.
+        NetKind::Wired => {
+            // Monitor shell: outer rounded rect minus the inner one = stroke.
+            let mw = k * 17;
+            let mh = k * 11;
+            let mx = cx - mw / 2;
+            let my = cy - k * 8;
+            for py in my..my + mh {
+                for px in mx..mx + mw {
+                    if px < 0 || px >= dw || py < 0 || py >= dh {
+                        continue;
+                    }
+                    let f = (px as f32 + 0.5, py as f32 + 0.5);
+                    if !in_round_rect(f.0, f.1, mx as f32, my as f32, mw as f32, mh as f32, (k * 2) as f32)
+                    {
+                        continue;
+                    }
+                    if in_round_rect(
+                        f.0,
+                        f.1,
+                        (mx + k) as f32,
+                        (my + k) as f32,
+                        (mw - 2 * k) as f32,
+                        (mh - 2 * k) as f32,
+                        k as f32,
+                    ) {
+                        continue;
+                    }
+                    let di = (py as usize * dw as usize + px as usize) * 4;
+                    blend_pixel(&mut surface[di..di + 4], cr, cg, cb, ca);
+                }
+            }
+            // Stem + foot, then the cable falling from the right edge.
+            fill_vbar(surface, dw, dh, cx, my + mh, my + mh + k * 2, k * 2, cr, cg, cb, ca);
+            draw_line(
+                surface, dw, dh,
+                cx - k * 4, my + mh + k * 3,
+                cx + k * 4, my + mh + k * 3,
+                k * 2, cr, cg, cb, ca,
+            );
+            draw_line(
+                surface, dw, dh,
+                cx + mw / 2 - k, my + mh - k * 3,
+                cx + mw / 2 + k, my + mh + k * 4,
+                k, cr, cg, cb, ca,
+            );
+        }
+        // Nothing reachable: the shell's globe-with-slash. The volume key keeps
+        // its own slash, so the tray can show two — a grey globe alone was
+        // indistinguishable from a live Ethernet link.
+        NetKind::Offline => {
+            // Globe: outer ring, equator, and a meridian.
+            let r = k * 8;
+            fill_arc(
+                surface,
+                dw,
+                dh,
+                cx,
+                cy,
+                r - k,
+                r,
+                0.0,
+                std::f32::consts::TAU,
+                cr,
+                cg,
+                cb,
+                ca,
+            );
+            draw_line(surface, dw, dh, cx - r, cy, cx + r, cy, k, cr, cg, cb, ca);
+            draw_line(surface, dw, dh, cx, cy - r, cx, cy + r, k, cr, cg, cb, ca);
+            draw_line(
+                surface,
+                dw,
+                dh,
+                cx - r - k,
+                cy + r + k,
+                cx + r + k,
+                cy - r - k,
+                k + k / 2,
+                cr,
+                cg,
+                cb,
+                ca,
+            );
+        }
+    }
+}
+
+/// Volume key glyph: speaker cone plus a wave count that tracks the level, and
+/// a slash while muted. `None` (no render endpoint) draws the bare speaker.
+fn paint_volume_glyph(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cx: i32,
+    cy: i32,
+    k: i32,
+    vol: Option<(u8, bool)>,
+) {
+    let (pct, muted) = match vol {
+        Some((p, m)) => (p, m),
+        // No endpoint at all: show the speaker, claim nothing about the level.
+        None => (0u8, false),
+    };
+    // Muting keeps the normal tone: the slash already carries the state, and
+    // a grey speaker under a grey slash just read as a smudge. Only "no audio
+    // endpoint at all" greys out, because then the level is genuinely unknown.
+    let (cr, cg, cb, ca) = if vol.is_none() {
+        (150u8, 158u8, 172u8, 215u8)
+    } else {
+        (232u8, 240u8, 252u8, 238u8)
+    };
+    // Cone: apex left, base right, then the cabinet bar behind it.
+    fill_tri(
+        surface,
+        dw,
+        dh,
+        cx - k * 9,
+        cx - k * 3,
+        cy,
+        k * 7,
+        cr,
+        cg,
+        cb,
+        ca,
+    );
+    fill_vbar(
+        surface,
+        dw,
+        dh,
+        cx - k * 10,
+        cy - k * 4,
+        cy + k * 4,
+        k * 3,
+        cr,
+        cg,
+        cb,
+        ca,
+    );
+    if muted {
+        // A slash across the cone merged with it into an arrow, because the
+        // cone already widens along that diagonal. An × where the waves would
+        // be stays legible at 20px and reads as "no output" rather than "muted
+        // arrow".
+        let xx = cx + k * 5;
+        let xr = k * 3;
+        for (ax, ay, bx, by) in [
+            (xx - xr, cy - xr, xx + xr, cy + xr),
+            (xx + xr, cy - xr, xx - xr, cy + xr),
+        ] {
+            draw_line(
+                surface,
+                dw,
+                dh,
+                ax,
+                ay,
+                bx,
+                by,
+                (k * 3 / 2).max(1),
+                218,
+                228,
+                244,
+                225,
+            );
+        }
+        return;
+    }
+    if vol.is_none() {
+        return;
+    }
+    // Three wave arcs; how many are lit is the level.
+    let waves = if pct == 0 {
+        0
+    } else if pct <= 33 {
+        1
+    } else if pct <= 66 {
+        2
+    } else {
+        3
+    };
+    // Origin just inside the cone tip, 2px-thick arcs, 3px of air between them:
+    // at the old radii the first arc hugged the cone and the pair read as "|)".
+    for (idx, (ri, ro)) in [(k * 4, k * 6), (k * 7, k * 9), (k * 10, k * 12)]
+        .into_iter()
+        .enumerate()
+    {
+        if idx as i32 >= waves {
+            break;
+        }
+        fill_arc(
+            surface,
+            dw,
+            dh,
+            cx - k,
+            cy,
+            ri,
+            ro,
+            -1.1,
+            1.1,
+            232,
+            240,
+            252,
+            235,
+        );
+    }
+}
+
+/// Input-method chip: a thin bordered rounded box holding 中 / 英 / EN.
+///
+/// Bare text at icon size floated between the glyphs and read as a stray
+/// character rather than a status key. A bound box gives the state a defined
+/// size, so the eye reads it as one more button in the row instead of a letter
+/// that happens to sit there.
+fn paint_ime_chip(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cx: i32,
+    cy: i32,
+    k: i32,
+    mask: Option<&(Vec<u8>, i32, i32)>,
+) {
+    let bw = k * 22;
+    let bh = k * 17;
+    let bx = cx - bw / 2;
+    let by = cy - bh / 2;
+    let border = k.max(1);
+    for py in by..by + bh {
+        for px in bx..bx + bw {
+            if px < 0 || px >= dw || py < 0 || py >= dh {
+                continue;
+            }
+            let fx = px as f32 + 0.5;
+            let fy = py as f32 + 0.5;
+            if !in_round_rect(
+                fx,
+                fy,
+                bx as f32,
+                by as f32,
+                bw as f32,
+                bh as f32,
+                (k * 4) as f32,
+            ) {
+                continue;
+            }
+            // Only the ring: the inner rect is left transparent so the dock's
+            // gradient shows through and the chip stays as light as the glyphs.
+            if in_round_rect(
+                fx,
+                fy,
+                (bx + border) as f32,
+                (by + border) as f32,
+                (bw - border * 2) as f32,
+                (bh - border * 2) as f32,
+                (k * 3) as f32,
+            ) {
+                continue;
+            }
+            let di = (py as usize * dw as usize + px as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], 216, 224, 234, 135);
+        }
+    }
+    if let Some((cov, tw, th)) = mask {
+        blend_mask(
+            surface,
+            dw,
+            dh,
+            cov,
+            *tw,
+            *th,
+            cx - tw / 2,
+            cy - th / 2,
+            234,
+            242,
+            253,
+            242,
+        );
+    }
+}
+
+/// Tray keys in Windows 11 order: hidden-icon chevron, input method, network,
+/// volume. Uses only pre-rendered masks and flat primitives so a hover frame
+/// never touches GDI.
+fn paint_tray_area(
+    surface: &mut [u8],
+    dw: i32,
+    dh: i32,
+    cap_y: i32,
+    cap_h: i32,
+    sh: &SharedDock,
+) {
+    let Some((t0, t1)) = tray_span(sh) else {
+        return;
+    };
+    let u = |v: i32| dpix(v, sh.scale) * 2;
+    let x0 = t0 * 2;
+    let x1 = t1 * 2;
+    let cell = ((x1 - x0) / TRAY_KEYS).max(1);
+    let cy = cap_y + cap_h / 2;
+    let hx = sh.hover_x.map(|x| x * 2);
+    let k = u(1).max(1);
+
+    for i in 0..TRAY_KEYS {
+        let c0 = x0 + cell * i;
+        let cx = c0 + cell / 2;
+        if hx.map(|x| x >= c0 && x < c0 + cell).unwrap_or(false) {
+            // Windows 11's hover plate: a rounded square inset from the key,
+            // not the full-height bar the app icons use.
+            let bx = c0 + u(3);
+            let bw = cell - u(6);
+            let bh = bw;
+            let by = cy - bh / 2;
+            for py in by..by + bh {
+                for px in bx..bx + bw {
+                    if px < 0 || px >= dw || py < 0 || py >= dh {
+                        continue;
+                    }
+                    if in_round_rect(
+                        px as f32 + 0.5,
+                        py as f32 + 0.5,
+                        bx as f32,
+                        by as f32,
+                        bw as f32,
+                        bh as f32,
+                        u(7) as f32,
+                    ) {
+                        let di = (py as usize * dw as usize + px as usize) * 4;
+                        blend_pixel(&mut surface[di..di + 4], 200, 210, 224, 26);
+                    }
+                }
+            }
+        }
+        match i {
+            0 => {
+                // Chevron: 12 wide, 7 tall, 2px stroke. Windows never draws the
+                // old wide caret — it is the same weight as the status glyphs.
+                let half = u(5);
+                draw_line(
+                    surface,
+                    dw,
+                    dh,
+                    cx - half,
+                    cy + u(2),
+                    cx,
+                    cy - u(3),
+                    u(2),
+                    228,
+                    236,
+                    250,
+                    210,
+                );
+                draw_line(
+                    surface,
+                    dw,
+                    dh,
+                    cx,
+                    cy - u(3),
+                    cx + half,
+                    cy + u(2),
+                    u(2),
+                    228,
+                    236,
+                    250,
+                    210,
+                );
+            }
+            1 => paint_ime_chip(surface, dw, dh, cx, cy, k, sh.tray_ime_mask.as_ref()),
+            2 => paint_net_glyph(surface, dw, dh, cx, cy, k, sh.tray_net),
+            _ => paint_volume_glyph(surface, dw, dh, cx, cy, k, sh.tray_vol),
+        }
+        // A tray app asked for attention and has no icon of its own on the
+        // strip, so the key that opens the notification area carries the dot.
+        if i == 0 && sh.tray_flash.is_some() {
+            let a = if dot_is_lit() { 240u8 } else { 60u8 };
+            draw_dot(
+                surface,
+                dw,
+                dh,
+                cx,
+                cy + u(12),
+                u(2),
+                (72, 220, 130),
+                a,
+            );
+        }
+    }
+}
+
 fn fill_vbar(
     surface: &mut [u8],
     dw: i32,
@@ -1607,7 +2709,11 @@ fn fill_tri(
     let span = (hi - lo).max(1) as f32;
     for px in lo..=hi {
         let t = (px - lo) as f32 / span;
-        let half = if ax < bx { h as f32 * t } else { h as f32 * (1.0 - t) };
+        let half = if ax < bx {
+            h as f32 * t
+        } else {
+            h as f32 * (1.0 - t)
+        };
         for py in (cy - half as i32)..=(cy + half as i32) {
             if px < 0 || px >= dw || py < 0 || py >= dh {
                 continue;
@@ -1621,14 +2727,7 @@ fn fill_tri(
 /// Paint the media transport keys and the title line. Same contract as the
 /// clock: blend pre-rendered masks and fill flat shapes — the paint path runs
 /// at up to 60fps and must not call GDI or probe a window.
-fn paint_media_area(
-    surface: &mut [u8],
-    dw: i32,
-    dh: i32,
-    cap_y: i32,
-    cap_h: i32,
-    sh: &SharedDock,
-) {
+fn paint_media_area(surface: &mut [u8], dw: i32, dh: i32, cap_y: i32, cap_h: i32, sh: &SharedDock) {
     let Some((m0, m1)) = media_span(sh) else {
         return;
     };
@@ -1656,18 +2755,48 @@ fn paint_media_area(
                 let split = ib0 + (ib1 - ib0) * 3 / 5;
                 fill_tri(surface, dw, dh, split, ib0, cy, half, r, g, b, a);
                 fill_vbar(
-                    surface, dw, dh, split + u(3), cy - half, cy + half, bar,
-                    r, g, b, a,
+                    surface,
+                    dw,
+                    dh,
+                    split + u(3),
+                    cy - half,
+                    cy + half,
+                    bar,
+                    r,
+                    g,
+                    b,
+                    a,
                 );
                 fill_vbar(
-                    surface, dw, dh, ib1 - bar, cy - half, cy + half, bar,
-                    r, g, b, a,
+                    surface,
+                    dw,
+                    dh,
+                    ib1 - bar,
+                    cy - half,
+                    cy + half,
+                    bar,
+                    r,
+                    g,
+                    b,
+                    a,
                 );
             }
             // ▶|
             _ => {
                 fill_tri(surface, dw, dh, ib0, ib1 - bar - u(2), cy, half, r, g, b, a);
-                fill_vbar(surface, dw, dh, ib1 - bar, cy - half, cy + half, bar, r, g, b, a);
+                fill_vbar(
+                    surface,
+                    dw,
+                    dh,
+                    ib1 - bar,
+                    cy - half,
+                    cy + half,
+                    bar,
+                    r,
+                    g,
+                    b,
+                    a,
+                );
             }
         }
     }
@@ -1679,8 +2808,18 @@ fn paint_media_area(
     if let Some((cov, tw, th)) = &sh.media_mask {
         let ty = cap_y + cap_h * 62 / 100;
         blend_mask(
-            surface, dw, dh, cov, *tw, *th, x0 + u(5), ty.min(cap_y + cap_h - th - u(2)),
-            196, 208, 226, 225,
+            surface,
+            dw,
+            dh,
+            cov,
+            *tw,
+            *th,
+            x0 + u(5),
+            ty.min(cap_y + cap_h - th - u(2)),
+            196,
+            208,
+            226,
+            225,
         );
     }
 
@@ -1694,26 +2833,113 @@ fn paint_media_area(
     }
 }
 
-fn paint_dock(shared: &SharedDock) {
-    // 2x supersampling: draw at double size into a BGRA canvas, box-filter
-    // down to a 1x DIB, and hand that DIB to UpdateLayeredWindow — its psize
-    // and the selected bitmap must agree, otherwise it composites only the
-    // bitmap's top-left crop (which rendered the whole dock transparent).
-    const SS: i32 = 2;
-    let ss = SS as f32;
-    let (w0, h0) = (shared.width, shared.height);
-    let (w, h) = (w0 * SS, h0 * SS);
-    if w <= 0 || h <= 0 {
-        return;
-    }
-    let screen_dc = unsafe { GetDC(0) };
-    let mem = unsafe { CreateCompatibleDC(screen_dc) };
-    if mem.is_null() {
+/// Scratch GDI surface for the dock strip, kept for the life of the dock
+/// thread. Every hover frame used to create (and delete) a mem DC plus two
+/// DIBSections — a 2x canvas around 1.5 MB at 1080p — 60 times a second. The
+/// dimensions only change on a DPI/monitor switch, so the handles are reused
+/// and just the pixels are cleared per frame.
+#[derive(Default)]
+struct PaintSurface {
+    w: i32,
+    h: i32,
+    w0: i32,
+    h0: i32,
+    dc: isize,
+    old_bmp: isize,
+    bmp: isize,
+    bits: usize,
+    bmp1: isize,
+    bits1: usize,
+}
+
+impl PaintSurface {
+    fn release(&mut self) {
         unsafe {
-            ReleaseDC(0, screen_dc);
+            if self.dc != 0 {
+                let dc = self.dc as *mut std::ffi::c_void;
+                if self.old_bmp != 0 {
+                    let _ = SelectObject(dc, self.old_bmp);
+                }
+                if self.bmp != 0 {
+                    let _ = DeleteObject(self.bmp);
+                }
+                if self.bmp1 != 0 {
+                    let _ = DeleteObject(self.bmp1);
+                }
+                let _ = DeleteDC(dc);
+            }
         }
-        return;
+        // Reset fields in place: assigning `*self = Self::default()` would
+        // drop the old value and recurse through `Drop` until the stack
+        // overflows on the first frame.
+        self.w = 0;
+        self.h = 0;
+        self.w0 = 0;
+        self.h0 = 0;
+        self.dc = 0;
+        self.old_bmp = 0;
+        self.bmp = 0;
+        self.bits = 0;
+        self.bmp1 = 0;
+        self.bits1 = 0;
     }
+
+    fn ensure(&mut self, w: i32, h: i32, w0: i32, h0: i32) -> bool {
+        if self.dc != 0 && (self.w, self.h, self.w0, self.h0) == (w, h, w0, h0) {
+            return true;
+        }
+        self.release();
+        let screen = unsafe { GetDC(0) };
+        if screen.is_null() {
+            return false;
+        }
+        let dc = unsafe { CreateCompatibleDC(screen) };
+        if dc.is_null() {
+            unsafe {
+                ReleaseDC(0, screen);
+            }
+            return false;
+        }
+        let Some((bmp, bits)) = create_dib(dc, w, h) else {
+            unsafe {
+                let _ = DeleteDC(dc);
+                ReleaseDC(0, screen);
+            }
+            return false;
+        };
+        let Some((bmp1, bits1)) = create_dib(dc, w0, h0) else {
+            unsafe {
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(dc);
+                ReleaseDC(0, screen);
+            }
+            return false;
+        };
+        let old_bmp = unsafe { SelectObject(dc, bmp) };
+        unsafe {
+            ReleaseDC(0, screen);
+        }
+        self.w = w;
+        self.h = h;
+        self.w0 = w0;
+        self.h0 = h0;
+        self.dc = dc as isize;
+        self.old_bmp = old_bmp;
+        self.bmp = bmp;
+        self.bits = bits;
+        self.bmp1 = bmp1;
+        self.bits1 = bits1;
+        true
+    }
+}
+
+impl Drop for PaintSurface {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn create_dib(dc: *mut std::ffi::c_void, w: i32, h: i32) -> Option<(isize, usize)> {
     let bmi = Bmi {
         bmi_header: BmiHeader {
             bi_size: std::mem::size_of::<BmiHeader>() as u32,
@@ -1731,15 +2957,112 @@ fn paint_dock(shared: &SharedDock) {
         bmi_colors: [0],
     };
     let mut bits: *mut u8 = std::ptr::null_mut();
-    let bmp = unsafe { CreateDIBSection(mem, &bmi, 0, &mut bits, 0, 0) };
+    let bmp = unsafe { CreateDIBSection(dc, &bmi, 0, &mut bits, 0, 0) };
     if bmp == 0 || bits.is_null() {
-        unsafe {
-            let _ = DeleteDC(mem);
-            ReleaseDC(0, screen_dc);
+        if bmp != 0 {
+            unsafe {
+                let _ = DeleteObject(bmp);
+            }
         }
+        return None;
+    }
+    Some((bmp, bits as usize))
+}
+
+/// Fingerprint of every input `paint_dock` reads that can change between
+/// frames. Two equal stamps mean the composited image would be pixel-identical
+/// — the only reason an idle strip can skip the 2x rasterizer instead of
+/// running it at 4 Hz forever. The `*_rev` counters stand in for the mask
+/// buffers, whose pointer identity is not stable across reallocation.
+fn visual_stamp(sh: &SharedDock) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sh.hover_x.hash(&mut h);
+    // Quantized so float noise in the easing stops counting as a change.
+    ((sh.swell_x * 4.0) as i32).hash(&mut h);
+    ((sh.swell_amp * 200.0) as i32).hash(&mut h);
+    sh.slide.hash(&mut h);
+    sh.fg_hwnd.hash(&mut h);
+    sh.items.len().hash(&mut h);
+    sh.running.len().hash(&mut h);
+    sh.width.hash(&mut h);
+    sh.height.hash(&mut h);
+    sh.radius.hash(&mut h);
+    sh.tray_rev.hash(&mut h);
+    sh.clock_rev.hash(&mut h);
+    sh.media_label.hash(&mut h);
+    sh.battery.hash(&mut h);
+    sh.occluded.hash(&mut h);
+    (sh.running.iter().any(|r| r.flash_until.is_some())
+        || sh.pinned_flash.iter().any(|f| f.is_some())
+        || sh.tray_flash.is_some())
+    .hash(&mut h);
+    h.finish()
+}
+
+/// Square-wave blink phase for the attention dot (~1.7 Hz, matching the
+/// interval the dot is dimmed on rather than hidden — a dot that vanishes
+/// reads as a rendering glitch).
+fn dot_is_lit() -> bool {
+    extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    unsafe { GetTickCount() % 580 < 290 }
+}
+
+/// The small status disc under an icon. Both rows draw through here so a
+/// notification cannot look different depending on which half of the strip it
+/// lands on.
+fn draw_dot(
+    surface: &mut [u8],
+    w: i32,
+    h: i32,
+    cx: i32,
+    cy: i32,
+    rr: i32,
+    rgb: (u8, u8, u8),
+    a: u8,
+) {
+    for ddx in -rr..=rr {
+        for ddy in -rr..=rr {
+            if ddx * ddx + ddy * ddy > rr * rr {
+                continue;
+            }
+            let px = cx + ddx;
+            let py = cy + ddy;
+            if px < 0 || px >= w || py < 0 || py >= h {
+                continue;
+            }
+            let di = (py as usize * w as usize + px as usize) * 4;
+            blend_pixel(&mut surface[di..di + 4], rgb.0, rgb.1, rgb.2, a);
+        }
+    }
+}
+
+fn paint_dock(shared: &mut SharedDock) {
+    // 2x supersampling: draw at double size into a BGRA canvas, box-filter
+    // down to a 1x DIB, and hand that DIB to UpdateLayeredWindow — its psize
+    // and the selected bitmap must agree, otherwise it composites only the
+    // bitmap's top-left crop (which rendered the whole dock transparent).
+    const SS: i32 = 2;
+    let ss = SS as f32;
+    let (w0, h0) = (shared.width, shared.height);
+    let (w, h) = (w0 * SS, h0 * SS);
+    if w <= 0 || h <= 0 {
         return;
     }
-    let old_bmp = unsafe { SelectObject(mem, bmp) };
+    if !shared.paint.ensure(w, h, w0, h0) {
+        return;
+    }
+    let mem = shared.paint.dc as *mut std::ffi::c_void;
+    let bmp = shared.paint.bmp;
+    let bmp1 = shared.paint.bmp1;
+    let bits = shared.paint.bits as *mut u8;
+    let bits1 = shared.paint.bits1 as *mut u8;
+    let screen_dc = unsafe { GetDC(0) };
+    if screen_dc.is_null() {
+        return;
+    }
     let surface = unsafe { std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize) };
     surface.fill(0);
 
@@ -1753,31 +3076,43 @@ fn paint_dock(shared: &SharedDock) {
     let cap_h = u(CAP_H);
     let cap_y = h - cap_h - u(CAP_MARGIN);
 
-    // Capsule.
+    // Capsule. Each row only needs its two rounded-corner insets, not a
+    // per-pixel `in_round_rect` test: the fill is a flat colour per row, so the
+    // row span is the whole shape. The old loop ran a sqrt per pixel over the
+    // 2x surface (~400k of them on a 1920-wide strip) on every hover frame.
     let cap_x = u(4);
     let cap_w = w - cap_x * 2;
+    let radius = shared.radius as f32 * ss;
     for py in cap_y..cap_y + cap_h {
-        for px in cap_x..cap_x + cap_w {
-            if in_round_rect(
-                px as f32 + 0.5,
-                py as f32 + 0.5,
-                cap_x as f32,
-                cap_y as f32,
-                cap_w as f32,
-                cap_h as f32,
-                shared.radius as f32 * ss,
-            ) {
-                let di = (py as usize * w as usize + px as usize) * 4;
-                let t = (py - cap_y) as f32 / cap_h as f32;
-                let base = 26.0 + 14.0 * t;
-                blend_pixel(
-                    &mut surface[di..di + 4],
-                    base as u8,
-                    (base + 8.0) as u8,
-                    (base + 22.0) as u8,
-                    205,
-                );
-            }
+        let ycen = py as f32 + 0.5;
+        let dy = (ycen - cap_y as f32).min((cap_y + cap_h) as f32 - ycen);
+        let (mut lo, mut hi) = (cap_x, cap_x + cap_w);
+        if dy < radius {
+            let s = (radius * radius - (radius - dy) * (radius - dy))
+                .max(0.0)
+                .sqrt();
+            lo = ((cap_x as f32 + radius) - s - 0.5).ceil() as i32;
+            hi = ((cap_x + cap_w) as f32 - radius + s - 0.5).floor() as i32 + 1;
+            lo = lo.max(cap_x);
+            hi = hi.min(cap_x + cap_w);
+        }
+        let t = (py - cap_y) as f32 / cap_h as f32;
+        let base = 26.0 + 14.0 * t;
+        let row = py as usize * w as usize;
+        for px in lo..hi {
+            let di = (row + px as usize) * 4;
+            // Keep the ramp near-neutral. It used to run +8 green / +22 blue
+            // per row, and a screen measured the body at RGB(33,41,55) — that
+            // +22 was the "why is the dock blue" the user kept seeing. Graphite
+            // with a couple of steps of cool, so a warm wallpaper still doesn't
+            // make it look brown.
+            blend_pixel(
+                &mut surface[di..di + 4],
+                base as u8,
+                (base + 3.0) as u8,
+                (base + 8.0) as u8,
+                205,
+            );
         }
     }
 
@@ -1806,32 +3141,35 @@ fn paint_dock(shared: &SharedDock) {
                     br,
                 ) {
                     let di = (py as usize * w as usize + px as usize) * 4;
-                    blend_pixel(&mut surface[di..di + 4], 90, 110, 150, 90);
+                    blend_pixel(&mut surface[di..di + 4], 94, 110, 130, 90);
                 }
             }
         }
-        let sq = u(9);
-        let gap = u(3);
-        let r = u(3);
-        for (ox, oy) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)] {
-            let cx2 = scx + ox * (sq / 2 + gap);
-            let cy2 = scy + oy * (sq / 2 + gap);
-            for py in cy2 - sq / 2..cy2 + sq / 2 {
-                for px in cx2 - sq / 2..cx2 + sq / 2 {
-                    if px < 0 || px >= w || py < 0 || py >= h {
-                        continue;
-                    }
-                    if in_round_rect(
-                        px as f32 + 0.5,
-                        py as f32 + 0.5,
-                        (cx2 - sq / 2) as f32,
-                        (cy2 - sq / 2) as f32,
-                        sq as f32,
-                        sq as f32,
-                        r as f32,
-                    ) {
-                        let di = (py as usize * w as usize + px as usize) * 4;
-                        blend_pixel(&mut surface[di..di + 4], 235, 242, 255, 230);
+        // 3×3 rounded squares — the launchpad mark, not the old 2×2 grid.
+        let sq = u(6);
+        let gap = u(2);
+        let r = u(2);
+        for gy in -1i32..=1 {
+            for gx in -1i32..=1 {
+                let cx2 = scx + gx * (sq + gap);
+                let cy2 = scy + gy * (sq + gap);
+                for py in cy2 - sq / 2..cy2 + sq / 2 {
+                    for px in cx2 - sq / 2..cx2 + sq / 2 {
+                        if px < 0 || px >= w || py < 0 || py >= h {
+                            continue;
+                        }
+                        if in_round_rect(
+                            px as f32 + 0.5,
+                            py as f32 + 0.5,
+                            (cx2 - sq / 2) as f32,
+                            (cy2 - sq / 2) as f32,
+                            sq as f32,
+                            sq as f32,
+                            r as f32,
+                        ) {
+                            let di = (py as usize * w as usize + px as usize) * 4;
+                            blend_pixel(&mut surface[di..di + 4], 235, 242, 255, 230);
+                        }
                     }
                 }
             }
@@ -1864,6 +3202,18 @@ fn paint_dock(shared: &SharedDock) {
             cx,
             base_y,
         );
+        // A tray-only app blinks on the icon it was pinned from.
+        if shared
+            .pinned_flash
+            .get(idx)
+            .copied()
+            .flatten()
+            .map(|until| until > std::time::Instant::now())
+            .unwrap_or(false)
+        {
+            let a = if dot_is_lit() { 240u8 } else { 60u8 };
+            draw_dot(&mut surface[..], w, h, cx, base_y + u(5), u(3), (72, 220, 130), a);
+        }
     }
 
     // Separator.
@@ -1880,7 +3230,8 @@ fn paint_dock(shared: &SharedDock) {
         }
     }
 
-    // Running icons; a dot below marks only the foreground window.
+    // Running icons. A dot below marks the foreground window, or blinks green
+    // while that app is asking for attention.
     let hover_run = shared.run_hover;
     let rip = run_icon_px(shared) * SS;
     for (i, r) in shared.running.iter().enumerate() {
@@ -1888,32 +3239,6 @@ fn paint_dock(shared: &SharedDock) {
         let hover = hover_run == Some(i);
         let scale = 1.0 + 0.12 * swell_a * if hover { 1.0 } else { 0.0 };
         let src = (r.icon.len() as i32 / 4).isqrt() as i32;
-        // Flash backdrop: 2 Hz square-wave glow behind the icon while the
-        // title-change flash is active.
-        if let Some(until) = r.flash_until {
-            if until > std::time::Instant::now() {
-                extern "system" {
-                    fn GetTickCount() -> u32;
-                }
-                let phase = unsafe { GetTickCount() } / 300;
-                let a = if phase % 2 == 0 { 150u32 } else { 40u32 };
-                let rad = rip / 2 + u(4);
-                for ddx in -rad..=rad {
-                    for ddy in -rad..=rad {
-                        if ddx * ddx + ddy * ddy > rad * rad {
-                            continue;
-                        }
-                        let px2 = cx + ddx;
-                        let py2 = base_y - u(2) + (rip / 2) + ddy;
-                        if px2 < 0 || px2 >= w || py2 < 0 || py2 >= h {
-                            continue;
-                        }
-                        let di = (py2 as usize * w as usize + px2 as usize) * 4;
-                        blend_pixel(&mut surface[di..di + 4], 120, 170, 255, a as u8);
-                    }
-                }
-            }
-        }
         blend_icon_scaled(
             &mut surface[..],
             w,
@@ -1924,22 +3249,22 @@ fn paint_dock(shared: &SharedDock) {
             cx,
             base_y - u(2),
         );
-        if r.hwnd == shared.fg_hwnd {
-            let dy = base_y + u(5);
-            let rr = u(3);
-            for ddx in -rr..=rr {
-                for ddy in -rr..=rr {
-                    if ddx * ddx + ddy * ddy <= rr * rr {
-                        let px2 = cx + ddx;
-                        let py2 = dy + ddy;
-                        if px2 < 0 || px2 >= w || py2 < 0 || py2 >= h {
-                            continue;
-                        }
-                        let di = (py2 as usize * w as usize + px2 as usize) * 4;
-                        blend_pixel(&mut surface[di..di + 4], 235, 242, 255, 235);
-                    }
-                }
-            }
+        // Attention dot: the same dot that marks the foreground window, turned
+        // green and blinking while the app asks for attention. The old version
+        // painted a blue glow behind the whole icon, which read as a broken
+        // selection ring rather than a notification.
+        let attention = r
+            .flash_until
+            .map(|until| until > std::time::Instant::now())
+            .unwrap_or(false);
+        if attention || r.hwnd == shared.fg_hwnd {
+            let (rgb, a) = if attention {
+                let a = if dot_is_lit() { 240u8 } else { 60u8 };
+                ((72u8, 220u8, 130u8), a)
+            } else {
+                ((235u8, 242u8, 255u8), 235u8)
+            };
+            draw_dot(&mut surface[..], w, h, cx, base_y + u(5), u(3), rgb, a);
         }
     }
 
@@ -1947,37 +3272,11 @@ fn paint_dock(shared: &SharedDock) {
     // blended into the capsule before the downscale so their antialiasing
     // survives the 2x -> 1x box filter.
     paint_media_area(surface, w, h, cap_y, cap_h, shared);
+    paint_tray_area(surface, w, h, cap_y, cap_h, shared);
     paint_sys_area(surface, w, h, cap_y, cap_h, shared);
 
     // Box-filter 2x -> 1x, select the 1x DIB, then composite. psize equals
     // this DIB's size, which is what UpdateLayeredWindow requires.
-    let bmi1 = Bmi {
-        bmi_header: BmiHeader {
-            bi_size: std::mem::size_of::<BmiHeader>() as u32,
-            bi_width: w0,
-            bi_height: -h0,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: 0,
-            bi_size_image: (w0 * h0 * 4) as u32,
-            bi_x_pels_per_meter: 0,
-            bi_y_pels_per_meter: 0,
-            bi_clr_used: 0,
-            bi_clr_important: 0,
-        },
-        bmi_colors: [0],
-    };
-    let mut bits1: *mut u8 = std::ptr::null_mut();
-    let bmp1 = unsafe { CreateDIBSection(mem, &bmi1, 0, &mut bits1, 0, 0) };
-    if bmp1 == 0 || bits1.is_null() {
-        unsafe {
-            let _ = SelectObject(mem, old_bmp);
-            let _ = DeleteObject(bmp);
-            let _ = DeleteDC(mem);
-            ReleaseDC(0, screen_dc);
-        }
-        return;
-    }
     let row2 = w as usize * 4;
     let out = unsafe { std::slice::from_raw_parts_mut(bits1, (w0 * h0 * 4) as usize) };
     let surface = unsafe { std::slice::from_raw_parts(surface.as_ptr(), (w * h * 4) as usize) };
@@ -2019,10 +3318,9 @@ fn paint_dock(shared: &SharedDock) {
         )
     };
     unsafe {
-        let _ = SelectObject(mem, old_bmp);
-        let _ = DeleteObject(bmp);
-        let _ = DeleteObject(bmp1);
-        let _ = DeleteDC(mem);
+        // Leave the scratch canvas selected for the next frame (UpdateLayered
+        // Window has already copied from the 1x DIB by now).
+        let _ = SelectObject(mem, bmp);
         ReleaseDC(0, screen_dc);
     }
     static FIRST_PAINT: AtomicBool = AtomicBool::new(false);
@@ -2039,12 +3337,7 @@ fn paint_dock(shared: &SharedDock) {
 // Window proc (dock)
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn dock_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> isize {
+unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     {
         static MSG_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = MSG_N.fetch_add(1, Ordering::Relaxed);
@@ -2184,6 +3477,7 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_LBUTTONUP => {
             let x = (lp & 0xFFFF) as u16 as i16 as i32;
+            crate::blog(&format!("dock: lbtn up x={x} hit={:?}", hit_test_sh(x)));
             unsafe {
                 ReleaseCapture();
             }
@@ -2196,12 +3490,11 @@ unsafe extern "system" fn dock_wnd_proc(
                             if unsafe { GetWindowRect(sh.hwnd, &mut wr) } != 0 {
                                 // The display the dock landed on becomes its anchor;
                                 // that display's work area drives the snap thresholds.
-                                let mut anchor =
-                                    crate::platform::monitors::from_point(
-                                        (wr.left + wr.right) / 2,
-                                        (wr.top + wr.bottom) / 2,
-                                    )
-                                    .unwrap_or_else(crate::platform::monitors::primary);
+                                let mut anchor = crate::platform::monitors::from_point(
+                                    (wr.left + wr.right) / 2,
+                                    (wr.top + wr.bottom) / 2,
+                                )
+                                .unwrap_or_else(crate::platform::monitors::primary);
                                 // -1 = "follow where the user dropped it". A
                                 // pinned display (settings picker) wins, so the
                                 // dock snaps back to its own screen.
@@ -2230,9 +3523,8 @@ unsafe extern "system" fn dock_wnd_proc(
                                     new_align = "right";
                                 } else {
                                     new_align = "custom";
-                                    custom_x = wr
-                                        .left
-                                        .clamp(wa.left, (wa.right - sh.width).max(wa.left));
+                                    custom_x =
+                                        wr.left.clamp(wa.left, (wa.right - sh.width).max(wa.left));
                                 }
                                 if let Err(e) =
                                     crate::dock::save_align_x(&new_align, custom_x, sh.monitor)
@@ -2271,13 +3563,53 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                     }
                     if let Some((Segment::Start, _)) = hit_test(sh, x) {
+                        dock_preview_hide();
+                        sh.preview_run = None;
+                        sh.preview_pin = None;
+                        sh.hover_dwell = None;
                         crate::platform::toggle_start_menu();
                         return 0;
                     }
                     if let Some((Segment::System, _)) = hit_test(sh, x) {
-                        // Same target as the shell's own clock: the date/time
-                        // page in Settings.
-                        shell_open("ms-settings:datetime");
+                        // Match the shell clock: notifications / calendar, not
+                        // the Settings date page.
+                        send_win_key(0x4E);
+                        return 0;
+                    }
+                    if let Some((Segment::Tray, i)) = hit_test(sh, x) {
+                        // Same order the block paints: chevron, input method,
+                        // network, volume.
+                        match i {
+                            0 => {
+                                // Opening the area is reading it.
+                                sh.tray_flash = None;
+                                // Our own panel, not the shell's light-acrylic
+                                // popup in the corner of the screen. Reading the
+                                // hidden list costs one trip through the shell
+                                // flyout, so only take it when the cache is old.
+                                let (ax, ay) = tray_key_anchor(sh, 0);
+                                crate::tray_watch::refresh_if_stale(std::time::Duration::from_secs(120));
+                                crate::platform::open_flyout("tray", ax, ay);
+                            }
+                            1 => send_win_key(0x20),
+                            2 => {
+                                // Our own panel, not the shell's. `ms-availablenetworks:`
+                                // only ever listed Wi-Fi access points — on a cabled box
+                                // the click looked broken because the flyout showed a
+                                // Wi-Fi page while the glyph said "cabled" — and it
+                                // dropped a Windows flyout in the middle of our glass.
+                                let (ax, ay) = tray_key_anchor(sh, 2);
+                                crate::platform::open_flyout("net", ax, ay);
+                            }
+                            _ => {
+                                // The mixer, not a mute toggle: a click on the
+                                // speaker asks "what is making noise", and the
+                                // panel has the master mute inside it. Same
+                                // entry point as EarTrumpet's tray click.
+                                let (ax, ay) = tray_key_anchor(sh, 3);
+                                crate::platform::open_flyout("mixer", ax, ay);
+                            }
+                        }
                         return 0;
                     }
                     if let Some((Segment::Media, i)) = hit_test(sh, x) {
@@ -2293,19 +3625,27 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                     if let Some((Segment::Pinned, i)) = hit_test(sh, x) {
                         if let Some(item) = sh.items.get(i) {
-                            let verb = wide("open");
-                            let file = wide(&item.path);
-                            ShellExecuteW(
-                                0,
-                                verb.as_ptr(),
-                                file.as_ptr(),
-                                std::ptr::null(),
-                                std::ptr::null(),
-                                1,
-                            );
+                            // The launchpad is topmost; leaving it open would
+                            // cover the app that was just launched.
+                            crate::platform::hide_start_menu();
+                            dock_preview_hide();
+                            sh.preview_run = None;
+                            sh.preview_pin = None;
+                            sh.hover_dwell = None;
+                            crate::blog(&format!("dock: click pinned {i} -> {}", item.path));
+                            shell_open(&item.path);
                         }
                     } else if let Some((Segment::Running, i)) = hit_test(sh, x) {
                         if let Some(r) = sh.running.get(i) {
+                            crate::platform::hide_start_menu();
+                            dock_preview_hide();
+                            sh.preview_run = None;
+                            sh.preview_pin = None;
+                            sh.hover_dwell = None;
+                            crate::blog(&format!(
+                                "dock: click running {i} hwnd={} last={:?}",
+                                r.hwnd, sh.last_clicked
+                            ));
                             if sh.last_clicked == Some(r.hwnd) {
                                 extern "system" {
                                     fn ShowWindowAsync(hwnd: HWND, cmd: i32) -> i32;
@@ -2314,9 +3654,15 @@ unsafe extern "system" fn dock_wnd_proc(
                                 unsafe {
                                     ShowWindowAsync(r.hwnd, SW_MINIMIZE);
                                 }
+                                crate::blog("dock: running click -> minimize");
                                 sh.last_clicked = None;
                             } else {
-                                let _ = crate::dock::focus_window(r.hwnd);
+                                match crate::dock::focus_window(r.hwnd) {
+                                    Ok(()) => crate::blog("dock: running click -> focus ok"),
+                                    Err(e) => {
+                                        crate::blog(&format!("dock: running focus failed: {e}"))
+                                    }
+                                }
                                 sh.last_clicked = Some(r.hwnd);
                             }
                         }
@@ -2327,15 +3673,57 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         WM_RBUTTONUP => {
             let x = (lp & 0xFFFF) as u16 as i16 as i32;
-            if !MENU_OPEN.swap(true, Ordering::SeqCst) {
-                show_context_menu(hwnd, x, (lp >> 16) as u16 as i16 as i32);
-                MENU_OPEN.store(false, Ordering::SeqCst);
+            show_context_menu(hwnd, x, (lp >> 16) as u16 as i16 as i32);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // Wheel over the volume key nudges the level. Windows only routes
+            // this to an unfocused window when "scroll inactive windows" is on,
+            // so treat it as a bonus on top of the click action, never as the
+            // only way to change the volume. lParam is in screen coordinates.
+            let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let mut pt = Point {
+                x: (lp & 0xFFFF) as u16 as i16 as i32,
+                y: ((lp >> 16) & 0xFFFF) as u16 as i16 as i32,
+            };
+            let on_volume = {
+                let mut hit = false;
+                if let Ok(g) = SHARED.lock() {
+                    if let Some(sh) = g.as_ref() {
+                        if sh.hwnd != 0 && ScreenToClient(sh.hwnd, &mut pt) != 0 {
+                            // Volume is the last key in the block.
+                            hit = matches!(hit_test(sh, pt.x), Some((Segment::Tray, 3)));
+                        }
+                    }
+                }
+                hit
+            };
+            if on_volume {
+                // 2 points per notch matches the shell's own 2% step.
+                crate::platform::tray_probe::nudge_volume(if delta > 0 { 2 } else { -2 });
+                let fresh = crate::platform::tray_probe::volume();
+                if let Ok(mut g) = SHARED.lock() {
+                    if let Some(sh) = g.as_mut() {
+                        if fresh != sh.tray_vol {
+                            sh.tray_vol = fresh;
+                            sh.tray_rev += 1;
+                        }
+                        sh.vol_probe_at = None;
+                    }
+                }
             }
             0
         }
         WM_NCHITTEST => HTCLIENT,
         WM_APP_RELOAD => {
-            dock_reload_config();
+            // Flag only: several posts (a slider drag fires one per tick) used
+            // to run a full reload each inside the message drain. The frame
+            // loop consumes the flag once, after the queue is empty.
+            RELOAD_DIRTY.store(true, Ordering::SeqCst);
+            0
+        }
+        WM_APP_MENU => {
+            handle_menu_command(wp as u32);
             0
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -2346,12 +3734,54 @@ unsafe extern "system" fn dock_wnd_proc(
             dock_refresh_from_config();
             0
         }
+        WM_DROPFILES => {
+            // A file dropped on the capsule pins it. Explorer's drag hands the
+            // HDROP to any WS_EX_ACCEPTFILES window, so no OLE drop target of
+            // our own is needed.
+            let files = take_dropped_files(wp as isize);
+            if !files.is_empty() {
+                crate::blog(&format!("dock: drop n={}", files.len()));
+                if crate::dock::add_items(&files).is_ok() {
+                    dock_reload_config();
+                }
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+/// File list of an HDROP as absolute paths, then release the handle (OLE owns
+/// nothing once we've been handed it). `idx == !0` asks for the count.
+fn take_dropped_files(hdrop: isize) -> Vec<String> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragQueryFileW(h: isize, idx: u32, buf: *mut u16, max: u32) -> u32;
+        fn DragFinish(h: isize);
+    }
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+    let mut out = Vec::new();
+    for i in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) } as usize;
+        if len == 0 {
+            continue;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let got = unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), (len + 1) as u32) } as usize;
+        if got == 0 || got > len {
+            continue;
+        }
+        buf.truncate(got);
+        out.push(String::from_utf16_lossy(&buf));
+    }
+    unsafe {
+        let _ = DragFinish(hdrop);
+    }
+    out
 }
 
 extern "system" {
@@ -2377,34 +3807,13 @@ extern "system" {
     fn PostQuitMessage(code: i32);
     fn PostMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BOOL;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
-    fn SetWindowPos(
-        hwnd: HWND,
-        after: HWND,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        flags: u32,
-    ) -> BOOL;
+    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> BOOL;
     fn LoadCursorW(instance: isize, name: u16) -> isize;
     fn GetCursorPos(pt: *mut Point) -> BOOL;
     fn GetLastError() -> u32;
     fn ScreenToClient(hwnd: HWND, pt: *mut Point) -> BOOL;
     fn SetCapture(hwnd: HWND) -> HWND;
     fn ReleaseCapture() -> BOOL;
-    fn SetForegroundWindow(hwnd: HWND) -> BOOL;
-    fn CreatePopupMenu() -> isize;
-    fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> BOOL;
-    fn TrackPopupMenu(
-        menu: isize,
-        flags: u32,
-        x: i32,
-        y: i32,
-        reserved: i32,
-        hwnd: HWND,
-        rect: *const std::ffi::c_void,
-    ) -> BOOL;
-    fn DestroyMenu(menu: isize) -> BOOL;
 
     fn ShellExecuteW(
         hwnd: HWND,
@@ -2418,18 +3827,33 @@ extern "system" {
 
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// Context menus (right-click) — native TrackPopupMenu.
+// Context menus (right-click) — drawn by the flyout glass, like the panels.
+// `TrackPopupMenu` dropped an OS-grey rectangle onto a desktop we paint
+// ourselves, and its modal loop ran on the dock's only thread: a menu orphaned
+// by a fullscreen game used to freeze the bar.
 // ---------------------------------------------------------------------------
 
-fn menu_append(menu: isize, flags: u32, id: u32, text: &str) {
-    let t = wide(text);
-    unsafe {
-        AppendMenuW(menu, flags, id as usize, t.as_ptr());
-    }
+/// A destructive row, judged by command rather than by wording so the labels
+/// can be rephrased without the red following them.
+fn menu_is_danger(id: u32) -> bool {
+    matches!(id, MENU_RUN_KILL | MENU_RUN_BLOCK | MENU_SHUTDOWN)
 }
 
+fn menu_append(items: &mut Vec<crate::platform::MenuEntry>, flags: u32, id: u32, text: &str) {
+    items.push(crate::platform::MenuEntry {
+        id,
+        label: text.to_string(),
+        checked: flags & MF_CHECKED != 0,
+        danger: menu_is_danger(id),
+    });
+}
+
+const MF_STRING: u32 = 0x0;
+const MF_SEPARATOR: u32 = 0x800;
+const MF_CHECKED: u32 = 0x0010;
+
 /// Show the context menu for a right-click at client (x, y).
-fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
+fn show_context_menu(_hwnd: HWND, x: i32, _y: i32) {
     let (hit, secs_on, date_on, weather_on, media_on, auto_hide_on) = {
         let Ok(g) = SHARED.lock() else {
             return;
@@ -2444,24 +3868,18 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
             sh.auto_hide,
         )
     };
-    let menu = unsafe { CreatePopupMenu() };
-    if menu == 0 {
-        return;
-    }
-    const MF_STRING: u32 = 0x0;
-    const MF_SEPARATOR: u32 = 0x800;
-    const MF_CHECKED: u32 = 0x0010;
+    let mut menu: Vec<crate::platform::MenuEntry> = Vec::new();
     match hit {
         Some((Segment::Start, _)) => {
-            menu_append(menu, MF_STRING, MENU_TASKMGR, "任务管理器");
-            menu_append(menu, MF_STRING, MENU_DEVMGMT, "设备管理器");
-            menu_append(menu, MF_STRING, MENU_DISKMGMT, "磁盘管理");
-            menu_append(menu, MF_STRING, MENU_EXPLORER, "文件资源管理器");
-            menu_append(menu, MF_SEPARATOR, 0, "");
-            menu_append(menu, MF_STRING, MENU_RUN_DIALOG, "运行…");
-            menu_append(menu, MF_STRING, MENU_SETTINGS, "设置");
+            menu_append(&mut menu, MF_STRING, MENU_TASKMGR, "任务管理器");
+            menu_append(&mut menu, MF_STRING, MENU_DEVMGMT, "设备管理器");
+            menu_append(&mut menu, MF_STRING, MENU_DISKMGMT, "磁盘管理");
+            menu_append(&mut menu, MF_STRING, MENU_EXPLORER, "文件资源管理器");
+            menu_append(&mut menu, MF_SEPARATOR, 0, "");
+            menu_append(&mut menu, MF_STRING, MENU_RUN_DIALOG, "运行…");
+            menu_append(&mut menu, MF_STRING, MENU_SETTINGS, "设置");
             menu_append(
-                menu,
+                &mut menu,
                 if auto_hide_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2470,29 +3888,30 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 MENU_DOCK_AUTOHIDE,
                 "被窗口占用时自动收起",
             );
-            menu_append(menu, MF_SEPARATOR, 0, "");
-            menu_append(menu, MF_STRING, MENU_LOCK, "锁定");
-            menu_append(menu, MF_STRING, MENU_REBOOT, "重启");
-            menu_append(menu, MF_STRING, MENU_SHUTDOWN, "关机");
+            menu_append(&mut menu, MF_SEPARATOR, 0, "");
+            menu_append(&mut menu, MF_STRING, MENU_LOCK, "锁定");
+            menu_append(&mut menu, MF_STRING, MENU_REBOOT, "重启");
+            menu_append(&mut menu, MF_STRING, MENU_SHUTDOWN, "关机");
         }
         Some((Segment::Pinned, i)) => {
-            menu_append(menu, MF_STRING, MENU_PIN_REVEAL, "打开文件位置");
-            menu_append(menu, MF_STRING, MENU_PIN_REMOVE, "从 Dock 移除");
+            menu_append(&mut menu, MF_STRING, MENU_PIN_REVEAL, "打开文件位置");
+            menu_append(&mut menu, MF_STRING, MENU_PIN_REMOVE, "从 Dock 移除");
             if let Ok(mut g) = MENU_CTX.lock() {
                 *g = Some((Segment::Pinned, i));
             }
         }
         Some((Segment::Running, i)) => {
-            menu_append(menu, MF_STRING, MENU_RUN_PIN, "固定到 Dock");
-            menu_append(menu, MF_STRING, MENU_RUN_CLOSE, "关闭窗口");
-            menu_append(menu, MF_STRING, MENU_RUN_BLOCK, "屏蔽此应用");
+            menu_append(&mut menu, MF_STRING, MENU_RUN_PIN, "固定到 Dock");
+            menu_append(&mut menu, MF_STRING, MENU_RUN_CLOSE, "关闭窗口");
+            menu_append(&mut menu, MF_STRING, MENU_RUN_KILL, "结束任务");
+            menu_append(&mut menu, MF_STRING, MENU_RUN_BLOCK, "屏蔽此应用");
             if let Ok(mut g) = MENU_CTX.lock() {
                 *g = Some((Segment::Running, i));
             }
         }
         Some((Segment::System, _)) => {
             menu_append(
-                menu,
+                &mut menu,
                 if secs_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2502,7 +3921,7 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 "显示秒",
             );
             menu_append(
-                menu,
+                &mut menu,
                 if date_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2512,7 +3931,7 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 "显示日期",
             );
             menu_append(
-                menu,
+                &mut menu,
                 if weather_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2522,7 +3941,7 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 "显示天气",
             );
             menu_append(
-                menu,
+                &mut menu,
                 if media_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2531,15 +3950,15 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 MENU_SYS_MEDIA,
                 "显示媒体控制",
             );
-            menu_append(menu, MF_SEPARATOR, 0, "");
-            menu_append(menu, MF_STRING, MENU_SYS_TIMEDATE, "时间和日期设置…");
-            menu_append(menu, MF_STRING, MENU_SYS_HIDE, "隐藏时钟");
+            menu_append(&mut menu, MF_SEPARATOR, 0, "");
+            menu_append(&mut menu, MF_STRING, MENU_SYS_TIMEDATE, "时间和日期设置…");
+            menu_append(&mut menu, MF_STRING, MENU_SYS_HIDE, "隐藏时钟");
         }
         // The transport block has no per-key menu: right-clicking it is a
         // mistake, and the only useful action is the same show/hide toggle.
         Some((Segment::Media, _)) => {
             menu_append(
-                menu,
+                &mut menu,
                 if media_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2548,12 +3967,21 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 MENU_SYS_MEDIA,
                 "显示媒体控制",
             );
-            menu_append(menu, MF_SEPARATOR, 0, "");
-            menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
+            menu_append(&mut menu, MF_SEPARATOR, 0, "");
+            menu_append(&mut menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
+        }
+        Some((Segment::Tray, i)) => {
+            // Key order: 0 chevron, 1 input method, 2 network, 3 volume.
+            match i {
+                2 => menu_append(&mut menu, MF_STRING, MENU_NET_SETTINGS, "网络和 Internet 设置…"),
+                3 => menu_append(&mut menu, MF_STRING, MENU_SOUND_SETTINGS, "声音设置…"),
+                _ => {}
+            }
+            menu_append(&mut menu, MF_STRING, MENU_WIN_TASKBAR_SETTINGS, "任务栏设置…");
         }
         None => {
             menu_append(
-                menu,
+                &mut menu,
                 if auto_hide_on {
                     MF_STRING | MF_CHECKED
                 } else {
@@ -2562,13 +3990,9 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
                 MENU_DOCK_AUTOHIDE,
                 "被窗口占用时自动收起",
             );
-            menu_append(menu, MF_SEPARATOR, 0, "");
-            menu_append(menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
+            menu_append(&mut menu, MF_SEPARATOR, 0, "");
+            menu_append(&mut menu, MF_STRING, MENU_BLANK_SETTINGS, "打开设置…");
         }
-    }
-    // TrackPopupMenu dismisses correctly only when the window is foreground.
-    unsafe {
-        SetForegroundWindow(hwnd);
     }
     let cursor = {
         let mut p = Point { x: 0, y: 0 };
@@ -2577,34 +4001,88 @@ fn show_context_menu(hwnd: HWND, x: i32, _y: i32) {
         }
         p
     };
-    // TPM_RIGHTBUTTON | TPM_RETURNCMD: the selection returns as the value.
-    crate::blog("dock: context menu opening");
-    let chosen = unsafe {
-        let c = TrackPopupMenu(menu, 0x0102, cursor.x, cursor.y, 0, hwnd, std::ptr::null());
-        // The other half of MSDN's recipe, which was missing: the owner has to
-        // be nudged with a message once the menu returns. Without it a menu
-        // orphaned by another window taking the foreground — going fullscreen
-        // in a game is how this bit us — can leave this modal loop spinning
-        // forever: the dock stops compositing, Windows calls the process
-        // "未响应", and every other thread keeps working, so the log shows
-        // auto-switch ticking along behind a frozen bar.
-        PostMessageW(hwnd, WM_NULL, 0, 0);
-        c
-    };
-    unsafe {
-        DestroyMenu(menu);
+    let json = serde_json::to_string(&menu).unwrap_or_default();
+    crate::blog(&format!(
+        "dock: context menu {} rows @({},{})",
+        menu.len(),
+        cursor.x,
+        cursor.y
+    ));
+    crate::platform::open_menu("dock", &json, cursor.x, cursor.y);
+}
+
+/// The glass menu reports its row on a Tauri IPC thread. Everything below
+/// `handle_menu_command` touches `SHARED`, which belongs to the dock's own
+/// thread, so post the id instead of running it here.
+pub fn menu_pick(id: u32) {
+    let h = DOCK_HWND.load(Ordering::SeqCst);
+    if h == 0 {
+        crate::blog("menu pick: no dock window to answer");
+        return;
     }
-    if chosen != 0 {
-        handle_menu_command(chosen as u32);
+    unsafe {
+        PostMessageW(h, WM_APP_MENU, id as WPARAM, 0);
     }
 }
 
-fn shell_open(what: &str) {
-    let w = wide(what);
-    let verb = wide("open");
-    unsafe {
-        ShellExecuteW(0, verb.as_ptr(), w.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+/// Send a Win+<key> chord without changing the dock's focus. Win+N is the
+/// shell notification/calendar flyout; Win+Space cycles the input method.
+fn send_win_key(vk: u8) {
+    extern "system" {
+        fn keybd_event(bvk: u8, scan: u8, flags: u32, extra: usize);
     }
+    const KEYEVENTF_KEYUP: u32 = 2;
+    const VK_LWIN: u8 = 0x5B;
+    unsafe {
+        keybd_event(VK_LWIN, 0, 0, 0);
+        keybd_event(vk, 0, 0, 0);
+        keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+/// Open the real Windows hidden-icons flyout and park it above the dock.
+///
+/// Win11's tray is XAML: its overflow window only materialises after the
+/// taskbar's content bridge is shown and the chevron is invoked through UIA.
+/// PowerShell is used as a small UIA helper on a worker thread, so a slow
+/// accessibility call can never stall the dock's message loop. The bridge is
+/// restored to its previous visibility as soon as the flyout exists.
+/// The screen point a tray key's flyout anchors to: the key's centre x and the
+/// dock's top edge, so the panel opens above the glyph that was clicked. The
+/// first build centred it on the whole bar, and on a wide dock it drifted away
+/// from the key and read as a stray panel.
+fn tray_key_anchor(sh: &SharedDock, key: i32) -> (i32, i32) {
+    let (x, y, _w, _h) = dock_rect(sh);
+    let cx = match tray_span(sh) {
+        Some((t0, _)) => x + t0 + dpix(TRAY_KEY_W * key + TRAY_KEY_W / 2, sh.scale),
+        None => x,
+    };
+    (cx, y)
+}
+
+/// Launch through the shell on a worker thread.
+///
+/// `ShellExecuteW` can block for seconds (or forever) while Explorer/Settings
+/// is unhealthy — and this is called from the dock's UI thread on every click.
+/// A click on the clock used to freeze the whole bar until Windows declared
+/// the process unresponsive. The shell call does not need the UI thread.
+fn shell_open(what: &str) {
+    let what = what.to_owned();
+    std::thread::spawn(move || {
+        let w = wide(&what);
+        let verb = wide("open");
+        unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
+    });
 }
 
 /// hit_test wrapper usable before SHARED is locked.
@@ -2638,6 +4116,17 @@ fn handle_menu_command(id: u32) {
                     if let Some(sh) = g.as_ref() {
                         if let Some(r) = sh.running.get(i) {
                             let _ = crate::dock::close_window(r.hwnd);
+                        }
+                    }
+                }
+            }
+        }
+        MENU_RUN_KILL => {
+            if let Some((Segment::Running, i)) = ctx {
+                if let Ok(g) = SHARED.lock() {
+                    if let Some(sh) = g.as_ref() {
+                        if let Some(r) = sh.running.get(i) {
+                            let _ = crate::dock::terminate_window(r.hwnd);
                         }
                     }
                 }
@@ -2691,7 +4180,9 @@ fn handle_menu_command(id: u32) {
             if let Some((Segment::Pinned, i)) = ctx {
                 let path = {
                     let Ok(g) = SHARED.lock() else { return };
-                    g.as_ref().and_then(|sh| sh.items.get(i)).map(|it| it.path.clone())
+                    g.as_ref()
+                        .and_then(|sh| sh.items.get(i))
+                        .map(|it| it.path.clone())
                 };
                 if let Some(path) = path {
                     let _ = crate::shell_ops::reveal_in_explorer(&path);
@@ -2702,7 +4193,9 @@ fn handle_menu_command(id: u32) {
             if let Some((Segment::Running, i)) = ctx {
                 let exe = {
                     let Ok(g) = SHARED.lock() else { return };
-                    g.as_ref().and_then(|sh| sh.running.get(i)).map(|r| r.exe.clone())
+                    g.as_ref()
+                        .and_then(|sh| sh.running.get(i))
+                        .map(|r| r.exe.clone())
                 };
                 if let Some(exe) = exe {
                     if crate::dock::add_items(&[exe]).is_ok() {
@@ -2739,6 +4232,9 @@ fn handle_menu_command(id: u32) {
             }
         }
         MENU_SYS_TIMEDATE => shell_open("ms-settings:datetime"),
+        MENU_WIN_TASKBAR_SETTINGS => shell_open("ms-settings:taskbar"),
+        MENU_NET_SETTINGS => shell_open("ms-settings:network"),
+        MENU_SOUND_SETTINGS => shell_open("ms-settings:sound"),
         MENU_DOCK_AUTOHIDE => {
             let on = !crate::dock::load().settings.auto_hide;
             if crate::dock::set_auto_hide(on).is_ok() {
@@ -2751,8 +4247,6 @@ fn handle_menu_command(id: u32) {
 
 // Lifecycle
 // ---------------------------------------------------------------------------
-
-
 
 fn dock_thread(on: bool) {
     CLOSE_REQUESTED.store(false, Ordering::SeqCst);
@@ -2779,18 +4273,22 @@ fn dock_thread(on: bool) {
     let scale = dock_scale(0);
     let icon_size = dpix(st.icon_size, scale);
     let spacing = dpix(st.icon_spacing, scale);
+    let sys_w = sys_col_w(scale, st.clock_seconds, st.clock_date, battery_now().is_some());
     let width = compute_width(
         icon_size,
         spacing,
         items.len(),
         running.len(),
         scale,
-        st.show_clock,
-        st.show_weather,
+        sys_block_w(scale, st.show_clock, st.show_weather, sys_w),
         st.show_media,
     );
     let height = dpix(DOCK_H, scale);
     let wa = work_area_of(0);
+    // Display bottom, not work-area bottom: the tuck offset has to clear the
+    // system bar when the user keeps it visible.
+    let mon = crate::platform::monitors::at(st.monitor);
+    let mon_bottom = mon.y + mon.height;
     let x = align_x(&st.align, &wa, width, st.custom_x);
     let y = wa.bottom - height - dpix(4, scale) - dpix(st.y_offset, scale);
 
@@ -2799,6 +4297,8 @@ fn dock_thread(on: bool) {
         *g = Some(SharedDock {
             items,
             running,
+            pinned_flash: Vec::new(),
+            tray_flash: None,
             custom_x: st.custom_x,
             icon_size,
             spacing,
@@ -2828,6 +4328,24 @@ fn dock_thread(on: bool) {
             clock_mask: None,
             date_mask: None,
             battery: None,
+            sys_w,
+            tray_ime: String::new(),
+            tray_ime_mask: None,
+            tray_net: crate::platform::tray_probe::NetKind::Offline,
+            tray_vol: None,
+            net_probe_at: None,
+            vol_probe_at: None,
+            tray_rev: 0,
+            clock_rev: 0,
+            clock_key: String::new(),
+            date_key: String::new(),
+            weather_key: None,
+            date_wd_mask: None,
+            wa,
+            mon_bottom,
+            last_stamp: None,
+            tip_slot: None,
+            tip_at: None,
             show_weather: st.show_weather,
             weather: None,
             weather_temp_mask: None,
@@ -2843,8 +4361,10 @@ fn dock_thread(on: bool) {
             slide: 0,
             slide_target: 0,
             slide_applied: 0,
+            paint: PaintSurface::default(),
         });
     }
+    AUTOHIDE_ARMED.store(st.auto_hide, Ordering::SeqCst);
     // Prime the system area so the very first frame already shows a clock
     // instead of an empty capsule end for up to a second.
     if let Ok(mut g) = SHARED.lock() {
@@ -2880,7 +4400,7 @@ fn dock_thread(on: bool) {
         }
         let title = wide("NexDesk Dock");
         let hwnd = CreateWindowExW(
-            (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as u32,
+            (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES) as u32,
             cls.as_ptr(),
             title.as_ptr(),
             WS_POPUP,
@@ -2933,15 +4453,35 @@ fn dock_thread(on: bool) {
             if let Some(sh) = g.as_mut() {
                 sh.hwnd = hwnd;
                 sh.win_top = y;
+                // Now that the window exists, resolve the anchor display
+                // properly instead of falling back to the persisted index.
+                refresh_display(sh);
             }
         }
-        SetWindowPos(hwnd, 0, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(
+            hwnd,
+            0,
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
         ShowWindow(hwnd, 1);
 
         // ULW windows don't render via WM_PAINT: pump messages and composite
         // a frame on a fixed cadence (same model as the rain overlay).
         let mut frame_last = std::time::Instant::now();
-        let frame_dt = std::time::Duration::from_millis(16);
+        // Safety net for the change-driven painting below: a layered window's
+        // contents live in the DWM, but a driver reset or a lost surface should
+        // never leave a blank strip up until the next hover. One forced frame
+        // every 30 s costs nothing and makes that self-healing.
+        let mut force_last = std::time::Instant::now();
+        // The dock surface is software-rasterized at 2x. Hovering used to
+        // repaint it at 60fps even after the swell had settled, which kept a
+        // core busy while the pointer merely rested on an icon. 30fps is
+        // indistinguishable for the eased swell and halves the CPU cost.
+        let frame_dt = std::time::Duration::from_millis(33);
         let mut run_last = std::time::Instant::now();
         let run_dt = std::time::Duration::from_millis(4000);
         let run_min = std::time::Duration::from_millis(120);
@@ -2966,6 +4506,9 @@ fn dock_thread(on: bool) {
                 tip_hide();
                 break;
             }
+            if RELOAD_DIRTY.swap(false, Ordering::SeqCst) {
+                dock_reload_config();
+            }
             // Hover preview popup (dwell -> DWM thumbnail popup). NOTE:
             // everything called from inside this SHARED lock must NOT
             // re-lock SHARED — same-thread re-entry deadlocks the dock
@@ -2973,11 +4516,7 @@ fn dock_thread(on: bool) {
             if let Ok(mut g) = SHARED.lock() {
                 if let Some(sh) = g.as_mut() {
                     // Whole-dock drag in progress: no hover swell, no preview.
-                    if DOCK_MOVE
-                        .lock()
-                        .map(|m| m.is_some())
-                        .unwrap_or(false)
-                    {
+                    if DOCK_MOVE.lock().map(|m| m.is_some()).unwrap_or(false) {
                         sh.hover_x = None;
                         sh.run_hover = None;
                         sh.pin_dwell = None;
@@ -3001,8 +4540,7 @@ fn dock_thread(on: bool) {
                         // in place, and the tuck decision needs the real edge.
                         screen_cur = cur;
                         if ScreenToClient(sh.hwnd, &mut cur) != 0 {
-                            in_capsule = cur.y
-                                >= sh.height - dpix(CAP_H + CAP_MARGIN, sh.scale)
+                            in_capsule = cur.y >= sh.height - dpix(CAP_H + CAP_MARGIN, sh.scale)
                                 && cur.y < sh.height - dpix(CAP_MARGIN, sh.scale);
                         }
                     }
@@ -3015,16 +4553,46 @@ fn dock_thread(on: bool) {
                             _ => None,
                         });
                     sh.fg_hwnd = GetForegroundWindow();
+                    {
+                        sh.pinned_flash.resize(sh.items.len(), None);
+                        let now = std::time::Instant::now();
+                        for slot in sh.pinned_flash.iter_mut() {
+                            if slot.map(|until| until <= now).unwrap_or(false) {
+                                *slot = None;
+                            }
+                        }
+                        if sh.tray_flash.map(|until| until <= now).unwrap_or(false) {
+                            sh.tray_flash = None;
+                        }
+                        route_tray_hits(sh, now);
+                        // Reading the message is the end of the interruption.
+                        if sh.fg_hwnd != 0 {
+                            let mut fg_exe = String::new();
+                            for r in sh.running.iter_mut() {
+                                if r.hwnd == sh.fg_hwnd {
+                                    r.flash_until = None;
+                                    fg_exe = exe_name_of_path(&r.exe);
+                                }
+                            }
+                            if !fg_exe.is_empty() {
+                                for (i, it) in sh.items.iter().enumerate() {
+                                    if exe_name_of_path(&it.path) == fg_exe {
+                                        sh.pinned_flash[i] = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // 自动收起: decide whether this band is ours right now and
                     // ease the strip toward that answer. Runs off the same
                     // already-polled cursor, so it costs no extra user32 reads
                     // beyond the four the occlusion probe needs.
                     {
-                        let dragging = DOCK_MOVE
-                            .lock()
-                            .map(|m| m.is_some())
-                            .unwrap_or(false);
-                        let wa = work_area_of(sh.hwnd);
+                        let dragging = DOCK_MOVE.lock().map(|m| m.is_some()).unwrap_or(false);
+                        // Cached copy: this runs on every frame (~20 Hz idle),
+                        // and `work_area_of` is a MonitorFromWindow +
+                        // GetMonitorInfoW pair each time.
+                        let wa = sh.wa;
                         dock_autohide_tick(sh, screen_cur, &wa, dragging);
                     }
                     // Ease the swell toward its target (hover position and
@@ -3041,6 +4609,19 @@ fn dock_thread(on: bool) {
                     // Hover preview: dwell on a running icon, then show a
                     // live DWM-thumbnail popup above the dock.
                     if let Some(i) = sh.run_hover {
+                        // Same index, different window (list re-sorted after
+                        // a click, or the window closed) -> the painted
+                        // thumbnail is stale; drop it and re-dwell.
+                        if sh.preview_run == Some(i) {
+                            let live_hwnd = sh.running.get(i).map(|r| r.hwnd);
+                            if live_hwnd
+                                != Some(PREVIEW_SRC_HWND.load(Ordering::SeqCst))
+                            {
+                                dock_preview_hide();
+                                sh.preview_run = None;
+                                sh.hover_dwell = Some(std::time::Instant::now());
+                            }
+                        }
                         if sh.preview_run != Some(i) {
                             if sh.preview_run.take().is_some() {
                                 dock_preview_hide();
@@ -3056,12 +4637,17 @@ fn dock_thread(on: bool) {
                                     if let Some(run) = sh.running.get(i).cloned() {
                                         let mut rc = Rect::default();
                                         if GetWindowRect(sh.hwnd, &mut rc) != 0 {
-                                            let wa = work_area_of(sh.hwnd);
+                                            // Anchor on the REST position, not
+                                            // the live rect: the strip slides
+                                            // down by `slide_applied` while
+                                            // tucked, and a preview placed off
+                                            // a mid-tuck rect sank on top of
+                                            // the dock (the "预览小窗错位").
                                             dock_preview_show(
                                                 &run,
                                                 rc.left + run_icon_center(sh, i),
-                                                rc.top,
-                                                &wa,
+                                                rc.top - sh.slide_applied,
+                                                &sh.wa,
                                             );
                                         }
                                     }
@@ -3097,14 +4683,19 @@ fn dock_thread(on: bool) {
                                     sh.pin_dwell = None;
                                     if let Some(item) = sh.items.get(i).cloned() {
                                         sh.preview_pin = Some(i);
+                                        // The tip window is shared with the
+                                        // tray/clock tooltips — claim it here so
+                                        // their "pointer left my slot" branch
+                                        // does not tear this one down.
+                                        sh.tip_slot = None;
+                                        sh.tip_at = None;
                                         let mut rc = Rect::default();
                                         if GetWindowRect(sh.hwnd, &mut rc) != 0 {
-                                            let wa = work_area_of(sh.hwnd);
                                             tip_show(
                                                 &item.name,
                                                 rc.left + pin_icon_center(sh, i),
-                                                rc.top,
-                                                &wa,
+                                                rc.top - sh.slide_applied,
+                                                &sh.wa,
                                                 sh.scale,
                                             );
                                         }
@@ -3117,6 +4708,64 @@ fn dock_thread(on: bool) {
                     } else if sh.preview_pin.take().is_some() {
                         tip_hide();
                         sh.pin_dwell = None;
+                    }
+                    // Tray / clock tooltips. Same dwell rule as the pinned
+                    // labels, but keyed on the slot: sliding along the tray
+                    // re-arms the timer instead of keeping the previous key's
+                    // text, and the clock slot (id == TRAY_KEYS) spells out
+                    // the full date the two-line block can only abbreviate.
+                    let tip_want: Option<(u8, String, i32)> = match sh
+                        .hover_x
+                        .filter(|_| !crate::platform::flyout_showing())
+                    {
+                        Some(hx) => match hit_test(sh, hx) {
+                            Some((Segment::Tray, i)) => {
+                                let span = tray_span(sh);
+                                let text = tray_tip_text(sh, i);
+                                span.map(|(t0, t1)| {
+                                    let cell = ((t1 - t0) / TRAY_KEYS).max(1);
+                                    (i as u8, text, t0 + cell * i as i32 + cell / 2)
+                                })
+                            }
+                            Some((Segment::System, _)) => {
+                                let span = sys_span(sh);
+                                let text = clock_tooltip();
+                                span.map(|(s0, s1)| (TRAY_KEYS as u8, text, (s0 + s1) / 2))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
+                    match tip_want {
+                        Some((slot, text, cx)) => {
+                            if sh.tip_slot != Some(slot) {
+                                if sh.tip_slot.take().is_some() {
+                                    tip_hide();
+                                }
+                                sh.tip_slot = Some(slot);
+                                sh.tip_at = Some(std::time::Instant::now());
+                            } else if sh
+                                .tip_at
+                                .map(|t| {
+                                    t.elapsed() >= std::time::Duration::from_millis(TIP_DWELL_MS)
+                                })
+                                .unwrap_or(false)
+                            {
+                                // Fire once — clearing the timer keeps the tip
+                                // up without rebuilding the window each frame.
+                                sh.tip_at = None;
+                                let mut rc = Rect::default();
+                                if GetWindowRect(sh.hwnd, &mut rc) != 0 {
+                                    tip_show(&text, rc.left + cx, rc.top, &sh.wa, sh.scale);
+                                }
+                            }
+                        }
+                        None => {
+                            if sh.tip_slot.take().is_some() {
+                                tip_hide();
+                                sh.tip_at = None;
+                            }
+                        }
                     }
                 }
             }
@@ -3140,33 +4789,41 @@ fn dock_thread(on: bool) {
                                 .iter()
                                 .zip(fresh.iter())
                                 .any(|(a, b)| a.hwnd != b.hwnd);
-                        if changed {
-                            // Notification flash: a window whose title changed
-                            // (e.g. "(2) 微信") pulses for ~4s.
-                            let now = std::time::Instant::now();
-                            for nr in fresh.iter_mut() {
-                                if let Some(old_run) =
-                                    sh.running.iter().find(|o| o.hwnd == nr.hwnd)
-                                {
-                                    if old_run.title != nr.title {
+                        // Attention by title, carried forward whether or not
+                        // the window list moved. Used to live inside the
+                        // `changed` branch, so a pure title change — the only
+                        // thing an incoming message produces — was dropped
+                        // along with the flash.
+                        let now = std::time::Instant::now();
+                        let mut title_moved = false;
+                        for nr in fresh.iter_mut() {
+                            if let Some(old_run) = sh.running.iter().find(|o| o.hwnd == nr.hwnd) {
+                                if old_run.title != nr.title {
+                                    title_moved = true;
+                                    if title_asks_attention(&old_run.title, &nr.title) {
                                         nr.flash_until =
-                                            Some(now + std::time::Duration::from_millis(4000));
+                                            Some(now + std::time::Duration::from_millis(6000));
                                     } else {
-                                        nr.flash_until = old_run
-                                            .flash_until
-                                            .filter(|until| *until > now);
+                                        nr.flash_until =
+                                            old_run.flash_until.filter(|until| *until > now);
                                     }
+                                } else {
+                                    nr.flash_until =
+                                        old_run.flash_until.filter(|until| *until > now);
                                 }
                             }
+                        }
+                        if changed || title_moved {
                             sh.running = fresh;
+                        }
+                        if changed {
                             sh.width = compute_width(
                                 sh.icon_size,
                                 sh.spacing,
                                 sh.items.len(),
                                 sh.running.len(),
                                 sh.scale,
-                                sh.show_clock,
-                                sh.show_weather,
+                                sys_block_w(sh.scale, sh.show_clock, sh.show_weather, sh.sys_w),
                                 sh.show_media,
                             );
                             dock_reposition(sh);
@@ -3187,35 +4844,57 @@ fn dock_thread(on: bool) {
                     }
                 }
             }
-            // Frame-rate governor: 60fps only while something actually
-            // animates (hover swell, drag, preview, flash). Idling the dock
-            // used to repaint the whole 2x supersampled surface ~60x/s for
-            // nothing. Falling below the animation cadence is safe because
-            // the swell easing only runs while swell_amp > 0.02 (busy).
-            let busy = DOCK_MOVE
-                .lock()
-                .map(|m| m.is_some())
-                .unwrap_or(false)
+            // Frame-rate governor: 30fps only while something actually
+            // animates. A pointer merely resting on an icon keeps
+            // `swell_amp` at 1.0 forever, so testing "swell is non-zero"
+            // repainted the whole 2x surface at 30fps for no visual change.
+            // Test whether the smoothed value is still moving instead.
+            let now = std::time::Instant::now();
+            let busy = DOCK_MOVE.lock().map(|m| m.is_some()).unwrap_or(false)
                 || SHARED
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|sh| {
-                        sh.swell_amp > 0.02
-                            || sh.run_hover.is_some()
-                            || sh.preview_run.is_some()
-                            || sh.drag.is_some()
-                            || sh.slide != sh.slide_target
-                            || sh.slide != sh.slide_applied
-                            || sh.running.iter().any(|r| r.flash_until.is_some())
-                    }))
+                    .and_then(|g| {
+                        g.as_ref().map(|sh| {
+                            let target_x = sh.hover_x.unwrap_or(0) as f32;
+                            let target_amp = if sh.hover_x.is_some() { 1.0 } else { 0.0 };
+                            (sh.swell_x - target_x).abs() > 0.5
+                                || (sh.swell_amp - target_amp).abs() > 0.01
+                                || sh.drag.is_some()
+                                || sh.slide != sh.slide_target
+                                || sh.slide != sh.slide_applied
+                                || sh
+                                    .running
+                                    .iter()
+                                    .any(|r| r.flash_until.map(|u| u > now).unwrap_or(false))
+                                || sh.pinned_flash.iter().any(|f| f.is_some())
+                                || sh.tray_flash.is_some()
+                        })
+                    })
                     .unwrap_or(false);
-            let dt_now = if busy { frame_dt } else { std::time::Duration::from_millis(250) };
+            // Idle gap: the strip is not animated, so nothing can look stale
+            // faster than this. It only decides how soon a *change* that the
+            // tick above missed gets picked up; the paint itself is skipped
+            // unless the visual fingerprint moved (see `visual_stamp`).
+            let idle_dt = std::time::Duration::from_millis(250);
+            let dt_now = if busy { frame_dt } else { idle_dt };
             let elapsed = frame_last.elapsed();
             if elapsed >= dt_now {
                 frame_last = std::time::Instant::now();
-                if let Ok(g) = SHARED.lock() {
-                    if let Some(sh) = g.as_ref() {
-                        paint_dock(sh);
+                if let Ok(mut g) = SHARED.lock() {
+                    if let Some(sh) = g.as_mut() {
+                        let stamp = visual_stamp(sh);
+                        // The 2x software rasterizer is the single most
+                        // expensive thing this thread does; running it for a
+                        // frame that would be pixel-identical is pure waste.
+                        let stale = force_last.elapsed() >= std::time::Duration::from_secs(30);
+                        if busy || stale || sh.last_stamp != Some(stamp) {
+                            sh.last_stamp = Some(stamp);
+                            if stale {
+                                force_last = std::time::Instant::now();
+                            }
+                            paint_dock(sh);
+                        }
                     }
                 }
             } else {
@@ -3225,9 +4904,12 @@ fn dock_thread(on: bool) {
                 // dock thread). Capped at the tuck poll so an armed strip
                 // still notices a pointer reaching for the screen edge inside
                 // ~50ms instead of waiting out the whole idle paint gap.
-                let remain = (dt_now - elapsed).min(std::time::Duration::from_millis(
-                    AUTOHIDE_POLL_MS,
-                ));
+                let cap = if AUTOHIDE_ARMED.load(Ordering::SeqCst) {
+                    std::time::Duration::from_millis(AUTOHIDE_POLL_MS)
+                } else {
+                    idle_dt
+                };
+                let remain = (dt_now - elapsed).min(cap);
                 std::thread::sleep(remain);
             }
         }
@@ -3281,13 +4963,18 @@ static PREVIEW_FRAME_HWND: Mutex<Option<isize>> = Mutex::new(None);
 static PREVIEW_THUMB_HWND: Mutex<Option<isize>> = Mutex::new(None);
 static PREVIEW_TITLE: Mutex<Option<String>> = Mutex::new(None);
 static PREVIEW_THUMB: Mutex<Option<isize>> = Mutex::new(None);
+/// The window the live thumbnail is actually registered to. The running
+/// list re-sorts the moment focus changes — a click without moving the
+/// mouse can leave index `i` pointing at a different window than the one
+/// still painted in the popup ("点击后不挪动鼠标,预览内容出错").
+static PREVIEW_SRC_HWND: AtomicIsize = AtomicIsize::new(0);
 
 const DWM_TNP_RECT_DESTINATION: u32 = 0x1;
 const DWM_TNP_VISIBLE: u32 = 0x8;
 const DWM_TNP_SOURCE_CLIENT_AREA_ONLY: u32 = 0x10;
 
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-const DWMWCP_ROUND: u32 = 2;
+const DWMWCP_DONOTROUND: u32 = 1;
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 
@@ -3329,12 +5016,7 @@ struct DwmThumbnailProps {
 // No PrintWindow / GDI capture anywhere: that chain crashed ntdll.
 // ---------------------------------------------------------------------------
 
-unsafe extern "system" fn preview_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-) -> isize {
+unsafe extern "system" fn preview_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
     match msg {
         // Clicks fall through the popup to whatever is underneath.
         WM_NCHITTEST => HTTRANSPARENT,
@@ -3371,8 +5053,9 @@ unsafe extern "system" fn preview_wnd_proc(
             }
             let mut ps = std::mem::zeroed::<Ps>();
             let hdc = BeginPaint(hwnd, &mut ps as *mut Ps as *mut std::ffi::c_void);
-            // COLORREF 0x00BBGGRR — RGB(26, 34, 48), dock-capsule palette.
-            let bg = CreateSolidBrush(0x0030221A);
+            // COLORREF 0x00BBGGRR — the card's own base, so the strip under the
+            // thumbnail is the same piece of glass as the card around it.
+            let bg = CreateSolidBrush(if tone_light() { 0x00FDFBFA } else { 0x001F1916 });
             let full = Rect {
                 left: 0,
                 top: 0,
@@ -3462,18 +5145,14 @@ fn preview_window_create() {
             std::ptr::null_mut(),
         );
         if thumb != 0 {
-            apply_preview_corners(thumb);
+            preview_corners_off(thumb);
             // Clip the thumb window to the picture area: the title strip
             // region shows the translucent frame card behind it instead of
-            // an opaque GDI fill.
-            let rgn = CreateRoundRectRgn(
-                0,
-                0,
-                THUMB_W + 1,
-                THUMB_H + 1,
-                16,
-                16,
-            );
+            // an opaque GDI fill. Inset by 1px so the region's hard (1-bit)
+            // arc hides under the card's ring — the card is drawn at radius
+            // 14 with a 6px border, so the matching inner arc is 8, and 7 of
+            // it survives the inset.
+            let rgn = CreateRoundRectRgn(1, 1, THUMB_W, THUMB_H, 14, 14);
             if rgn != 0 {
                 SetWindowRgn(thumb, rgn, 1);
             }
@@ -3487,9 +5166,7 @@ fn preview_window_create() {
         if let Ok(mut g) = PREVIEW_THUMB_HWND.lock() {
             *g = Some(thumb);
         }
-        crate::blog(&format!(
-            "dock preview: frame={frame} thumb={thumb}"
-        ));
+        crate::blog(&format!("dock preview: frame={frame} thumb={thumb}"));
     }
 }
 
@@ -3506,14 +5183,7 @@ extern "system" {
     fn DwmUpdateThumbnailProperties(thumb: isize, props: *const DwmThumbnailProps) -> i32;
     fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> i32;
     fn GetForegroundWindow() -> HWND;
-    fn CreateRoundRectRgn(
-        l: i32,
-        t: i32,
-        r: i32,
-        b: i32,
-        rw: i32,
-        rh: i32,
-    ) -> isize;
+    fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> isize;
 }
 
 /// Frosted-glass backdrop attempt on the layered frame: where the card's
@@ -3552,8 +5222,12 @@ fn apply_frame_blur(hwnd: HWND) {
     }
 }
 
-fn apply_preview_corners(hwnd: HWND) {
-    let pref: u32 = DWMWCP_ROUND;
+/// `DWMWA_WINDOW_CORNER_PREFERENCE` = DONOTROUND for the thumbnail window.
+/// DWM rounding is only correct where DWM also owns the edge: on a window we
+/// clip ourselves it *fills* the corner notch and paints its 1px window border,
+/// which showed up as a light-grey right-angle band over the card's arc.
+fn preview_corners_off(hwnd: HWND) {
+    let pref: u32 = DWMWCP_DONOTROUND;
     unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -3576,9 +5250,7 @@ fn register_thumbnail(dest: HWND, src: HWND) -> Option<isize> {
     // The thumbnail covers the thumb window's whole client area; the frame
     // provides the rounded translucent border and the title strip.
     let props = DwmThumbnailProps {
-        dw_flags: DWM_TNP_RECT_DESTINATION
-            | DWM_TNP_VISIBLE
-            | DWM_TNP_SOURCE_CLIENT_AREA_ONLY,
+        dw_flags: DWM_TNP_RECT_DESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCE_CLIENT_AREA_ONLY,
         rc_destination: [0, 0, THUMB_W, THUMB_H],
         rc_source: [0, 0, 0, 0],
         opacity: 1.0,
@@ -3662,7 +5334,12 @@ fn render_title_dib(title: &str) -> (Vec<u8>, i32, i32) {
         SetBkMode(mem, BKMODE_TRANSPARENT);
         SetTextColor(mem, 0x00FFFFFF);
         let text = wide(title);
-        let tr = Rect { left: 0, top: 0, right: tw, bottom: th };
+        let tr = Rect {
+            left: 0,
+            top: 0,
+            right: tw,
+            bottom: th,
+        };
         DrawTextW(
             mem,
             text.as_ptr(),
@@ -3745,6 +5422,16 @@ fn paint_preview_frame() {
 
     // Rounded translucent card filling the window.
     let radius = 14.0 * ss;
+    // The same neutral stack as `--glass-tint`, and its day twin: this card was
+    // a fixed blue-grey (40,48,66) that matched nothing else on the screen and
+    // stayed dark over a white wallpaper.
+    let light = tone_light();
+    let (t0, t1) = if light {
+        ([250.0f32, 251.0, 253.0], [222.0f32, 229.0, 240.0])
+    } else {
+        ([58.0f32, 62.0, 70.0], [10.0f32, 12.0, 16.0])
+    };
+    let card_alpha = if light { 208 } else { 185 };
     for py in 0..h {
         for px in 0..w {
             if in_round_rect(
@@ -3758,13 +5445,16 @@ fn paint_preview_frame() {
             ) {
                 let di = (py as usize * w as usize + px as usize) * 4;
                 let t = py as f32 / h as f32;
-                let sheen = (-((t - 0.18) * 5.0).powi(2)).exp() * 24.0;
+                let sheen = (-((t - 0.18) * 5.0).powi(2)).exp() * 24.0 * if light { -0.4 } else { 1.0 };
+                let ch = |i: usize, gain: f32| {
+                    (t0[i] + (t1[i] - t0[i]) * t + sheen * gain).clamp(0.0, 255.0) as u8
+                };
                 blend_pixel(
                     &mut surface[di..di + 4],
-                    (40.0 - 14.0 * t + sheen * 0.55) as u8,
-                    (48.0 - 14.0 * t + sheen * 0.65) as u8,
-                    (66.0 - 16.0 * t + sheen * 0.8) as u8,
-                    185,
+                    ch(0, 0.55),
+                    ch(1, 0.65),
+                    ch(2, 0.8),
+                    card_alpha,
                 );
             }
         }
@@ -3833,13 +5523,11 @@ fn paint_preview_frame() {
                 continue;
             }
             let di = (py as usize * w0 as usize + px as usize) * 4;
-            blend_pixel(
-                &mut out[di..di + 4],
-                title_px[si + 2],
-                title_px[si + 1],
-                title_px[si],
-                a,
-            );
+            // The DIB carries the glyphs as white-on-black with their luminance
+            // as alpha, so its own channels are always the light ink. Take the
+            // colour from the tone instead and keep only the alpha.
+            let (ir, ig, ib) = if light { (23, 33, 51) } else { (238, 244, 252) };
+            blend_pixel(&mut out[di..di + 4], ir, ig, ib, a);
         }
     }
 
@@ -3896,8 +5584,8 @@ fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32, wa: &Rect) {
         *g = Some(run.title.clone());
     }
     paint_preview_frame();
-    let x = (dock_cx - PREVIEW_W / 2)
-        .clamp(wa.left + 4, (wa.right - PREVIEW_W - 4).max(wa.left + 4));
+    let x =
+        (dock_cx - PREVIEW_W / 2).clamp(wa.left + 4, (wa.right - PREVIEW_W - 4).max(wa.left + 4));
     // dock_top is passed in by the caller: the dwell handler already runs
     // inside SHARED.lock(), and re-locking it here is a same-thread
     // std::sync::Mutex re-entry — a permanent deadlock that froze the whole
@@ -3929,11 +5617,13 @@ fn dock_preview_show(run: &NativeRun, dock_cx: i32, dock_top: i32, wa: &Rect) {
     }
     unregister_thumbnail();
     register_thumbnail(thumb_win, run.hwnd);
+    PREVIEW_SRC_HWND.store(run.hwnd, Ordering::SeqCst);
     crate::blog("dock preview: settled at final position");
 }
 
 fn dock_preview_hide() {
     unregister_thumbnail();
+    PREVIEW_SRC_HWND.store(0, Ordering::SeqCst);
     let frame = PREVIEW_FRAME_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
     let thumb_win = PREVIEW_THUMB_HWND.lock().ok().and_then(|g| *g).unwrap_or(0);
     unsafe {
@@ -4056,10 +5746,17 @@ fn tip_show(text: &str, cx: i32, dock_top: i32, wa: &Rect, scale: f32) {
                 radius as f32,
             ) {
                 let di = (py as usize * w as usize + px as usize) * 4;
-                blend_pixel(&mut canvas[di..di + 4], 26, 34, 48, 232);
+                blend_pixel(
+                    &mut canvas[di..di + 4],
+                    if tone_light() { 250 } else { 22 },
+                    if tone_light() { 251 } else { 25 },
+                    if tone_light() { 253 } else { 31 },
+                    232,
+                );
             }
         }
     }
+    let (ir, ig, ib) = if tone_light() { (23, 33, 51) } else { (238, 244, 252) };
     blend_mask(
         &mut canvas,
         w,
@@ -4069,9 +5766,9 @@ fn tip_show(text: &str, cx: i32, dock_top: i32, wa: &Rect, scale: f32) {
         mh,
         (w - mw) / 2,
         (h - mh) / 2,
-        238,
-        244,
-        252,
+        ir,
+        ig,
+        ib,
         255,
     );
     let one = box_filter_2x(&canvas, w, h);
@@ -4081,15 +5778,7 @@ fn tip_show(text: &str, cx: i32, dock_top: i32, wa: &Rect, scale: f32) {
     let x = (cx - w0 / 2).clamp(wa.left + 4, (wa.right - w0 - 4).max(wa.left + 4));
     let y = dock_top - h0 - dpix(6, scale);
     unsafe {
-        SetWindowPos(
-            hwnd,
-            0,
-            x,
-            y,
-            w0,
-            h0,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        SetWindowPos(hwnd, 0, x, y, w0, h0, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
 }
 
@@ -4192,7 +5881,18 @@ fn dock_reload_config() {
     let cfg = crate::dock::load();
     if let Ok(mut g) = SHARED.lock() {
         if let Some(sh) = g.as_mut() {
-            sh.items = load_native_items();
+            // Settings-only reloads (the appearance sliders) don't touch the
+            // pinned list. Rebuilding it means decoding every icon on the
+            // strip, which is pure waste for a corner-radius tick.
+            let same_items = sh.items.len() == cfg.items.len()
+                && sh
+                    .items
+                    .iter()
+                    .zip(cfg.items.iter())
+                    .all(|(a, b)| a.path == b.path && a.name == b.name);
+            if !same_items {
+                sh.items = load_native_items();
+            }
             apply_layout(sh, &cfg.settings, dock_scale(sh.hwnd));
             dock_reposition(sh);
         }
@@ -4230,13 +5930,18 @@ pub fn native_set_weather(temperature: String, condition: String) {
 mod tests {
     use super::{
         align_x, band_in_use, clamp_into_env, dock_preview, dock_rect_for, dpix, tuck_offset,
-        Rect, CAP_H, CAP_MARGIN, DOCK_H,
+        PaintSurface, Rect, CAP_H, CAP_MARGIN, DOCK_H,
     };
     use crate::dock::DockSettings;
     use crate::platform::monitors::Monitor;
 
     fn wa(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
-        Rect { left, top, right, bottom }
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     fn monitor(x: i32, y: i32, w: i32, h: i32, work_h: i32, dpi: u32) -> Monitor {
@@ -4287,7 +5992,10 @@ mod tests {
     #[test]
     fn stale_custom_x_is_clamped_into_the_anchor_display() {
         let right = wa(1920, 0, 3840, 1080);
-        assert_eq!(dock_rect_for(&right, "custom", 100, 600, 64, 0, 1.0).0, 1920);
+        assert_eq!(
+            dock_rect_for(&right, "custom", 100, 600, 64, 0, 1.0).0,
+            1920
+        );
         assert_eq!(
             dock_rect_for(&right, "custom", 9999, 600, 64, 0, 1.0).0,
             3840 - 600
@@ -4414,7 +6122,12 @@ mod tests {
         // this is exactly the case the user complained about.
         assert!(band_in_use(&win(0, 0, 1920, 1080), band, cap_top, grace));
         // Stopping in the air above the capsule leaves the icons alone.
-        assert!(!band_in_use(&win(0, 0, 1920, cap_top), band, cap_top, grace));
+        assert!(!band_in_use(
+            &win(0, 0, 1920, cap_top),
+            band,
+            cap_top,
+            grace
+        ));
         // …and grazing the capsule by less than the grace margin is noise.
         assert!(!band_in_use(
             &win(0, 0, 1920, cap_top + grace - 1),
@@ -4426,8 +6139,40 @@ mod tests {
         assert!(!band_in_use(&win(0, 0, 500, 1080), band, cap_top, grace));
         assert!(!band_in_use(&win(900, 0, 1920, 1080), band, cap_top, grace));
         // A minimized window reports a rect far outside the desktop.
-        assert!(!band_in_use(&win(-32000, -32000, -31840, -31920), band, cap_top, grace));
+        assert!(!band_in_use(
+            &win(-32000, -32000, -31840, -31920),
+            band,
+            cap_top,
+            grace
+        ));
         // Partial horizontal overlap is still overlap.
         assert!(band_in_use(&win(700, 0, 1920, 1080), band, cap_top, grace));
+    }
+
+    /// A reset must not assign `Self::default()`: that drops the old value,
+    /// re-enters `Drop`, and overflows the stack on the first paint.
+    #[test]
+    fn releasing_the_paint_surface_clears_every_field() {
+        let mut paint = PaintSurface {
+            w: 10,
+            h: 20,
+            w0: 5,
+            h0: 10,
+            bits: 1,
+            bits1: 2,
+            ..PaintSurface::default()
+        };
+        paint.release();
+        assert_eq!(
+            (
+                paint.w,
+                paint.h,
+                paint.w0,
+                paint.h0,
+                paint.bits,
+                paint.bits1
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
     }
 }

@@ -1,8 +1,9 @@
 //! Fast file scan: NO image decode. Thumbs are generated later on demand.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,6 +24,75 @@ pub fn thumb_wake() {
         // the same thing twice.
         let _ = tx.try_send(());
     }
+}
+
+/// Covers somebody is waiting on right now, oldest first.
+///
+/// The backfill used to know exactly one source of work: the wallpaper
+/// sequence. A desktop box full of pictures therefore had no cache at all and
+/// the page fell back to the originals — an 8K JPEG decoded by the webview to
+/// fill a 52x38 slot, which is what "盒子预览很慢" was. `folder_list` pushes
+/// what it just handed to the UI, and the thread serves that queue *ahead* of
+/// the rotation because it is the thing on screen.
+static THUMB_WANTS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+
+fn thumb_wants() -> &'static Mutex<VecDeque<String>> {
+    THUMB_WANTS.get_or_init(Default::default)
+}
+
+/// Queue the picture paths that still have no cover. Returns how many were
+/// added. Non-images and already-cached files never enter the queue, so a
+/// folder re-list is free.
+pub fn thumb_want(paths: &[String]) -> usize {
+    let mut added = 0usize;
+    if let Ok(mut q) = thumb_wants().lock() {
+        for p in paths {
+            let ext = ext_of(Path::new(p));
+            if !IMG_EXT.iter().any(|e| *e == ext) {
+                continue;
+            }
+            if !thumb_path_for(p).is_file() || q.iter().any(|w| w == p) {
+                continue;
+            }
+            // A box caps its list at 300 rows; anything past a generous ceiling
+            // is a folder the user has already scrolled away from.
+            if q.len() >= 900 {
+                break;
+            }
+            q.push_back(p.clone());
+            added += 1;
+        }
+    }
+    if added > 0 {
+        thumb_wake();
+    }
+    added
+}
+
+/// Generate up to `limit` requested covers (blocking — backfill thread only).
+/// Returns `(source, cover)` pairs so the caller can tell the page exactly which
+/// rows just became loadable.
+pub fn thumb_wants_generate(limit: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    loop {
+        if out.len() >= limit {
+            break;
+        }
+        let Some(src) = (match thumb_wants().lock() {
+            Ok(mut q) => q.pop_front(),
+            Err(_) => None,
+        }) else {
+            break;
+        };
+        if let Some(t) = generate_thumb_blocking(&src, "image") {
+            out.push((src, t));
+        }
+    }
+    out
+}
+
+pub fn thumb_wants_pending() -> usize {
+    thumb_wants().lock().map(|q| q.len()).unwrap_or(0)
 }
 
 const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
@@ -55,9 +125,8 @@ pub fn thumb_path_for(src: &str) -> PathBuf {
 /// re-attempts a dead decode on every wake, so an unguarded log line grows the
 /// debug file forever over a source that will never make a thumbnail.
 fn thumb_complain(src: &str, why: &str) {
-    static COMPLAINED: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<String>>,
-    > = std::sync::OnceLock::new();
+    static COMPLAINED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
     let seen = COMPLAINED.get_or_init(Default::default);
     if !seen
         .lock()
@@ -472,7 +541,10 @@ mod scan_tests {
             names.contains(&"inner.jpg") && names.contains(&"nested.jpeg"),
             "sub-folder pictures must join the sequence, got {names:?}"
         );
-        assert!(!names.contains(&"notes.txt"), "non-wallpaper extension leaks in");
+        assert!(
+            !names.contains(&"notes.txt"),
+            "non-wallpaper extension leaks in"
+        );
         assert!(
             !names.contains(&"far.png"),
             "the depth cap must stop a whole-disk walk"
@@ -520,7 +592,10 @@ mod scan_tests {
             seen.insert(item.path.clone());
             last = item.path;
         }
-        assert!(jumped > 20, "random mode never left the neighbour, jumped {jumped}");
+        assert!(
+            jumped > 20,
+            "random mode never left the neighbour, jumped {jumped}"
+        );
         assert!(
             seen.len() >= 8,
             "200 draws must cover the album, saw {:?}",
@@ -812,7 +887,6 @@ pub fn thumbs_generate_batch(limit: usize) -> Value {
         .count() })
 }
 
-
 fn default_true() -> bool {
     true
 }
@@ -864,7 +938,10 @@ mod tests {
         let marker = crate::paths::run_marker_path();
 
         clear_run_marker();
-        assert!(read_run_marker().is_none(), "absent marker = clean exit, nothing to repair");
+        assert!(
+            read_run_marker().is_none(),
+            "absent marker = clean exit, nothing to repair"
+        );
 
         write_run_marker();
         let m = read_run_marker().expect("marker written at launch must read back");

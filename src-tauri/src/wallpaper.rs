@@ -46,6 +46,74 @@ impl Default for VideoCtrl {
     }
 }
 
+/// Mean luminance of a wallpaper, 0..=255 — the one number every surface
+/// agrees on to decide day or night ink.
+///
+/// The launchpad reads this off the desktop snapshot it grabs for its corners,
+/// but the wallpaper window is on screen permanently, so a capture there would
+/// photograph the boxes instead of what is behind them. The picture file is the
+/// source of truth, and it is already decoded off the IPC thread.
+/// `None` for a video/web/gradient wallpaper: those have no single frame to
+/// average, so the caller keeps the dark theme.
+pub fn luma_of(kind: &str, path: &str) -> Option<u8> {
+    if path.is_empty() || path.starts_with("http") {
+        return None;
+    }
+    match kind {
+        "image" | "system_image" => {}
+        "color" => return color_luma(path),
+        _ => return None,
+    }
+    let stamp = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key = format!("{path}|{stamp}");
+    if let Ok(c) = LUMA_CACHE.lock() {
+        if let Some((k, v)) = c.as_ref() {
+            if *k == key {
+                return *v;
+            }
+        }
+    }
+    let v = compute_luma(path);
+    if let Ok(mut c) = LUMA_CACHE.lock() {
+        *c = Some((key, v));
+    }
+    v
+}
+
+static LUMA_CACHE: std::sync::Mutex<Option<(String, Option<u8>)>> = std::sync::Mutex::new(None);
+
+fn compute_luma(path: &str) -> Option<u8> {
+    let img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    // 64px across is plenty — the tone flip wants a frame average, not detail.
+    let small = img.thumbnail(64, 64).to_luma8();
+    let n = small.width() as u64 * small.height() as u64;
+    if n == 0 {
+        return None;
+    }
+    Some((small.pixels().map(|p| p.0[0] as u64).sum::<u64>() / n) as u8)
+}
+
+/// `#rrggbb` (the solid-fill wallpaper kind).
+fn color_luma(hex: &str) -> Option<u8> {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    let (r, g, b) = ((v >> 16) & 255, (v >> 8) & 255, v & 255);
+    Some(((299 * r + 587 * g + 114 * b) / 1000) as u8)
+}
+
 fn normalize_fs_path(raw: &str) -> Result<String, String> {
     let p = raw.trim();
     if p.is_empty() {
@@ -108,6 +176,7 @@ pub fn apply(
             obj.insert("note".into(), serde_json::Value::String(msg));
         }
         crate::emit_wallpaper(app, &value);
+        crate::platform::refresh_launchpad_corners(app);
         return Ok(value);
     }
 
@@ -138,9 +207,9 @@ pub fn apply(
     }
     crate::emit_wallpaper(app, &value);
     crate::platform::show_engine_wallpaper(app, state)?;
+    crate::platform::refresh_launchpad_corners(app);
     Ok(value)
 }
-
 
 /// Is `candidate` one of the images NexDesk itself applies (i.e. under the
 /// configured wallpaper directory)? Used to reject self-polluted "originals".
@@ -151,9 +220,7 @@ fn is_our_wallpaper(candidate: &str, image_dir: &str) -> bool {
     if dir.is_empty() || candidate.trim().is_empty() {
         return false;
     }
-    let norm = |s: &str| -> String {
-        s.trim().replace('\\', "/").to_ascii_lowercase()
-    };
+    let norm = |s: &str| -> String { s.trim().replace('\\', "/").to_ascii_lowercase() };
     let mut c = norm(candidate);
     let mut d = norm(dir);
     while d.ends_with('/') {
@@ -259,7 +326,11 @@ fn pick_random_image(dir: &str) -> Option<String> {
     r ^= r << 13;
     r ^= r >> 7;
     r ^= r << 17;
-    Some(files[(r as usize) % files.len()].to_string_lossy().to_string())
+    Some(
+        files[(r as usize) % files.len()]
+            .to_string_lossy()
+            .to_string(),
+    )
 }
 
 #[cfg(test)]

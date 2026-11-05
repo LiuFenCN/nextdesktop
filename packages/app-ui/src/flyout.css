@@ -1,0 +1,477 @@
+/* ------------------------------------------------------------------ */
+/* The dock's self-drawn flyouts (network today). The shell is one      */
+/* `.nx-glass` plate from glass.css; everything here is layout inside   */
+/* it, so the panel cannot drift away from the launchpad's material.    */
+/* ------------------------------------------------------------------ */
+/* The plate fills the window: Rust clips the HWND to a rounded region at this
+   same radius (+2px outside, like the launchpad), so a second inset would put
+   two different arcs on the edge. */
+.fly__glass {
+  --glass-radius-sm: 18px;
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+
+.fly {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 12px 10px;
+  color: #e9eef7;
+  font-size: 12.5px;
+  user-select: none;
+}
+html[data-tone="light"] .fly { color: #17233a; }
+
+/* glass.css gives every <button> on a light plate a raised white skin. That is
+   right for the settings page and wrong here — it outranks these rows' own
+   `background: transparent` and turned the day-mode context menu into a stack of
+   white capsules. Each state that really wants a background has its own light
+   rule below, so clearing the shared skin at rest is enough. */
+html[data-tone="light"] .menu__row,
+html[data-tone="light"] .fly__row,
+html[data-tone="light"] .fly__x {
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Panels that know their own content height (the mixer) let the window shrink to
+   them instead of floating a 460px glass plate around two rows. `bottom: auto`
+   releases the `inset: 0` stretch so the height comes from the content, and Rust
+   resizes the HWND to what the page measured. */
+.fly--fit {
+  bottom: auto;
+  height: auto;
+}
+.fly--fit .fly__list {
+  flex: 0 0 auto;
+  max-height: 268px;
+}
+.fly--fit .tray__grid {
+  flex: 0 0 auto;
+  grid-auto-rows: 84px;
+  align-content: start;
+  max-height: 336px;
+}
+
+.fly__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.fly__head .spacer { flex: 1; }
+
+.fly__x {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+  opacity: 0.7;
+}
+.fly__x:hover { background: rgba(255, 255, 255, 0.16); opacity: 1; }
+html[data-tone="light"] .fly__x:hover { background: rgba(20, 30, 45, 0.12); }
+
+.fly__state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--glass-radius-xs);
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+html[data-tone="light"] .fly__state {
+  background: rgba(255, 255, 255, 0.5);
+  box-shadow: inset 0 0 0 1px rgba(20, 30, 45, 0.10);
+}
+.fly__state .name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fly__state .pct { opacity: 0.66; font-variant-numeric: tabular-nums; }
+
+.fly__label {
+  padding: 8px 4px 3px;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  opacity: 0.62;
+}
+
+.fly__list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+/* Same reason `.scroll-light` exists: the shared bar is a white pill and the
+   day plate is white glass, so it disappears exactly when the list is long
+   enough to need it. The pseudo element only styles the element that owns the
+   bar, so this has to name both scroll containers. */
+html[data-tone="light"] .fly__list::-webkit-scrollbar-thumb,
+html[data-tone="light"] .tray__grid::-webkit-scrollbar-thumb {
+  background: rgba(30, 40, 55, 0.34);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+html[data-tone="light"] .fly__list::-webkit-scrollbar-thumb:hover,
+html[data-tone="light"] .tray__grid::-webkit-scrollbar-thumb:hover {
+  background: rgba(30, 40, 55, 0.55);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+
+.fly__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  transition: background var(--dur-fast) var(--ease-mac-out);
+}
+.fly__row:hover { background: rgba(255, 255, 255, 0.14); }
+.fly__row--on { background: rgba(255, 255, 255, 0.18); }
+html[data-tone="light"] .fly__row:hover { background: rgba(20, 30, 45, 0.10); }
+html[data-tone="light"] .fly__row--on { background: rgba(20, 30, 45, 0.14); }
+.fly__row:disabled { opacity: 0.5; }
+
+.fly__row .ssid {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fly__row .tag { font-size: 11px; opacity: 0.6; }
+
+/* Four bars, filled by signal quality. `currentColor` so the ink (and the
+   light-tone ink) is inherited rather than hard-coded twice. */
+.fly__bars {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 14px;
+}
+.fly__bars i {
+  width: 3px;
+  border-radius: 1px;
+  background: currentColor;
+  opacity: 0.26;
+}
+.fly__bars i.on { opacity: 0.95; }
+
+.fly__act {
+  padding: 2px 7px;
+  border: 0;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.12);
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-mac-out);
+}
+.fly__row:hover .fly__act,
+.fly__row--on .fly__act { opacity: 1; }
+.fly__act:hover { background: rgba(255, 255, 255, 0.24); }
+html[data-tone="light"] .fly__act { background: rgba(20, 30, 45, 0.10); }
+/* The press/hover pair needs a light twin of its own: a white-on-white wash
+   is invisible on the day plate, which is the only reason this row looked
+   dead in day mode. */
+html[data-tone="light"] .fly__act:hover { background: rgba(20, 30, 45, 0.20); }
+
+.fly__key {
+  display: flex;
+  gap: 6px;
+  padding: 6px 9px;
+}
+.fly__key .input { flex: 1; min-width: 0; }
+
+.fly__foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  font-size: 11.5px;
+}
+.fly__err {
+  flex: 1;
+  min-width: 0;
+  color: #ff9a9a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+html[data-tone="light"] .fly__err { color: #b3252f; }
+
+/* ---- hidden tray icons ------------------------------------------------- */
+/* The shell draws these at 16 device px inside a 23px button, so a big tile is
+   the honest size — but the grid must not be stretched to fill the plate. Four
+   icons in four 84px rows over 460px is the void the user called ugly, so the
+   rows keep their natural height and the window stops with them (see
+   `.fly--fit`), scrolling only past four rows. */
+.tray__grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: minmax(84px, 1fr);
+  align-content: stretch;
+  gap: 4px;
+}
+.tray__cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 5px;
+  border: 0;
+  border-radius: var(--glass-radius-xs);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  /* A flex item refuses to shrink below its content, so without this the
+     longest tooltip decides the column width and the fourth column walks out
+     of the panel. */
+  min-width: 0;
+}
+.tray__cell:hover { background: rgba(255, 255, 255, 0.12); }
+html[data-tone="light"] .tray__cell:hover { background: rgba(20, 30, 45, 0.09); }
+.tray__cell img { width: 28px; height: 28px; }
+.tray__cell span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.82;
+}
+.tray__note {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  opacity: 0.6;
+}
+.tray__link {
+  border: 0;
+  padding: 3px 7px;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  opacity: 0.7;
+}
+.tray__link:hover { background: rgba(255, 255, 255, 0.16); opacity: 1; }
+html[data-tone="light"] .tray__link:hover { background: rgba(20, 30, 45, 0.12); }
+
+/* ---- audio mixer ------------------------------------------------------- */
+/* Row = icon | name | slider | mute | level. The slider carries the filled
+   portion as a two-stop gradient because `--p` is the only way a pseudo-element
+   can learn the value, and every row reads its own. */
+.mix__spk {
+  display: block;
+  width: 18px;
+  height: 14px;
+}
+
+.mix__master {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--glass-radius-xs);
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+html[data-tone="light"] .mix__master {
+  background: rgba(255, 255, 255, 0.5);
+  box-shadow: inset 0 0 0 1px rgba(20, 30, 45, 0.10);
+}
+
+.mix__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+}
+.mix__btn:hover { background: rgba(255, 255, 255, 0.16); }
+html[data-tone="light"] .mix__btn:hover { background: rgba(20, 30, 45, 0.12); }
+/* Muted reads in the same red the panel uses for errors, not as a greyed-out
+   glyph — a dim speaker is indistinguishable from a low level. */
+.mix__btn--off { color: #ff8f8f; }
+html[data-tone="light"] .mix__btn--off { color: #c0392b; }
+
+.mix__slider {
+  --mix-fill: rgba(233, 238, 247, 0.92);
+  --mix-rail: rgba(255, 255, 255, 0.20);
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1;
+  min-width: 0;
+  height: 18px;
+  background: transparent;
+  cursor: default;
+}
+html[data-tone="light"] .mix__slider {
+  --mix-fill: #2f5fa8;
+  --mix-rail: rgba(20, 30, 45, 0.16);
+}
+.mix__slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--mix-fill) var(--p, 0%),
+    var(--mix-rail) var(--p, 0%)
+  );
+}
+.mix__slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 11px;
+  height: 11px;
+  margin-top: -3.5px;
+  border: 0;
+  border-radius: 50%;
+  background: #f2f5fb;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+}
+html[data-tone="light"] .mix__slider::-webkit-slider-thumb {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(20, 30, 45, 0.30);
+}
+.mix__slider:focus { outline: none; }
+
+.mix__pct {
+  width: 26px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.66;
+}
+
+.mix__list {
+  gap: 0;
+}
+
+.mix__row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 3px 9px 3px 5px;
+  border-radius: 9px;
+}
+.mix__row:hover { background: rgba(255, 255, 255, 0.10); }
+html[data-tone="light"] .mix__row:hover { background: rgba(20, 30, 45, 0.08); }
+/* A stream the app stopped playing on is still a stream, so the row stays — but
+   it should not compete for attention with the one making noise. */
+.mix__row--idle { opacity: 0.48; }
+
+.mix__ico {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+.mix__ico--none {
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.18);
+}
+html[data-tone="light"] .mix__ico--none { background: rgba(20, 30, 45, 0.14); }
+
+.mix__name {
+  flex: 0 1 96px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ------------------------------------------------------------------ */
+/* Context menus. Rust builds the rows; this is the only thing that     */
+/* used to be Windows' own grey rectangle on a desktop we draw.         */
+/* ------------------------------------------------------------------ */
+.menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.menu__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 29px;
+  padding: 3px 9px 3px 5px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  transition: background var(--dur-fast) var(--ease-mac-out);
+}
+.menu__row:hover { background: rgba(255, 255, 255, 0.14); }
+html[data-tone="light"] .menu__row:hover { background: rgba(20, 30, 45, 0.10); }
+.menu__row--danger { color: #ff9c9c; }
+html[data-tone="light"] .menu__row--danger { color: #a32217; }
+
+/* Always there so the labels line up whether or not the row is a toggle. */
+.menu__tick {
+  flex: none;
+  width: 14px;
+  font-size: 11px;
+  text-align: center;
+  opacity: 0.85;
+}
+
+.menu__label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu__sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--glass-hairline);
+}

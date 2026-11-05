@@ -41,10 +41,7 @@ pub async fn geo_from_ip() -> Result<serde_json::Value, String> {
     Err("IP 定位失败，请手动搜索城市".into())
 }
 
-fn extract_geo(
-    source: &str,
-    v: &serde_json::Value,
-) -> (f64, f64, String, String) {
+fn extract_geo(source: &str, v: &serde_json::Value) -> (f64, f64, String, String) {
     match source {
         "ip-api.com" | "ip-api.com-proto" => {
             if v.get("status").and_then(|x| x.as_str()) != Some("success") {
@@ -54,20 +51,36 @@ fn extract_geo(
                 v.get("lat").and_then(|x| x.as_f64()).unwrap_or(0.0),
                 v.get("lon").and_then(|x| x.as_f64()).unwrap_or(0.0),
                 v.get("city").and_then(|x| x.as_str()).unwrap_or("").into(),
-                v.get("countryCode").and_then(|x| x.as_str()).unwrap_or("").into(),
+                v.get("countryCode")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
             )
         }
         "ipwho.is" => (
-            v.pointer("/latitude").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            v.pointer("/longitude").and_then(|x| x.as_f64()).unwrap_or(0.0),
-            v.pointer("/city").and_then(|x| x.as_str()).unwrap_or("").into(),
-            v.pointer("/country_code").and_then(|x| x.as_str()).unwrap_or("").into(),
+            v.pointer("/latitude")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            v.pointer("/longitude")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0),
+            v.pointer("/city")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
+            v.pointer("/country_code")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
         ),
         "ipapi.co" => (
             v.get("latitude").and_then(|x| x.as_f64()).unwrap_or(0.0),
             v.get("longitude").and_then(|x| x.as_f64()).unwrap_or(0.0),
             v.get("city").and_then(|x| x.as_str()).unwrap_or("").into(),
-            v.get("country_code").and_then(|x| x.as_str()).unwrap_or("").into(),
+            v.get("country_code")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
         ),
         "ipinfo.io" => {
             // "loc": "39.9,116.4"
@@ -79,7 +92,10 @@ fn extract_geo(
                 lat,
                 lon,
                 v.get("city").and_then(|x| x.as_str()).unwrap_or("").into(),
-                v.get("country").and_then(|x| x.as_str()).unwrap_or("").into(),
+                v.get("country")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .into(),
             )
         }
         _ => (0.0, 0.0, String::new(), String::new()),

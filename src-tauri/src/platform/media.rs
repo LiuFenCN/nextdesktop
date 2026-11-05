@@ -162,10 +162,7 @@ pub fn now_playing() -> Option<NowPlaying> {
         best: None,
     };
     unsafe {
-        EnumWindows(
-            Some(probe),
-            (&mut scan as *mut Scan) as isize,
-        );
+        EnumWindows(Some(probe), (&mut scan as *mut Scan) as isize);
     }
     scan.best.filter(|n| !n.label.is_empty())
 }
@@ -208,11 +205,20 @@ mod media_tests {
 
     #[test]
     fn strip_suffix_removes_app_and_site_tail() {
-        assert_eq!(strip_suffix("Bohemian Rhapsody - Queen - Spotify"), "Bohemian Rhapsody - Queen");
+        assert_eq!(
+            strip_suffix("Bohemian Rhapsody - Queen - Spotify"),
+            "Bohemian Rhapsody - Queen"
+        );
         assert_eq!(strip_suffix("某视频 - YouTube - Google Chrome"), "某视频");
-        assert_eq!(strip_suffix("README - File Explorer"), "README - File Explorer");
+        assert_eq!(
+            strip_suffix("README - File Explorer"),
+            "README - File Explorer"
+        );
         // Whitespace around the separator must not defeat the strip.
-        assert_eq!(strip_suffix("Song - Artist  -  foobar2000  "), "Song - Artist");
+        assert_eq!(
+            strip_suffix("Song - Artist  -  foobar2000  "),
+            "Song - Artist"
+        );
     }
 
     #[test]

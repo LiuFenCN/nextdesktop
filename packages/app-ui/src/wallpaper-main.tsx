@@ -6,6 +6,7 @@ import {
   DEFAULT_FX_CONFIG,
   scaleOccludersToCss,
   startFxLoop,
+  toneOfLuma,
   type FxConfig,
   type OccluderRect,
 } from "@nexdesk/shared";
@@ -52,9 +53,9 @@ function WallpaperView() {
     path: "",
   });
   const [imgError, setImgError] = useState<string>("");
-  const [lightWallpaper, setLightWallpaper] = useState(false);
   const [fxInfo, setFxInfo] = useState("fx: boot");
   const [layerEnabled, setLayerEnabled] = useState(false);
+  const [iconsHidden, setIconsHidden] = useState(true);
   const fxConfigRef = useRef<FxConfig>(DEFAULT_FX_CONFIG);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -66,6 +67,19 @@ function WallpaperView() {
   const [videoFrozen, setVideoFrozen] = useState(false);
 
   const mediaSrc = useMemo(() => toDisplaySrc(payload.path), [payload.path]);
+  // With native icons hidden, drawing the image here is both safe and much
+  // more robust than relying on a transparent WebView2 surface: a transparent
+  // engine window can composite as black for a frame after a box save or
+  // monitor change. When icons are visible we must not draw an opaque
+  // background: the window sits above Explorer's icon layer, so anything
+  // painted here covers them. Drop the background and let the OS desktop show
+  // through while the boxes stay interactive.
+  const drawWallpaperImage =
+    (payload.kind === "image" || payload.kind === "system_image") &&
+    layerEnabled &&
+    iconsHidden &&
+    !!mediaSrc;
+  const drawWallpaperBackground = layerEnabled && iconsHidden;
 
   useEffect(() => {
     void invoke<WallpaperPayload>("wallpaper_current")
@@ -81,12 +95,17 @@ function WallpaperView() {
         fxConfigRef.current = { ...DEFAULT_FX_CONFIG, ...c };
       })
       .catch(() => undefined);
-    void invoke<{ layerEnabled?: boolean }>("boxes_get")
+    void invoke<{
+      layerEnabled?: boolean;
+      hideIcons?: boolean;
+      iconsHidden?: boolean;
+    }>("boxes_get")
       .then((r) => {
         void invoke("page_log", {
-          msg: `[wallpaper-page] boxes_get layer=${r.layerEnabled}`,
+          msg: `[wallpaper-page] boxes_get layer=${r.layerEnabled} hideIcons=${r.hideIcons} iconsHidden=${r.iconsHidden}`,
         }).catch(() => {});
         setLayerEnabled(r.layerEnabled === true);
+        setIconsHidden(r.iconsHidden !== false);
       })
       .catch((e) => {
         void invoke("page_log", {
@@ -101,8 +120,18 @@ function WallpaperView() {
     const unFx = listen<FxConfig>("fx://config", (e) => {
       fxConfigRef.current = { ...DEFAULT_FX_CONFIG, ...e.payload };
     });
-    const unBoxes = listen<{ layerEnabled?: boolean }>("boxes://state", (e) => {
-      setLayerEnabled(e.payload.layerEnabled === true);
+    const unBoxes = listen<{ layerEnabled?: boolean; hideIcons?: boolean }>(
+      "boxes://state",
+      (e) => {
+        setLayerEnabled(e.payload.layerEnabled === true);
+      },
+    );
+    const unIcons = listen<{ hidden?: boolean }>("desktop://icons", (e) => {
+      const hidden = e.payload?.hidden === true;
+      setIconsHidden(hidden);
+      void invoke("page_log", {
+        msg: `[wallpaper-page] desktop icons ${hidden ? "hidden" : "visible"} — background ${hidden ? "painted" : "transparent"}`,
+      }).catch(() => {});
     });
     const unVideo = listen<{ playing: boolean; muted: boolean; volume: number }>(
       "wallpaper://video",
@@ -116,8 +145,33 @@ function WallpaperView() {
       void unWp.then((f) => f());
       void unFx.then((f) => f());
       void unBoxes.then((f) => f());
+      void unIcons.then((f) => f());
       void unVideo.then((f) => f());
       void unSuspend.then((f) => f());
+    };
+  }, []);
+
+  // Day/night for everything on this window. The launchpad can average a
+  // snapshot of the desktop because it captures while hidden; the wallpaper
+  // window is on screen permanently, so a capture would photograph the boxes
+  // themselves. Rust averages the wallpaper file instead and hands back one
+  // number, which keeps the boxes, their menus and the dock on the same tone.
+  const [light, setLight] = useState(false);
+  useEffect(() => {
+    const pull = () =>
+      void invoke<number | null>("theme_luma")
+        .then((l) => {
+          const tone = toneOfLuma(l);
+          setLight(tone === "light");
+          // The surfaces with no React state of their own — the box context
+          // menu, the scrollbars — key off this instead of being prop-drilled.
+          document.documentElement.dataset.tone = tone;
+        })
+        .catch(() => undefined);
+    pull();
+    const un = listen<WallpaperPayload>("wallpaper://changed", pull);
+    return () => {
+      void un.then((f) => f());
     };
   }, []);
 
@@ -135,38 +189,7 @@ function WallpaperView() {
     } else {
       el.pause();
     }
-  }, [payload.kind, payload.path, videoCtrl, videoFrozen]);
-
-  // Sample wallpaper luminance — boxes flip to light glass on bright images.
-  useEffect(() => {
-    if (payload.kind === "image" || payload.kind === "system_image") {
-      // Transparent mode — the OS shows the wallpaper, nothing to sample.
-      setLightWallpaper(false);
-      return;
-    }
-    if (!mediaSrc) return;
-    const img = new Image();
-    img.crossOrigin = "anonymous";
-    img.onload = () => {
-      try {
-        const c = document.createElement("canvas");
-        c.width = 32;
-        c.height = 32;
-        const g = c.getContext("2d");
-        if (!g) return;
-        g.drawImage(img, 0, 0, 32, 32);
-        const d = g.getImageData(0, 0, 32, 32).data;
-        let lum = 0;
-        for (let i = 0; i < d.length; i += 4) {
-          lum += 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-        }
-        setLightWallpaper(lum / (32 * 32 * 255) > 0.62);
-      } catch {
-        /* tainted canvas — keep dark glass */
-      }
-    };
-    img.src = mediaSrc;
-  }, [mediaSrc, payload.kind]);
+  }, [payload.kind, payload.path, videoCtrl, videoFrozen, iconsHidden]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -255,13 +278,27 @@ function WallpaperView() {
         background: "transparent",
       }}
     >
-      {/* Non-occluding mode: for image wallpapers the OS desktop (SPI) is the
-          visible background — desktop icons stay interactive. The engine only
-          draws the transparent FX canvas and the boxes. Gradient/color/video
-          still render here (they can't be expressed via SPI). */}
-      {payload.kind === "none" ||
-      payload.kind === "image" ||
-      payload.kind === "system_image" ? null : payload.kind === "color" ? (
+      {/* Image wallpapers are drawn here while native icons are hidden, so a
+          transparent WebView2 surface can never flash black behind the boxes.
+          With icons kept visible the OS desktop (SPI) remains the background,
+          keeping this window non-occluding. Gradient/color/video always render
+          here because SPI cannot express them. */}
+      {payload.kind === "none" || !drawWallpaperBackground ? null : drawWallpaperImage ? (
+        <img
+          src={mediaSrc}
+          alt=""
+          draggable={false}
+          onError={() => setImgError("壁纸图片加载失败")}
+          style={{
+            position: "absolute",
+            inset: 0,
+            width: "100%",
+            height: "100%",
+            objectFit: "cover",
+            pointerEvents: "none",
+          }}
+        />
+      ) : payload.kind === "image" || payload.kind === "system_image" ? null : payload.kind === "color" ? (
         // Seam-detection solid fill — edges turning red proves full coverage.
         <div
           style={{
@@ -306,10 +343,11 @@ function WallpaperView() {
           width: "100%",
           height: "100%",
           pointerEvents: "none",
+          display: drawWallpaperBackground ? "block" : "none",
         }}
       />
 
-      <BoxesLayer enabled={layerEnabled} light={lightWallpaper} />
+      <BoxesLayer enabled={layerEnabled} light={light} />
 
       {/* 左上角常驻调试条换成「只在失败时出现」的错误条：fps/preset/遮挡物这些
           数字现在由 `--selftest` 和 %TEMP%\nexdesk-boxes-debug.log 提供，桌面上

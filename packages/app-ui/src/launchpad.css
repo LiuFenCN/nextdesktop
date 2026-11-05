@@ -1,0 +1,1143 @@
+.lp-root {
+  --ink: #eef2f9;
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  padding: 0;
+  display: flex;
+  color: var(--ink);
+  overflow: hidden;
+  /* Transparent: the window is clipped to a rounded GDI region whose arc sits
+     ~2px OUTSIDE `.lp-panel`'s CSS arc (platform::windows::apply_round_region),
+     so the glass keeps its own anti-aliased edge and the desktop shows through
+     beyond the clip. The thin band between the two arcs is filled by the
+     `.lp-corner` tiles below — a 2px sliver of a freshly captured desktop
+     photo is invisible, where a 2px sliver of flat black would not be. */
+  background: transparent;
+  user-select: none;
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+/* The desktop under the launchpad's four rounded corners.
+   A WebView2 windowed controller is NOT per-pixel transparent on Windows: the
+   host window's own painted surface shows wherever the page is transparent,
+   and Tauri paints that surface opaque black. Rust clips the window to a
+   rounded GDI region so the black never reaches the desktop, and cuts that
+   clip ~2px outside the CSS arc so the browser's anti-aliased glass edge
+   survives (a GDI region is 1-bit — on the arc itself it reads as a
+   staircase, which is the "锯齿"). These tiles cover the 2px band left over
+   between the two arcs. Rust grabs them off the screen while the launchpad is
+   still hidden and hands them to the page as data URLs, at 1:1 device pixels. */
+.lp-corner {
+  position: absolute;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+}
+/* The launchpad draws ONE glass layer. Not two, not three.
+
+   It used to be `.lp-panel` > `.lp-glass` > (`.lp-backdrop` + `.lp-tint`) —
+   three stacked full-window boxes that all had to be clipped by the same 22px
+   arc. A CSS background image is always clipped by the element's border-radius,
+   so a single box is exact; three boxes meant three chances to disagree about
+   where the arc is, and the corner read as a dark plate with a second rounded
+   sheet floating on top of it — "感觉有两层", and different at every corner.
+
+   So there is one clip: `.lp-panel` is the rounded box, and the wallpaper
+   bitmap (`.lp-behind`) and the tint stack (`.lp-glass`) are absolutely
+   positioned *children* of it. `overflow: hidden` + the radius clip both of
+   them at once, so no layer can disagree with another about where the arc is. */
+.lp-panel {
+  position: relative;
+  /* Above the `.lp-corner` desktop tiles. */
+  z-index: 1;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  /* CSS owns the radius: DWM rounding is explicitly disabled for this window
+     (platform::windows::disable_window_rounding), because DWM clipped it to
+     its own ~8px arc and cut the 22px corners off mid-arc. */
+  overflow: hidden;
+  border-radius: var(--glass-radius);
+  /* No `border` on the panel itself: a layout border shrinks the padding box
+     that `overflow: hidden` clips the glass backdrop to, leaving a 1px strip
+     with no glass under it — that unlit strip was the "fat border". The edge
+     is left to the glass gradient alone; see the note above. */
+  border: 0;
+  /* Plate under everything; visible on its own only before a snapshot exists.
+     It used to be opaque `#14171c` — that was the "看不到启动台背后的东西"
+     complaint, an opaque plate flattens the glass no matter what sits on top. */
+  background-color: rgba(15, 17, 22, 0.26);
+  /* Lighter tint than the shared `--glass-tint`: the launchpad now sits on
+     the captured desktop snapshot, and the old alpha (.42-.64) buried it.
+     Scoped here so the settings panel keeps its more opaque material.
+     These alphas are the ONLY darkener now — the snapshot keeps the
+     desktop's true brightness — so they sit between the old buried-it
+     values and the see-through ones: bright wallpapers still read as glass,
+     white labels stay legible over them. */
+  --glass-tint: linear-gradient(
+    150deg,
+    rgba(58, 62, 70, 0.20) 0%,
+    rgba(26, 29, 36, 0.28) 46%,
+    rgba(8, 10, 14, 0.40) 100%
+  );
+  /* `--glass-sheen` deliberately not used: its 1px top highlight stacked on
+     top of the 1px rim (89 vs 38 luminance, measured) and read as a fat top
+     border that thinned out around the arc. `.lp-tint` already lays a
+     soft radial highlight along the top, which is what macOS does. */
+  /* NO drop shadow here — a shadow cannot leave the window.
+
+     The panel *is* the window (`100vw/100vh`, no padding), and a box-shadow
+     paints outside the border box. The window bounds clip it, so the only
+     place it can still land is the four corner notches — the pixels the
+     rounded clip gives back. There it shows up as a grey, *square-cornered*
+     haze hugging the arc: measured 235 vs 255 on white in a headless repro,
+     and every 1px stroke tried here measured +40 top / +3 sides because the
+     top edge has no notch to fill while the arc and sides sat under shadow.
+
+     An outer shadow is only paintable if the window is larger than the glass,
+     which would mean an invisible click-eating gutter around the whole
+     launchpad. Elevation comes from the tint gradient and the top highlight
+     instead; the desktop supplies the contrast. */
+  box-shadow: none;
+  isolation: isolate;
+}
+/* No stroke on the panel.
+
+   Everything that was tried here — the panel's own `border`, an inset shadow,
+   a pseudo-element border, inset by 0/1/2px, on the panel or on the root —
+   came out uneven in this environment: measured 1px-line luminance gains of
+   +40 on the top edge, +13 bottom, +8 left, +3 right, i.e. the border "exists"
+   at the top and dissolves around the arc and down the sides. That asymmetry
+   is what read as "the border is too wide / the corner is wrong", so the edge
+   is defined the way macOS defines it: by the glass itself, the soft top
+   highlight below, and the rounded avatar. The corner was the real defect —
+   DWM used to clip this window to its own ~8px arc and cut the 22px corners
+   off; that is fixed in platform::windows::disable_window_rounding.
+   `--glass-hairline` stays in glass.css for the box/menu material. */
+/* One layer means one clip. Everything below is content and sits above the
+   panel's own background; nothing else in this window paints a full-window
+   rectangle. */
+.lp-panel > * {
+  position: relative;
+  z-index: 2;
+}
+/* The glass, in two child layers under the content — both clipped by the
+   panel's own `overflow: hidden` + radius, so neither can show an edge the
+   other doesn't (which is what the old `.lp-glass`/`.lp-backdrop`/`.lp-tint`
+   *sibling* stack got wrong).
+
+   `.lp-behind` is the desktop snapshot Rust BitBlts from under the window
+   while the launchpad is still hidden (platform::windows::capture_behind_snapshot),
+   blurred and kept at true brightness. It is an <img> and not a
+   `background-image: var(--lp-behind)` because on this WebView2 build the
+   custom-property form made the panel's whole computed `background-image`
+   list collapse to `none` — the log showed the 27 KB data URL sitting on the
+   element and the rule present in the CSSOM, yet `getComputedStyle` returned
+   `none`. An <img> has no such parsing step, and the corner tiles already
+   prove data URLs decode here.
+
+   Position/size come from the payload inline (device px / dpr), offset by
+   `-margin` because the capture covers the window rect *plus* the blur
+   margin, so the window's top-left sits inside the bitmap.
+
+   The box view hides both layers from JSX, NOT with a
+   `.lp-panel.boxopen .lp-behind { display: none }` rule: esbuild's rule
+   merger folded that into a prefix-less `.lp-behind{display:none}` and the
+   backdrop vanished everywhere (getBoundingClientRect 0x0@0,0 was the tell). */
+.lp-panel > .lp-behind {
+  position: absolute;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+}
+/* The material on top of the snapshot: the tint, the 115deg sheen and the two
+   soft radials — the same stack the panel used to carry itself. */
+.lp-panel > .lp-glass {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background-image: var(--glass-tint),
+    linear-gradient(115deg, rgba(255,255,255,.10) 0%, transparent 26%, transparent 68%, rgba(255,255,255,.045) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(255,255,255,.06), transparent 64%),
+    radial-gradient(70% 50% at 6% 100%, rgba(150,185,255,.06), transparent 70%);
+}
+@keyframes lpPanelIn {
+  from { opacity: 0; transform: translateY(18px) scale(.982); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes lpTileIn {
+  from { opacity: 0; transform: translateY(8px) scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes lpMenuPop {
+  from { opacity: 0; transform: translateY(-6px) scale(.96); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes lpFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+/* Arrival cascade. The window is prewarmed and merely toggled visible, so this
+   is re-armed by adding `lp-in` on each `nexdesk://start-refresh` — a bare
+   `animation` on the panel would only ever play during warm-up.
+
+   The PANEL fades only — no translate, no scale. Both are fatal here:
+   `.lp-panel` fills the window exactly, so any transform pulls its corners (and
+   its square outline) *inward*, away from the window edge, where neither the
+   panel's `overflow: hidden` nor the window's rounded region can reach them.
+   For the ~300ms of `scale(.982)` + `translateY(18px)` the launchpad therefore
+   shows four square corners floating inside the window — which is exactly the
+   "还是能看到直角" that survived every static capture: screenshots are always
+   taken after the animation has settled. Opacity is the one property that
+   cannot move a corner. Tiles keep their slide: they are small, round, and
+   never touch the window edge. */
+.lp-in .lp-panel { animation: lpFadeIn 180ms var(--ease-mac-out) both; }
+.lp-in .lp-boxtile,
+.lp-in .lp-tile { animation: lpTileIn .3s var(--ease-mac-out) both; }
+.lp-in .lp-boxtile:nth-child(1), .lp-in .lp-tile:nth-child(1) { animation-delay: 24ms; }
+.lp-in .lp-boxtile:nth-child(2), .lp-in .lp-tile:nth-child(2) { animation-delay: 42ms; }
+.lp-in .lp-boxtile:nth-child(3), .lp-in .lp-tile:nth-child(3) { animation-delay: 60ms; }
+.lp-in .lp-boxtile:nth-child(4), .lp-in .lp-tile:nth-child(4) { animation-delay: 78ms; }
+.lp-in .lp-boxtile:nth-child(5), .lp-in .lp-tile:nth-child(5) { animation-delay: 96ms; }
+.lp-in .lp-boxtile:nth-child(6), .lp-in .lp-tile:nth-child(6) { animation-delay: 114ms; }
+.lp-in .lp-boxtile:nth-child(7), .lp-in .lp-tile:nth-child(7) { animation-delay: 132ms; }
+.lp-in .lp-boxtile:nth-child(8), .lp-in .lp-tile:nth-child(8) { animation-delay: 150ms; }
+.lp-in .lp-boxtile:nth-child(n+9), .lp-in .lp-tile:nth-child(n+9) { animation-delay: 168ms; }
+@media (prefers-reduced-motion: reduce) {
+  .lp-in .lp-panel, .lp-in .lp-tile, .lp-in .lp-boxtile { animation: none; }
+}
+
+.lp-head {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 28px 34px 14px;
+}
+.lp-search {
+  position: relative;
+  flex: 0 1 760px;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 54px;
+  padding: 0 20px;
+  border-radius: 17px;
+  border: 1px solid rgba(255,255,255,.16);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.11), rgba(255,255,255,.025)),
+    rgba(8,10,14,.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.18),
+    0 8px 24px rgba(0,0,0,.12);
+  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease;
+}
+.lp-search:focus-within {
+  border-color: rgba(190,215,255,.50);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.035)),
+    rgba(8,10,14,.10);
+  box-shadow: 0 0 0 3px rgba(140,180,255,.10), inset 0 1px 0 rgba(255,255,255,.22);
+}
+.lp-search svg { flex: none; opacity: .58; }
+.lp-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: #f3f6fb;
+  font: inherit;
+  font-size: 15px;
+  letter-spacing: .01em;
+}
+.lp-search input::placeholder { color: rgba(232,238,250,.42); }
+.lp-clear {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(255,255,255,.14);
+  color: #eaf0fa;
+  font-size: 15px;
+  line-height: 24px;
+  cursor: pointer;
+}
+.lp-clear:hover { background: rgba(255,255,255,.24); }
+
+.lp-tools {
+  position: absolute;
+  right: 34px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.lp-tools > .lp-btn { display: none; }
+.lp-addwrap { position: relative; }
+.lp-btn {
+  height: 50px;
+  padding: 0 20px;
+  border-radius: 15px;
+  border: 1px solid rgba(255,255,255,.16);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.13), rgba(255,255,255,.02)),
+    rgba(255,255,255,.02);
+  color: #eef3fb;
+  font-size: 13.5px;
+  letter-spacing: .02em;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.18);
+  transition: background .15s ease, border-color .15s ease, transform .12s ease;
+  white-space: nowrap;
+}
+.lp-btn:hover { background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.27); }
+.lp-btn:active { transform: scale(.97); transition-duration: 90ms; }
+.lp-btn-add {
+  border-color: rgba(255,255,255,.18);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.09), rgba(255,255,255,.018)),
+    rgba(255,255,255,.025);
+}
+.lp-btn-add:hover { background: rgba(255,255,255,.13); }
+.lp-btn-add.on { border-color: rgba(255,255,255,.38); background: rgba(255,255,255,.14); }
+.lp-plus { font-size: 16px; margin-right: 6px; opacity: .9; }
+
+.lp-menu {
+  position: absolute;
+  top: calc(100% + 9px);
+  right: 0;
+  z-index: 60;
+  min-width: 216px;
+  padding: 6px;
+  border-radius: var(--glass-radius-sm, 14px);
+  border: 0;
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.02)),
+    rgba(14,17,22,.94);
+  transform-origin: top right;
+  animation: lpMenuPop var(--dur-fast) var(--ease-mac-out) both;
+  box-shadow: 0 26px 60px rgba(0,0,0,.48), var(--glass-rim), inset 0 1px 0 rgba(255,255,255,.14);
+  animation: lpFadeIn .12s ease;
+}
+.lp-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: #e7edf7;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.lp-menu button:hover { background: rgba(255,255,255,.09); }
+.lp-menu .sep { height: 1px; margin: 5px 8px; background: rgba(255,255,255,.09); }
+.lp-menu small { opacity: .45; font-size: 11px; margin-left: auto; }
+
+.lp-body {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: 8px 34px 2px;
+}
+.lp-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.lp-boxrow {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 2px 2px 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.lp-boxrow::-webkit-scrollbar { height: 0; }
+.lp-boxtile {
+  all: unset;
+  box-sizing: border-box;
+  flex: none;
+  width: 104px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 6px 6px;
+  border-radius: 16px;
+  border: 1px solid rgba(255,255,255,.09);
+  background: linear-gradient(180deg, rgba(255,255,255,.055), rgba(255,255,255,.015));
+  cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, transform .12s ease;
+}
+.lp-boxtile:hover {
+  background: rgba(255,255,255,.09);
+  border-color: rgba(160,195,255,.32);
+}
+.lp-boxtile:active { transform: scale(.96); }
+.lp-boxico {
+  width: 46px;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  filter: drop-shadow(0 4px 7px rgba(0,0,0,.36));
+}
+.lp-boxmeta {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1.1;
+  color: rgba(226,236,250,.42);
+  pointer-events: none;
+}
+.lp-boxview {
+  /* Fills `.lp-boxscrim`, which is the whole window. It is only ever rendered
+     while a box is open, so there is no smaller "modal" size to keep. */
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  /* NO radius here. The box view fills the panel (boxopen mode), and the
+     panel already clips with `--glass-radius`. This used to carry its own
+     38px arc + gradient, which stacked a *second* rounded silhouette on the
+     panel's 22px one — the visible band of wallpaper between the two arcs is
+     the "多层圆角" report. One element, one arc: the panel. */
+  border-radius: 0;
+  border: 0;
+  background:
+    radial-gradient(120% 80% at 14% -12%, rgba(255,255,255,.17), transparent 44%),
+    radial-gradient(90% 70% at 100% 108%, rgba(125,165,235,.10), transparent 60%),
+    /* Same alpha ramp as the panel's `--glass-tint`: the box view IS what the
+       user normally sees (a box is auto-opened whenever boxes exist), so it
+       gets the identical material over the `.lp-behind` snapshot. The old
+       .40/.50/.62 stacked on top of the snapshot buried it — "根本不是液态玻璃". */
+    linear-gradient(150deg, rgba(58,62,70,.20) 0%, rgba(26,29,36,.28) 46%, rgba(8,10,14,.40) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.16),
+    inset 0 -1px 0 rgba(255,255,255,.03);
+}
+.lp-boxhead {
+  position: relative;
+  z-index: 6;
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr minmax(320px, 760px) 1fr;
+  align-items: center;
+  gap: 14px;
+  padding: 28px 34px 14px;
+}
+.lp-boxhead .lp-boxback {
+  grid-column: 1;
+  justify-self: start;
+}
+.lp-boxhead .lp-search {
+  grid-column: 2;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+}
+.lp-boxhead .lp-addwrap {
+  grid-column: 3;
+  justify-self: end;
+}
+.lp-boxview .lp-picker-head,
+.lp-boxview .lp-boxpath,
+.lp-boxview .lp-boxacts {
+  display: none;
+}
+.lp-boxbadge {
+  flex: none;
+  padding: 5px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(150,185,255,.26);
+  background: rgba(96,140,230,.18);
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(220,233,255,.8);
+}
+.lp-boxback {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.12);
+  background: rgba(255,255,255,.06);
+  color: #e9eff9;
+  font-size: 20px;
+  line-height: 26px;
+  cursor: pointer;
+}
+.lp-boxback:hover { background: rgba(255,255,255,.16); }
+.lp-boxpath {
+  flex: none;
+  padding: 0 20px 10px;
+  font-size: 11px;
+  color: rgba(226,236,250,.42);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lp-boxtabs {
+  flex: none;
+  display: flex;
+  gap: 6px;
+  padding: 0 20px 9px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.lp-boxtabs::-webkit-scrollbar { height: 0; }
+.lp-boxtab {
+  all: unset;
+  box-sizing: border-box;
+  flex: none;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 5px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(255,255,255,.1);
+  background: rgba(255,255,255,.04);
+  color: rgba(226,236,250,.6);
+  font-size: 11px;
+  cursor: pointer;
+}
+.lp-boxtab:hover { background: rgba(255,255,255,.1); color: #eef4ff; }
+.lp-boxtab.on {
+  border-color: rgba(150,185,255,.42);
+  background: rgba(96,140,230,.24);
+  color: #f1f6ff;
+}
+.lp-boxtab-add {
+  width: 30px;
+  padding: 0;
+  text-align: center;
+  font-size: 15px;
+  color: rgba(200,218,245,.65);
+}
+.lp-childrow {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 0 20px 10px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.lp-childrow::-webkit-scrollbar { height: 0; }
+.lp-childbox {
+  all: unset;
+  box-sizing: border-box;
+  flex: none;
+  width: 118px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 7px 6px 6px;
+  border-radius: 13px;
+  border: 1px solid rgba(160,195,255,.22);
+  background: linear-gradient(180deg, rgba(96,140,230,.16), rgba(255,255,255,.02));
+  cursor: pointer;
+}
+.lp-childbox:hover {
+  border-color: rgba(170,205,255,.48);
+  background: rgba(96,140,230,.26);
+}
+.lp-childbox > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: #eaf1fc;
+}
+.lp-childbox > i {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 9px;
+  font-style: normal;
+  color: rgba(210,226,248,.44);
+}
+.lp-boxgrid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(5, minmax(0, 1fr));
+  gap: 2px 4px;
+  padding: 0 22px 6px;
+  overflow: hidden;
+  animation: lpFadeIn .18s ease;
+}
+.lp-boxgrid .lp-tile { max-width: 156px; }
+.lp-boxfoot {
+  flex: none;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 0 14px;
+}
+.lp-boxacts {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 0 20px 16px;
+}
+.lp-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-rows: repeat(5, minmax(0, 1fr));
+  gap: 2px 4px;
+  align-content: stretch;
+  animation: lpFadeIn .18s ease;
+}
+.lp-edge {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  width: 54px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 30px;
+  line-height: 1;
+  color: rgba(240, 246, 255, .92);
+  background: rgba(18, 24, 38, .55);
+  border: 1px solid rgba(255, 255, 255, .16);
+  border-radius: 18px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, .34);
+  backdrop-filter: blur(10px);
+  animation: lpFadeIn .12s ease;
+  cursor: copy;
+}
+.lp-edge-left { left: 2px; }
+.lp-edge-right { right: 2px; }
+.lp-edge:hover { background: rgba(52, 92, 160, .72); }
+.lp-tile {
+  all: unset;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: 156px;
+  justify-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 4px;
+  border-radius: 17px;
+  cursor: pointer;
+  animation: lpTileIn .26s both;
+  transition: background .14s ease, box-shadow .14s ease, transform .12s ease;
+}
+.lp-tile:hover {
+  background: rgba(255,255,255,.085);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.07);
+}
+.lp-tile:active { transform: scale(.955); transition-duration: 90ms; }
+.lp-tile.dragging { opacity: .32; transform: scale(.94); }
+.lp-tile.over {
+  background: rgba(104,156,255,.18);
+  box-shadow: inset 0 0 0 1.5px rgba(132,178,255,.55), 0 6px 18px rgba(40,90,190,.18);
+}
+.lp-ico {
+  width: 56px;
+  height: 56px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  filter: drop-shadow(0 4px 7px rgba(0,0,0,.36));
+  transition: transform .16s cubic-bezier(.2,.9,.3,1.3);
+}
+.lp-tile:hover .lp-ico { transform: translateY(-2px) scale(1.06); }
+.lp-ico img { width: 100%; height: 100%; object-fit: contain; }
+.lp-label {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.2;
+  color: rgba(240,245,252,.92);
+  text-shadow: 0 1px 3px rgba(0,0,0,.55);
+  pointer-events: none;
+}
+.lp-tile:hover .lp-label { color: #fff; }
+
+.lp-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding-bottom: 40px;
+  animation: lpFadeIn .2s ease;
+}
+.lp-empty .dots { display: grid; grid-template-columns: repeat(3, 10px); gap: 5px; margin-bottom: 6px; opacity: .34; }
+.lp-empty .dots span { width: 10px; height: 10px; border-radius: 3px; background: #fff; }
+.lp-empty h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: .01em; }
+.lp-empty p { margin: 0; font-size: 12.5px; color: rgba(230,238,250,.5); }
+.lp-empty .acts { display: flex; gap: 8px; margin-top: 10px; }
+
+.lp-foot {
+  position: relative;
+  z-index: 4;
+  flex: none;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 28px;
+}
+.lp-note {
+  display: none;
+}
+.lp-count {
+  display: none;
+}
+.lp-pager { display: flex; align-items: center; gap: 14px; }
+.lp-pager button {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.12);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.075), rgba(255,255,255,.015)),
+    rgba(255,255,255,.02);
+  color: #eef3fb;
+  font-size: 22px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.12);
+  transition: background .14s ease, border-color .14s ease;
+}
+.lp-pager button:hover:not(:disabled) { background: rgba(255,255,255,.15); border-color: rgba(255,255,255,.3); }
+.lp-pager button:disabled { opacity: .2; cursor: default; }
+.lp-pages { min-width: 58px; text-align: center; font-size: 13px; letter-spacing: .12em; color: rgba(236,243,253,.68); }
+
+.lp-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 26px;
+  background: rgba(6,8,12,.5);
+  /* The scrim is a child of `.lp-root`, i.e. OUTSIDE the panel's rounded
+     clip — without this its dark film squares off the four corner notches
+     and the picker reads as a second rounded sheet on a dark plate. Match
+     the panel's arc so the whole window keeps one silhouette. */
+  border-radius: var(--glass-radius);
+  animation: lpFadeIn .14s ease;
+}
+/* A box is a launchpad page, not a modal: while it is open the launchpad
+   chrome gives way to the box content, and clicking empty space does nothing. */
+.lp-root.boxopen {
+  padding: 0;
+}
+.lp-panel.boxopen {
+  border-radius: var(--glass-radius);
+  border: 0;
+  animation: none;
+}
+.lp-panel.boxopen .lp-head,
+.lp-panel.boxopen .lp-body,
+.lp-panel.boxopen .lp-foot {
+  display: none;
+}
+/* The box is a launchpad page, not a modal — so it must not travel with the
+   picker scrim's dark film. `.lp-boxscrim` used to carry `lp-scrim` too, and
+   `.lp-scrim` is `rgba(6,8,12,.5)` at `z-index:90` over the whole window. The
+   override that was supposed to clear it (`.lp-panel.boxopen .lp-boxscrim`)
+   never matched: the element is a *sibling* of `.lp-panel`, so that 50% black
+   film sat on top of the desktop snapshot and the panel read as a flat grey
+   plate no matter how light the tint stack got.
+   It clips itself to the panel's arc because it is outside the panel and gets
+   no `overflow` help from it. */
+.lp-boxscrim {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  padding: 0;
+  background: transparent;
+  border-radius: var(--glass-radius);
+  overflow: hidden;
+  animation: none;
+}
+.lp-picker {
+  width: min(760px, 92vw);
+  height: min(620px, 88vh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 20px;
+  border: 1px solid rgba(255,255,255,.15);
+  background: linear-gradient(160deg, rgba(42,46,54,.98), rgba(19,21,27,.99));
+  box-shadow: 0 40px 90px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.1);
+}
+.lp-picker-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 18px 10px;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.lp-picker-head span { flex: 1; }
+.lp-x {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,.12);
+  background: rgba(255,255,255,.06);
+  color: #e9eff9;
+  font-size: 17px;
+  cursor: pointer;
+}
+.lp-x:hover { background: rgba(255,255,255,.16); }
+.lp-picker .lp-search { flex: none; margin: 0 18px 10px; height: 42px; }
+.lp-picker-list { flex: 1; overflow-y: auto; padding: 0 12px 14px; }
+.lp-pick-row {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 7px 8px;
+  border-radius: 10px;
+}
+.lp-pick-row:hover { background: rgba(255,255,255,.06); }
+.lp-pick-row .lp-letter {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.24);
+}
+.lp-pick-name { flex: 1; min-width: 0; }
+.lp-pick-name b { display: block; font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lp-pick-name i { display: block; font-style: normal; font-size: 10.5px; opacity: .4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lp-pick-act {
+  flex: none;
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,.14);
+  background: rgba(255,255,255,.06);
+  color: #eaf0f9;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.lp-pick-act:hover:not(:disabled) { background: rgba(255,255,255,.14); }
+.lp-pick-act:disabled { opacity: .38; cursor: default; }
+.lp-pick-empty { padding: 40px; text-align: center; font-size: 12.5px; opacity: .45; }
+
+.lp-ctx {
+  position: fixed;
+  z-index: 100;
+  min-width: 196px;
+  padding: 6px;
+  border-radius: 13px;
+  border: 1px solid rgba(255,255,255,.15);
+  background: rgba(22,25,32,.98);
+  box-shadow: 0 22px 48px rgba(0,0,0,.58), inset 0 1px 0 rgba(255,255,255,.08);
+  animation: lpFadeIn .1s ease;
+}
+.lp-ctx button {
+  display: block;
+  width: 100%;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #e7edf7;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.lp-ctx button:hover { background: rgba(255,255,255,.09); }
+.lp-ctx button.danger { color: #ff9c9c; }
+.lp-ctx .sep { height: 1px; margin: 5px 8px; background: rgba(255,255,255,.09); }
+
+.lp-drop {
+  position: fixed;
+  inset: 14px;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  border-radius: 26px;
+  border: 2px dashed rgba(138,180,255,.65);
+  background: rgba(48,86,150,.22);
+  color: #eaf2ff;
+  font-size: 16px;
+  letter-spacing: .05em;
+  pointer-events: none;
+  animation: lpFadeIn .12s ease;
+  backdrop-filter: blur(2px);
+}
+.lp-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 34px;
+  transform: translateX(-50%);
+  z-index: 120;
+  max-width: 70vw;
+  padding: 9px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,.16);
+  background: rgba(18,21,28,.94);
+  color: #eef3fb;
+  font-size: 12.5px;
+  box-shadow: 0 16px 40px rgba(0,0,0,.5);
+  animation: lpFadeIn .14s ease;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- Day mode: light glass, dark ink -------------------------------
+
+   The tint is deliberately light enough to stay "liquid glass", so on a bright
+   wallpaper the plate renders above mid-grey and the white 12.5px labels wash
+   out ("字看不清啊"). There is no user-facing day/night switch, so the
+   launchpad picks its own material from the desktop it captured:
+   start-main.tsx sets `data-tone="light"` when the mean luma of the blurred
+   snapshot is above 138 — the crossover where dark ink beats white ink on the
+   tinted plate — and the rules below repaint the surface for it. Floating
+   layers with their own near-opaque dark background (menus, context menu, the
+   app picker, the toast) are intentionally NOT overridden: they keep their own
+   contrast regardless of what is behind the panel. */
+
+.lp-root[data-tone="light"] {
+  --ink: #0f1621;
+}
+
+.lp-root[data-tone="light"] .lp-panel {
+  --glass-tint: linear-gradient(
+    150deg,
+    rgba(255, 255, 255, 0.52) 0%,
+    rgba(247, 250, 254, 0.40) 46%,
+    rgba(226, 233, 243, 0.44) 100%
+  );
+  background-color: rgba(248, 250, 253, 0.34);
+}
+
+.lp-root[data-tone="light"] .lp-boxview {
+  /* Lighter than the panel tint on purpose: this gradient sits ON TOP of the
+     panel's `--glass-tint`, and two half-white layers compound into a flat
+     white plate. Keeping this one low leaves the wallpaper readable. */
+  background:
+    radial-gradient(120% 80% at 14% -12%, rgba(255,255,255,.30), transparent 44%),
+    radial-gradient(90% 70% at 100% 108%, rgba(150,180,235,.12), transparent 60%),
+    linear-gradient(
+      150deg,
+      rgba(255, 255, 255, 0.20) 0%,
+      rgba(247, 250, 254, 0.14) 46%,
+      rgba(224, 231, 242, 0.18) 100%
+    );
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.75),
+    inset 0 -1px 0 rgba(20,30,45,.06);
+}
+
+/* Search field */
+.lp-root[data-tone="light"] .lp-head .lp-search,
+.lp-root[data-tone="light"] .lp-boxhead .lp-search {
+  border-color: rgba(20,30,45,.14);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.58), rgba(255,255,255,.30)),
+    rgba(255,255,255,.22);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.8),
+    0 8px 24px rgba(20,30,50,.10);
+}
+.lp-root[data-tone="light"] .lp-head .lp-search:focus-within,
+.lp-root[data-tone="light"] .lp-boxhead .lp-search:focus-within {
+  border-color: rgba(70,125,215,.55);
+  box-shadow: 0 0 0 3px rgba(70,125,215,.14), inset 0 1px 0 rgba(255,255,255,.85);
+}
+.lp-root[data-tone="light"] .lp-search input { color: #131a24; }
+.lp-root[data-tone="light"] .lp-search input::placeholder { color: rgba(22,32,46,.46); }
+.lp-root[data-tone="light"] .lp-head .lp-clear {
+  background: rgba(20,30,45,.10);
+  color: #1a2433;
+}
+.lp-root[data-tone="light"] .lp-head .lp-clear:hover { background: rgba(20,30,45,.18); }
+
+/* Header buttons */
+.lp-root[data-tone="light"] .lp-btn {
+  border-color: rgba(20,30,45,.14);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,.22)),
+    rgba(255,255,255,.16);
+  color: #131a24;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.85);
+}
+.lp-root[data-tone="light"] .lp-btn:hover {
+  background: rgba(255,255,255,.65);
+  border-color: rgba(20,30,45,.24);
+}
+.lp-root[data-tone="light"] .lp-btn-add {
+  border-color: rgba(20,30,45,.16);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,.2)),
+    rgba(255,255,255,.14);
+}
+.lp-root[data-tone="light"] .lp-btn-add:hover { background: rgba(255,255,255,.66); }
+.lp-root[data-tone="light"] .lp-btn-add.on {
+  border-color: rgba(70,125,215,.45);
+  background: rgba(90,140,230,.18);
+}
+
+/* Box row (main page) */
+.lp-root[data-tone="light"] .lp-boxtile {
+  border-color: rgba(20,30,45,.10);
+  background: linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,.2));
+}
+.lp-root[data-tone="light"] .lp-boxtile:hover {
+  background: rgba(255,255,255,.66);
+  border-color: rgba(70,125,215,.35);
+}
+.lp-root[data-tone="light"] .lp-boxmeta { color: rgba(22,32,46,.52); }
+
+/* Box view chrome */
+.lp-root[data-tone="light"] .lp-boxbadge {
+  border-color: rgba(70,125,215,.30);
+  background: rgba(90,140,230,.16);
+  color: rgba(18,44,88,.88);
+}
+.lp-root[data-tone="light"] .lp-boxback {
+  border-color: rgba(20,30,45,.14);
+  background: rgba(255,255,255,.45);
+  color: #16202e;
+}
+.lp-root[data-tone="light"] .lp-boxback:hover { background: rgba(255,255,255,.72); }
+.lp-root[data-tone="light"] .lp-boxpath { color: rgba(22,32,46,.52); }
+.lp-root[data-tone="light"] .lp-boxtab {
+  border-color: rgba(20,30,45,.12);
+  background: rgba(255,255,255,.42);
+  color: rgba(22,32,46,.66);
+}
+.lp-root[data-tone="light"] .lp-boxtab:hover {
+  background: rgba(255,255,255,.68);
+  color: #0d1725;
+}
+.lp-root[data-tone="light"] .lp-boxtab.on {
+  border-color: rgba(70,125,215,.42);
+  background: rgba(90,140,230,.20);
+  color: #0b1a33;
+}
+.lp-root[data-tone="light"] .lp-boxtab-add { color: rgba(28,48,80,.62); }
+.lp-root[data-tone="light"] .lp-childbox {
+  border-color: rgba(70,125,215,.26);
+  background: linear-gradient(180deg, rgba(90,140,230,.14), rgba(255,255,255,.35));
+}
+.lp-root[data-tone="light"] .lp-childbox:hover {
+  border-color: rgba(70,125,215,.5);
+  background: rgba(90,140,230,.22);
+}
+.lp-root[data-tone="light"] .lp-childbox > span { color: #101a28; }
+.lp-root[data-tone="light"] .lp-childbox > i { color: rgba(22,32,46,.55); }
+
+/* Tiles */
+.lp-root[data-tone="light"] .lp-tile:hover {
+  background: rgba(255,255,255,.44);
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.62);
+}
+.lp-root[data-tone="light"] .lp-tile.over {
+  background: rgba(70,130,230,.20);
+  box-shadow: inset 0 0 0 1.5px rgba(70,130,230,.55), 0 6px 18px rgba(40,90,190,.14);
+}
+.lp-root[data-tone="light"] .lp-label {
+  color: rgba(15,22,33,.94);
+  text-shadow: 0 1px 2px rgba(255,255,255,.8);
+}
+.lp-root[data-tone="light"] .lp-tile:hover .lp-label { color: #000; }
+.lp-root[data-tone="light"] .lp-edge {
+  color: #16202e;
+  background: rgba(250,252,255,.72);
+  border-color: rgba(20,30,45,.14);
+  box-shadow: 0 10px 26px rgba(20,30,50,.22);
+}
+.lp-root[data-tone="light"] .lp-edge:hover { background: rgba(255,255,255,.9); }
+
+/* Empty state + pager */
+.lp-root[data-tone="light"] .lp-empty .dots span { background: rgba(20,30,45,.38); }
+.lp-root[data-tone="light"] .lp-empty p { color: rgba(22,32,46,.6); }
+.lp-root[data-tone="light"] .lp-pager button {
+  border-color: rgba(20,30,45,.14);
+  background:
+    linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,.22)),
+    rgba(255,255,255,.16);
+  color: #16202e;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.85);
+}
+.lp-root[data-tone="light"] .lp-pager button:hover:not(:disabled) {
+  background: rgba(255,255,255,.68);
+  border-color: rgba(20,30,45,.26);
+}
+.lp-root[data-tone="light"] .lp-pager button:disabled { opacity: .32; }
+.lp-root[data-tone="light"] .lp-pages { color: rgba(22,32,46,.62); }
+
+/* The picker's dimming film: a dark film over a light panel just looks dirty. */
+.lp-root[data-tone="light"] .lp-scrim { background: rgba(28,36,50,.30); }
+
+/* Popovers keep their own dark material, so they must keep their light ink:
+   without this their inherited `--ink` turns dark-on-dark. */
+.lp-root[data-tone="light"] .lp-picker,
+.lp-root[data-tone="light"] .lp-ctx,
+.lp-root[data-tone="light"] .lp-menu,
+.lp-root[data-tone="light"] .lp-toast,
+.lp-root[data-tone="light"] .lp-drop {
+  color: #eef3fb;
+}
+
+

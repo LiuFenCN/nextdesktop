@@ -61,9 +61,19 @@ pub struct DesktopBoxDto {
     pub collapsed: bool,
     /// Optional accent color, "" = default (#RRGGBB).
     pub accent: String,
+    /// Sub-classification: only list this file family ("image", "video", ...).
+    /// Empty = the whole folder. Lives in the DTO so a boxes round-trip (drag,
+    /// rename, theme save) does not drop it.
+    #[serde(default)]
+    pub filter: String,
     /// Merged labels (KuTea tabs). Empty = single-folder box.
     #[serde(default)]
     pub tabs: Vec<BoxTab>,
+    /// Icon-grid cell size in px (Ctrl+wheel in a box walks the ladder the page
+    /// defines). 0 = the page default; it lives in the DTO for the same reason
+    /// `filter` does — a boxes round trip must not drop it.
+    #[serde(default)]
+    pub icon_size: u32,
 }
 
 impl Default for DesktopBoxDto {
@@ -82,7 +92,9 @@ impl Default for DesktopBoxDto {
             sort_asc: true,
             collapsed: false,
             accent: String::new(),
+            filter: String::new(),
             tabs: Vec::new(),
+            icon_size: 0,
         }
     }
 }
@@ -210,7 +222,9 @@ pub fn quick_create_box() -> Result<String, String> {
         sort_asc: true,
         collapsed: false,
         accent: String::new(),
+        filter: String::new(),
         tabs: Vec::new(),
+        icon_size: 0,
     });
     file.layer_enabled = true;
     save_boxes(&file)?;
@@ -305,7 +319,9 @@ pub fn ensure_desktop_box() -> bool {
         sort_asc: true,
         collapsed: false,
         accent: "#f59e0b".into(),
+        filter: String::new(),
         tabs: Vec::new(),
+        icon_size: 0,
     });
     let _ = save_boxes(&file);
     true
@@ -465,7 +481,11 @@ pub fn backup_create() -> Result<String, String> {
         .unwrap_or(0);
     let dir = backup_dir().join(format!("b_{stamp}"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    for name in ["nexdesk-boxes.json", "nexdesk-config.json", "nexdesk-dock.json"] {
+    for name in [
+        "nexdesk-boxes.json",
+        "nexdesk-config.json",
+        "nexdesk-dock.json",
+    ] {
         if let Some(parent) = boxes_path().parent() {
             let src = parent.join(name);
             if src.is_file() {
@@ -474,12 +494,17 @@ pub fn backup_create() -> Result<String, String> {
         }
     }
     prune_backups();
-    Ok(dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())
+    Ok(dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default())
 }
 
 fn prune_backups() {
     let root = backup_dir();
-    let Ok(rd) = std::fs::read_dir(&root) else { return };
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return;
+    };
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
         .flatten()
         .filter(|e| e.path().is_dir())
@@ -496,7 +521,9 @@ fn prune_backups() {
 
 pub fn backup_list() -> Vec<serde_json::Value> {
     let root = backup_dir();
-    let Ok(rd) = std::fs::read_dir(&root) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return vec![];
+    };
     let mut out: Vec<(u64, String)> = rd
         .flatten()
         .filter(|e| e.path().is_dir())
@@ -529,7 +556,11 @@ pub fn backup_apply(id: &str) -> Result<(), String> {
         .parent()
         .map(|p| p.to_path_buf())
         .ok_or("配置目录未知")?;
-    for name in ["nexdesk-boxes.json", "nexdesk-config.json", "nexdesk-dock.json"] {
+    for name in [
+        "nexdesk-boxes.json",
+        "nexdesk-config.json",
+        "nexdesk-dock.json",
+    ] {
         let src = dir.join(name);
         if src.is_file() {
             std::fs::copy(&src, parent.join(name)).map_err(|e| e.to_string())?;
@@ -575,7 +606,6 @@ pub fn backup_daily() {
         crate::blog("backup: daily snapshot created");
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Tabs: merge another box into this one as a label; split a label out.
@@ -629,7 +659,13 @@ pub fn box_split_tab(id: &str, folder: &str) -> Result<(), String> {
     }
     let n = new_file.boxes.len();
     new_file.boxes.push(DesktopBoxDto {
-        id: format!("box-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)),
+        id: format!(
+            "box-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ),
         title: tab.title.clone(),
         folder: tab.folder.clone(),
         x: box_item.x + 40.0,
@@ -642,7 +678,9 @@ pub fn box_split_tab(id: &str, folder: &str) -> Result<(), String> {
         sort_asc: true,
         collapsed: false,
         accent: box_item.accent.clone(),
+        filter: String::new(),
         tabs: Vec::new(),
+        icon_size: box_item.icon_size,
     });
     let _ = n;
     save_boxes(&new_file)?;
@@ -681,27 +719,23 @@ pub fn organize_by_rules() -> Result<(usize, usize, usize), String> {
         if !path.is_file() {
             continue;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         if name.starts_with("desktop.ini") {
             continue;
         }
         let lower = name.to_lowercase();
-        let ext = format!(
-            ".{}",
-            lower.rsplit('.').next().unwrap_or("")
-        );
-        let Some(rule) = file
-            .organize_rules
-            .iter()
-            .find(|r| {
-                r.exts
-                    .to_lowercase()
-                    .split(',')
-                    .map(|e| e.trim().to_string())
-                    .filter(|e| !e.is_empty())
-                    .any(|e| e == ext || e == "*")
-            })
-        else {
+        let ext = format!(".{}", lower.rsplit('.').next().unwrap_or(""));
+        let Some(rule) = file.organize_rules.iter().find(|r| {
+            r.exts
+                .to_lowercase()
+                .split(',')
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .any(|e| e == ext || e == "*")
+        }) else {
             skipped += 1;
             continue;
         };
@@ -739,7 +773,10 @@ pub fn organize_by_rules() -> Result<(usize, usize, usize), String> {
             bump += 1;
         }
         if let Err(e) = std::fs::rename(&path, &dest) {
-            crate::blog(&format!("organize: cannot move {name} into {:?}: {e}", target.folder));
+            crate::blog(&format!(
+                "organize: cannot move {name} into {:?}: {e}",
+                target.folder
+            ));
             failed += 1;
         } else {
             moved += 1;

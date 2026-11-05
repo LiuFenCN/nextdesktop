@@ -226,6 +226,21 @@ export type SpikeStatus = {
 
 export const APP_NAME = "NexDesk";
 
+/**
+ * Day/night threshold on the 0..255 mean-luma scale that `theme_luma` answers
+ * with. Above it the backdrop is bright enough that white glass + dark ink
+ * read better than the reverse; below it the app stays dark-on-transparent.
+ * One number on purpose: the launchpad, the desktop boxes and the dock have to
+ * flip together, or two surfaces disagree about what time of day it is.
+ */
+export const TONE_LIGHT_LUMA = 138;
+
+/** `theme_luma` → the tone every surface paints with. `null` = no frame to
+ *  average (video / web / gradient wallpaper), which stays dark. */
+export function toneOfLuma(luma: number | null | undefined): "light" | "dark" {
+  return (luma ?? 0) > TONE_LIGHT_LUMA ? "light" : "dark";
+}
+
 /** Weather overlay render buffer — independent from wallpaper resolution. */
 export type WeatherLayerRes = "720p" | "1080p" | "1440p" | "native" | "workarea";
 
@@ -269,4 +284,3 @@ export type SequenceLike = SequenceItemDto;
 
 export * from "./fx-renderer";
 export * from "./occluders";
-export * from "./zones";

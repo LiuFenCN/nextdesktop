@@ -16,6 +16,17 @@ mod imp {
     const FOF_NOERRORUI: u16 = 0x0400;
     const SW_SHOWNORMAL: i32 = 1;
 
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_DUPLICATE: u32 = 0x0002;
+    const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const TOKEN_ELEVATION: u32 = 20;
+    const SECURITY_IMPERSONATION: u32 = 2;
+    const TOKEN_PRIMARY: u32 = 1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const LOGON_WITH_PROFILE: u32 = 0x0000_0001;
+    const ERROR_ELEVATION_REQUIRED: u32 = 740;
+
     #[repr(C)]
     struct ShFileOpStructW {
         hwnd: isize,
@@ -26,6 +37,36 @@ mod imp {
         f_any_operations_aborted: i32,
         h_name_mappings: *mut std::ffi::c_void,
         lpsz_progress_title: *const u16,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: isize,
+        h_std_output: isize,
+        h_std_error: isize,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: isize,
+        h_thread: isize,
+        process_id: u32,
+        thread_id: u32,
     }
 
     #[link(name = "shell32")]
@@ -39,10 +80,220 @@ mod imp {
             show: i32,
         ) -> isize;
         fn SHFileOperationW(op: *const ShFileOpStructW) -> i32;
+        fn GetShellWindow() -> isize;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn CloseHandle(h: isize) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            buf: *mut u8,
+            len: u32,
+            ret: *mut u32,
+        ) -> i32;
+        fn DuplicateTokenEx(
+            existing: isize,
+            access: u32,
+            attrs: *mut std::ffi::c_void,
+            imp_level: u32,
+            tok_type: u32,
+            out: *mut isize,
+        ) -> i32;
+        fn CreateProcessWithTokenW(
+            token: isize,
+            logon_flags: u32,
+            app: *const u16,
+            cmd: *mut u16,
+            flags: u32,
+            env: *mut std::ffi::c_void,
+            cwd: *const u16,
+            si: *mut StartupInfoW,
+            pi: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    /// True when this process holds an elevated (high-integrity) token.
+    fn is_elevated() -> bool {
+        unsafe {
+            let mut tok = 0isize;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+                return false;
+            }
+            let mut elevation = 0u32;
+            let mut ret = 0u32;
+            let ok = GetTokenInformation(
+                tok,
+                TOKEN_ELEVATION,
+                &mut elevation as *mut u32 as *mut u8,
+                4,
+                &mut ret,
+            );
+            CloseHandle(tok);
+            ok != 0 && elevation != 0
+        }
+    }
+
+    /// Primary token of the current (unelevated) Explorer shell. Caller closes.
+    fn shell_token() -> Result<isize, String> {
+        unsafe {
+            let hwnd = GetShellWindow();
+            if hwnd == 0 {
+                return Err("找不到 shell 窗口".into());
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 {
+                return Err("shell 窗口没有进程".into());
+            }
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if proc == 0 {
+                return Err(format!("打开 explorer 失败 (GLE={})", GetLastError()));
+            }
+            let mut tok = 0isize;
+            let opened = OpenProcessToken(
+                proc,
+                TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
+                &mut tok,
+            );
+            CloseHandle(proc);
+            if opened == 0 {
+                return Err(format!("取 explorer 令牌失败 (GLE={})", GetLastError()));
+            }
+            let mut dup = 0isize;
+            let dupped = DuplicateTokenEx(
+                tok,
+                MAXIMUM_ALLOWED,
+                std::ptr::null_mut(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut dup,
+            );
+            CloseHandle(tok);
+            if dupped == 0 {
+                return Err(format!("复制 explorer 令牌失败 (GLE={})", GetLastError()));
+            }
+            Ok(dup)
+        }
+    }
+
+    fn spawn_with_token(
+        token: isize,
+        exe: &str,
+        args: &str,
+        cwd: Option<&str>,
+    ) -> Result<(), String> {
+        let app = wide(exe);
+        // argv[0] must be the exe itself. Handing CreateProcessWithTokenW a bare
+        // argument list ("<file>") silently shifts every argument by one — the
+        // child's argv[1] becomes empty — and explorer.exe answers by opening a
+        // folder instead of the file.
+        let cmdline = if args.trim().is_empty() {
+            format!("\"{exe}\"")
+        } else {
+            format!("\"{exe}\" {args}")
+        };
+        let mut cmd: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        let dir = cwd.map(wide);
+        let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+        si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+        let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessWithTokenW(
+                token,
+                LOGON_WITH_PROFILE,
+                app.as_ptr(),
+                cmd.as_mut_ptr(),
+                0,
+                std::ptr::null_mut(),
+                dir.as_ref().map(|d| d.as_ptr()).unwrap_or(std::ptr::null()),
+                &mut si,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            let gle = unsafe { GetLastError() };
+            if gle == ERROR_ELEVATION_REQUIRED {
+                return Err("目标要求管理员".into());
+            }
+            return Err(format!("CreateProcessWithTokenW 失败 (GLE={gle})"));
+        }
+        unsafe {
+            CloseHandle(pi.h_thread);
+            CloseHandle(pi.h_process);
+        }
+        Ok(())
+    }
+
+    /// Start `file` the way Explorer would: with the shell's medium-integrity
+    /// token. A child of this elevated process otherwise inherits the high
+    /// token, and Windows blocks drag-and-drop from Explorer into elevated
+    /// windows (UIPI) — the app would never accept a dropped file again.
+    fn launch_as_shell(file: &str, params: Option<&str>) -> Result<(), String> {
+        let path = Path::new(file);
+        let is_exe = path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        crate::blog(&format!(
+            "shell_ops: launch_as_shell '{file}' exe={is_exe} params={params:?}"
+        ));
+        let token = shell_token()?;
+        let res = if is_exe {
+            let cwd = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().to_string());
+            spawn_with_token(token, file, params.unwrap_or(""), cwd.as_deref())
+        } else if path.is_dir() {
+            let explorer = system_exe("explorer.exe");
+            spawn_with_token(token, &explorer, &format!("\"{file}\""), None)
+        } else {
+            // NOT explorer.exe for files: a *file* argument makes explorer reveal
+            // its folder instead of running it, so every .lnk tile in the
+            // launchpad popped C:\Users\Public\Desktop\App open. ShellExec_RunDLL is a real
+            // ShellExecute — shortcuts and associations resolve — and rundll32
+            // gives us a medium-integrity host to run it in.
+            let rundll = system_exe("rundll32.exe");
+            spawn_with_token(
+                token,
+                &rundll,
+                &format!("shell32.dll,ShellExec_RunDLL \"{file}\""),
+                None,
+            )
+        };
+        unsafe {
+            CloseHandle(token);
+        }
+        crate::blog(&format!("shell_ops: launch_as_shell result {res:?}"));
+        res
+    }
+
+    fn system_exe(name: &str) -> String {
+        std::env::var("WINDIR")
+            .map(|w| format!("{w}\\System32\\{name}"))
+            .unwrap_or_else(|_| name.to_string())
     }
 
     fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     /// SHFileOperation wants double-null-terminated multi-sz lists.
@@ -59,6 +310,14 @@ mod imp {
     pub fn shell_execute(verb: &str, file: &str, params: Option<&str>) -> Result<(), String> {
         if file.trim().is_empty() {
             return Err("路径为空".into());
+        }
+        if verb.eq_ignore_ascii_case("open") && is_elevated() {
+            match launch_as_shell(file, params) {
+                Ok(()) => return Ok(()),
+                // A program that really needs admin (manifest or RUNASADMIN)
+                // refuses the medium token — fall through to the old path.
+                Err(e) => crate::blog(&format!("shell_ops: 降权启动失败，回退 ShellExecuteW ({file}): {e}")),
+            }
         }
         let verb = wide(verb);
         let file = wide(file);
@@ -116,7 +375,11 @@ mod imp {
             return Err(format!("文件不存在: {path}"));
         }
         // /select highlights the item in its parent folder window.
-        shell_execute("open", "explorer.exe", Some(&format!("/select,\"{path}\"")))
+        shell_execute(
+            "open",
+            &system_exe("explorer.exe"),
+            Some(&format!("/select,\"{path}\"")),
+        )
     }
 
     pub fn rename(path: &str, new_name: &str) -> Result<String, String> {
@@ -228,10 +491,7 @@ mod imp {
         Err("非 Windows 暂不支持".into())
     }
     pub fn rename(path: &str, new_name: &str) -> Result<String, String> {
-        let target = Path::new(path)
-            .parent()
-            .ok_or("无父目录")?
-            .join(new_name);
+        let target = Path::new(path).parent().ok_or("无父目录")?.join(new_name);
         std::fs::rename(path, &target).map_err(|e| e.to_string())?;
         Ok(target.to_string_lossy().to_string())
     }
@@ -257,7 +517,11 @@ pub fn known_desktop_dir() -> String {
         known::known_folder_desktop().unwrap_or_else(|| {
             std::env::var("USERPROFILE")
                 .map(|u| format!("{u}\\Desktop"))
-                .unwrap_or_else(|_| std::env::var("PUBLIC").map(|u| format!("{u}\\Desktop")).unwrap_or_else(|_| ".".into()))
+                .unwrap_or_else(|_| {
+                    std::env::var("PUBLIC")
+                        .map(|u| format!("{u}\\Desktop"))
+                        .unwrap_or_else(|_| ".".into())
+                })
         })
     }
     #[cfg(not(windows))]
@@ -323,12 +587,7 @@ mod known {
     pub fn known_folder_desktop() -> Option<String> {
         unsafe {
             let mut ptr: Pwstr = std::ptr::null_mut();
-            let rc = SHGetKnownFolderPath(
-                &FOLDERID_DESKTOP,
-                0,
-                std::ptr::null_mut(),
-                &mut ptr,
-            );
+            let rc = SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, std::ptr::null_mut(), &mut ptr);
             if rc != 0 || ptr.is_null() {
                 return None;
             }

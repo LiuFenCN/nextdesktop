@@ -1,18 +1,187 @@
 /* Main-window specifics. The shared base (font, box-sizing, glass
    scrollbars) lives in glass.css so the other windows get it too. */
 :root {
-  background: #0b0f14;
+  /* The settings window is per-pixel transparent now: the rounded liquid-glass
+     shell below is what the user sees, and the four corners must show the
+     desktop through them. An opaque root here would square them off again. */
+  background: transparent;
   color: #e8eef7;
+}
+
+html,
+body,
+#root {
+  height: 100%;
 }
 
 body {
   margin: 0;
-  min-height: 100vh;
-  /* Neutral graphite glass — strictly no blue/purple anywhere. */
-  background:
-    radial-gradient(1100px 700px at 16% -6%, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 60%),
-    linear-gradient(168deg, #1a1c1f 0%, #131518 52%, #0f1113 100%);
+  min-height: 0;
+  overflow: hidden;
+  background: transparent;
 }
+
+/* ------------------------------------------------------------------ */
+/* Liquid-glass window shell. Same recipe as the boxes / launchpad:    */
+/*   0. `.nx-win__backdrop` — the current wallpaper, blurred+dimmed;   */
+/*   1. `.nx-win__tint`     — the shared tint gradient, rim and sheen; */
+/*   2. the content.                                                    */
+/* The backdrop lives inside the rounded rect so the corners clip.     */
+/* ------------------------------------------------------------------ */
+.nx-win {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: var(--glass-radius);
+  /* Rim as a painted inset shadow, not a border — same reason as the
+     launchpad: a layout border shrinks the box the backdrop is clipped to,
+     leaving an unglassed 1px strip that shows the desktop. */
+  border: 0;
+  /* Same reasoning as the launchpad: a 1px top sheen on top of the 1px rim
+     made the top edge roughly twice as bright as the sides, which read as an
+     uneven border. The tint layer's radial highlight covers the top instead. */
+  /* No outer drop shadow: `.nx-win` fills its window (`height:100%`), so the
+     shadow can only survive inside the four corner notches the rounded clip
+     leaves behind — a grey, square-cornered haze around the arc. See the long
+     note on `.lp-panel` in launchpad.css; the measurement is the same. */
+  box-shadow: none;
+  isolation: isolate;
+  animation: nx-win-in 260ms var(--ease-mac-out) both;
+}
+.nx-win::after {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  z-index: 6;
+  pointer-events: none;
+  border-radius: calc(var(--glass-radius) - 1px);
+  /* Pseudo-element border inset by 1px, not an inset shadow — same reason as
+     the launchpad: a stroke on the clip line is half-eaten by antialiasing,
+     which left the top edge bright and the arc nearly invisible. */
+  border: 1px solid var(--glass-hairline);
+}
+/* Maximized: a rounded floating sheet would show desktop bites at the screen
+   edges, so the shell squares up — same thing macOS does on full-zoom. */
+.nx-win.maxed {
+  border-radius: 0;
+  border-color: transparent;
+}
+.nx-win.maxed::after {
+  border: 0;
+}
+@keyframes nx-win-in {
+  from { opacity: 0; transform: scale(0.988); }
+  to { opacity: 1; transform: none; }
+}
+
+.nx-win__backdrop {
+  position: absolute;
+  inset: -14%;
+  z-index: 0;
+  pointer-events: none;
+  background-color: #14171c;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: cover;
+  filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) brightness(0.7);
+  transform: translateZ(0);
+}
+
+.nx-win__tint {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    var(--glass-tint),
+    linear-gradient(115deg, rgba(255, 255, 255, 0.1) 0%, transparent 26%, transparent 68%, rgba(255, 255, 255, 0.045) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(255, 255, 255, 0.1), transparent 64%),
+    radial-gradient(70% 50% at 6% 100%, rgba(150, 185, 255, 0.06), transparent 70%);
+}
+
+.nx-win__body {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Frameless title bar: drag region + macOS traffic lights (close/zoom order
+   is the macOS one; the glyphs only appear while the group is hovered). */
+.tb {
+  position: relative;
+  z-index: 3;
+  flex-shrink: 0;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
+  user-select: none;
+}
+.tb-lights {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.tl {
+  position: relative;
+  width: 12px;
+  height: 12px;
+  min-width: 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.22);
+  cursor: default;
+  transition: filter var(--dur-fast) var(--ease-mac-out);
+}
+.tl-close { background: #ff5f57; }
+.tl-min { background: #febc2e; }
+.tl-max { background: #28c840; }
+.tl:hover { filter: brightness(1.12); }
+.tb-lights:hover .tl::after {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 700;
+  color: rgba(0, 0, 0, 0.55);
+}
+.tb-lights:hover .tl-close::after { content: "✕"; }
+.tb-lights:hover .tl-min::after { content: "−"; }
+.tb-lights:hover .tl-max::after { content: "＋"; }
+.tb-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(233, 238, 247, 0.72);
+  letter-spacing: 0.2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Resize edges. `decorations(false)` removes the OS hit area, so each edge
+   gets a 6px strip that starts an OS resize drag. */
+.rz { position: absolute; z-index: 4; }
+.rz-n { top: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.rz-s { bottom: 0; left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.rz-w { left: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.rz-e { right: 0; top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.rz-nw { top: 0; left: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+.rz-ne { top: 0; right: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.rz-sw { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
+.rz-se { bottom: 0; right: 0; width: 12px; height: 12px; cursor: nwse-resize; }
+.nx-win.maxed .rz { display: none; }
+
 
 .shell {
   max-width: 880px;
@@ -21,6 +190,10 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .top {
@@ -89,18 +262,21 @@ body {
   white-space: nowrap;
 }
 
-/* Liquid glass card: translucent panel, top inner highlight, soft drop. */
+/* Liquid glass card: a raised sheet on the window's glass — same rim, same
+   top sheen, same radius scale as the boxes. Kept lighter than the shell so
+   the depth reads front-to-back instead of as one flat tint. */
 .card {
   position: relative;
   background:
-    linear-gradient(160deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.015) 38%, rgba(255, 255, 255, 0) 65%),
-    linear-gradient(165deg, rgba(24, 33, 48, 0.72) 0%, rgba(13, 19, 30, 0.78) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 16px;
+    linear-gradient(160deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.02) 42%, rgba(255, 255, 255, 0) 70%),
+    rgba(9, 13, 21, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: var(--glass-radius-sm);
   padding: 14px 16px 16px;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 10px 30px rgba(0, 0, 0, 0.35);
+    0 10px 30px rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(14px) saturate(1.2);
 }
 
 .card h2 {
@@ -116,21 +292,20 @@ body {
 /* Left-nav settings shell (KuTea style). */
 .shell2 {
   display: flex;
-  min-height: 100vh;
+  flex: 1;
+  min-height: 0;
   gap: 0;
 }
 .sidenav {
-  width: 168px;
+  width: 182px;
   flex-shrink: 0;
-  padding: 18px 10px;
-  border-right: 1px solid rgba(255, 255, 255, 0.08);
-  position: sticky;
-  top: 0;
-  height: 100vh;
+  padding: 4px 10px 16px;
+  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  overflow-y: auto;
   box-sizing: border-box;
 }
 .sidenav h1 {
-  margin: 0 8px 16px;
+  margin: 0 8px 14px;
   font-size: 17px;
   font-weight: 650;
 }
@@ -140,22 +315,104 @@ body {
   border: 1px solid transparent;
   background: transparent;
   box-shadow: none;
-  border-radius: 9px;
+  border-radius: var(--glass-radius-xs);
   padding: 8px 12px;
   font-size: 12.5px;
   color: #aebcd2;
+  transition: background var(--dur-fast) var(--ease-mac-out), color var(--dur-fast) var(--ease-mac-out);
 }
-.navbtn:hover { background: rgba(255, 255, 255, 0.06); }
+.navbtn:hover { background: rgba(255, 255, 255, 0.07); }
 .navbtn.on {
-  background: rgba(255, 255, 255, 0.14);
-  border-color: rgba(255, 255, 255, 0.32);
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.3);
   color: #f1f4f9;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 .content {
   flex: 1;
   min-width: 0;
-  padding: 18px 18px 32px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 18px 32px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Light tone. App.tsx puts `data-tone` on <html> from the same         */
+/* wallpaper luma the boxes use, so a bright desktop gives the settings */
+/* window the same white glass the launchpad turns to. Only the        */
+/* settings-specific surfaces are here — the shared controls live in    */
+/* glass.css.                                                           */
+/* ------------------------------------------------------------------ */
+html[data-tone="light"] {
+  color: #17233a;
+}
+
+html[data-tone="light"] .nx-win__backdrop {
+  filter: blur(var(--glass-blur)) saturate(var(--glass-sat)) brightness(1.06);
+}
+
+html[data-tone="light"] .nx-win__tint {
+  --glass-tint: linear-gradient(
+    150deg,
+    rgba(255, 255, 255, 0.52) 0%,
+    rgba(247, 250, 254, 0.4) 46%,
+    rgba(226, 233, 243, 0.44) 100%
+  );
+  background:
+    var(--glass-tint),
+    linear-gradient(115deg, rgba(255, 255, 255, 0.42) 0%, transparent 26%, transparent 68%, rgba(255, 255, 255, 0.16) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(255, 255, 255, 0.4), transparent 64%);
+}
+
+html[data-tone="light"] .nx-win::after {
+  border-color: rgba(255, 255, 255, 0.62);
+}
+
+html[data-tone="light"] .tb-title { color: #3a4a63; }
+html[data-tone="light"] .muted { color: #5c6d85; }
+
+html[data-tone="light"] .pill {
+  border-color: rgba(20, 30, 45, 0.16);
+  background: rgba(255, 255, 255, 0.55);
+  color: #33415a;
+}
+html[data-tone="light"] .pill.ok {
+  color: #146c3f;
+  border-color: rgba(20, 120, 70, 0.25);
+  background: rgba(60, 200, 120, 0.12);
+}
+html[data-tone="light"] .pill.warn {
+  color: #8a5a00;
+  border-color: rgba(150, 100, 20, 0.25);
+  background: rgba(255, 190, 100, 0.16);
+}
+
+html[data-tone="light"] .card {
+  background:
+    linear-gradient(160deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.16) 42%, rgba(255, 255, 255, 0) 70%),
+    rgba(255, 255, 255, 0.42);
+  border-color: rgba(20, 30, 45, 0.1);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 10px 30px rgba(40, 60, 90, 0.14);
+}
+html[data-tone="light"] .card h2 { color: #253247; }
+
+html[data-tone="light"] .preview-wrap { border-color: rgba(20, 30, 45, 0.16); }
+html[data-tone="light"] .preview-hud {
+  background: rgba(255, 255, 255, 0.7);
+  color: #2b3a52;
+}
+
+html[data-tone="light"] .sidenav { border-right-color: rgba(20, 30, 45, 0.1); }
+html[data-tone="light"] .navbtn { color: #4c5f79; }
+html[data-tone="light"] .navbtn:hover { background: rgba(20, 30, 45, 0.06); }
+html[data-tone="light"] .navbtn.on {
+  background: rgba(255, 255, 255, 0.72);
+  border-color: rgba(20, 30, 45, 0.14);
+  color: #17233a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }

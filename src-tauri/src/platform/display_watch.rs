@@ -178,10 +178,8 @@ fn on_display_change(app: &AppHandle) {
         .and_then(|h| crate::platform::monitors::from_hwnd(h.0 as isize))
         .unwrap_or_else(crate::platform::monitors::primary)
         .scale();
-    let moved = crate::desktop_boxes::clamp_to_desktop(
-        vw as f64 / scale as f64,
-        vh as f64 / scale as f64,
-    );
+    let moved =
+        crate::desktop_boxes::clamp_to_desktop(vw as f64 / scale as f64, vh as f64 / scale as f64);
     if moved > 0 {
         crate::blog(&format!("display change: {moved} boxes pulled on-screen"));
         let _ = app.emit("boxes://changed", serde_json::json!({}));

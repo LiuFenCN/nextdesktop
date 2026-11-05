@@ -1,91 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type React from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   demoIntensityFor,
-  FX_PRESET_OPTIONS,
   fxFromWmo,
-  isSpecialFx,
+  toneOfLuma,
   type FxConfig,
   type FxPreset,
   type SequenceLike,
   type WeatherSnapshot,
 } from "@nexdesk/shared";
+import { WindowShell } from "./win-shell";
 import { BoxesManager } from "./boxes-manager";
 import { DockManager } from "./dock-manager";
+import { AboutPage } from "./settings/AboutPage";
+import { BackupPage } from "./settings/BackupPage";
+import { BoxesPage } from "./settings/BoxesPage";
+import { GeneralPage } from "./settings/GeneralPage";
+import { WallpaperPage } from "./settings/WallpaperPage";
+import { WeatherPage, type CityHit } from "./settings/WeatherPage";
+import {
+  emptyCfg,
+  PAGES,
+  type AppConfig,
+  type PageId,
+} from "./settings/types";
 
-type WeatherCfg = {
-  enabled: boolean;
-  mode: string;
-  lat: number;
-  lon: number;
-  city: string;
-  country: string;
-};
-
-type AppConfig = {
-  imageDir: string;
-  videoDir: string;
-  weather: WeatherCfg;
-  sequence: SequenceLike[];
-  sequenceIndex: number;
-  currentIndex: number;
-  switchIntervalSec: number;
-  sequenceRandom?: boolean;
-  wallpaperFill: string;
-  hwAcceler?: boolean;
-  taskbarAccent?: string;
-  pauseOnFullscreen?: boolean;
-  pauseOnBattery?: boolean;
-};
-
-const CHECK_ROW: React.CSSProperties = {
-  display: "flex",
-  alignItems: "center",
-  gap: 8,
-  fontSize: 12.5,
-  cursor: "pointer",
-  alignSelf: "center",
-};
-
-const INTERVALS = [
-  { v: 0, label: "不自动切换" },
-  { v: 30, label: "30 秒" },
-  { v: 60, label: "1 分钟" },
-  { v: 300, label: "5 分钟" },
-  { v: 900, label: "15 分钟" },
-  { v: 1800, label: "30 分钟" },
-];
-
-const emptyCfg = (): AppConfig => ({
-  imageDir: "",
-  videoDir: "",
-  weather: {
-    enabled: false,
-    mode: "auto",
-    lat: 39.9042,
-    lon: 116.4074,
-    city: "未设置",
-    country: "??",
-  },
-  sequence: [],
-  sequenceIndex: 0,
-  currentIndex: 0,
-  switchIntervalSec: 0,
-  wallpaperFill: "fill",
-});
-
-const PAGES: [string, string][] = [
-  ["general", "常规"],
-  ["wallpaper", "壁纸"],
-  ["weather", "天气"],
-  ["dock", "Dock"],
-  ["boxes", "桌面盒子"],
-  ["backup", "备份"],
-  ["about", "关于"],
-];
 
 export default function App() {
   const [cfg, setCfg] = useState<AppConfig>(emptyCfg);
@@ -115,7 +56,7 @@ export default function App() {
   const [fxEnd, setFxEnd] = useState("");
   const [taskbarMode, setTaskbarMode] = useState("off");
   const [previewing, setPreviewing] = useState(false);
-  const [page, setPage] = useState("general");
+  const [page, setPage] = useState<PageId>("general");
   const [autoStart, setAutoStart] = useState(false);
   const [boxTheme, setBoxTheme] = useState({
     opacity: 0.72,
@@ -160,6 +101,23 @@ export default function App() {
         setPreviewing(c.followWeather === false);
       })
       .catch(() => undefined);
+  }, []);
+
+  // Day/night for the settings window. Same number the boxes and the dock use,
+  // so opening settings over a bright wallpaper cannot leave a black plate
+  // floating on a white desktop.
+  useEffect(() => {
+    const pull = () =>
+      void invoke<number | null>("theme_luma")
+        .then((l) => {
+          document.documentElement.dataset.tone = toneOfLuma(l);
+        })
+        .catch(() => undefined);
+    pull();
+    const un = listen("wallpaper://changed", pull);
+    return () => {
+      void un.then((f) => f());
+    };
   }, []);
 
   // Show what the dock gadget is rendering, without a second API call.
@@ -353,15 +311,6 @@ export default function App() {
     }
   };
 
-  const timeInput: React.CSSProperties = {
-    border: "1px solid rgba(255,255,255,0.16)",
-    borderRadius: 6,
-    background: "rgba(0,0,0,0.35)",
-    color: "#e8eef7",
-    padding: "3px 6px",
-    fontSize: 12,
-  };
-
   const changeTaskbar = async (mode: string) => {
     setTaskbarMode(mode);
     try {
@@ -383,9 +332,7 @@ export default function App() {
     }
   };
 
-  const [cityHits, setCityHits] = useState<
-    { name: string; lat: number; lon: number; country: string; admin: string }[]
-  >([]);
+  const [cityHits, setCityHits] = useState<CityHit[]>([]);
 
   const loadCfg = useCallback(async () => {
     try {
@@ -578,6 +525,17 @@ export default function App() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const changeFill = (fill: string) => {
+    setBusy(true);
+    void invoke("wallpaper_fill_set", { fill })
+      .then((c) => {
+        setCfg(c as AppConfig);
+        setLog(`填充方式：${fill}`);
+      })
+      .catch((e) => setLog(String(e)))
+      .finally(() => setBusy(false));
   };
 
   const setSequenceRandom = async (on: boolean) => {
@@ -884,6 +842,7 @@ export default function App() {
 
   if (!ready) {
     return (
+    <WindowShell>
       <div className="shell">
         <header className="top">
           <div>
@@ -927,13 +886,14 @@ export default function App() {
           <div className="status">{log}</div>
         </section>
       </div>
+    </WindowShell>
     );
   }
 
   return (
+    <WindowShell>
     <div className="shell2">
       <aside className="sidenav">
-        <h1>NexDesk</h1>
         <nav>
           {PAGES.map(([id, label]) => (
             <button
@@ -948,380 +908,81 @@ export default function App() {
       </aside>
       <main className="content">
         {page === "general" && (
-          <>
-            <section className="card">
-              <h2>常规</h2>
-              <div className="row">
-                <button disabled={busy} onClick={() => setReady(false)}>
-                  修改目录
-                </button>
-                <button
-                  disabled={busy}
-                  onClick={async () => {
-                    const c = await invoke<AppConfig>("library_scan");
-                    setCfg(c);
-                    setLog(`已扫描 ${c.sequence.length} 项`);
-                  }}
-                >
-                  重新扫描
-                </button>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                    alignSelf: "center",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={autoStart}
-                    onChange={(e) => void toggleAutoStart(e.target.checked)}
-                  />
-                  开机自动启动 NexDesk
-                </label>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                    alignSelf: "center",
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={hwAccel}
-                    onChange={(e) => void toggleHwAccel(e.target.checked)}
-                  />
-                  硬件加速(关闭可解决渲染异常,重启生效)
-                </label>
-                <label style={CHECK_ROW}>
-                  <input
-                    type="checkbox"
-                    checked={pauseFs}
-                    onChange={(e) => void togglePauseFullscreen(e.target.checked)}
-                  />
-                  全屏/游戏时自动暂停装饰
-                </label>
-                <label style={CHECK_ROW}>
-                  <input
-                    type="checkbox"
-                    checked={pauseBattery}
-                    onChange={(e) => void togglePauseBattery(e.target.checked)}
-                  />
-                  使用电池时暂停(省电)
-                </label>
-              </div>
-              {suspendInfo && (
-                <p className="muted" style={{ fontSize: 11 }}>
-                  ⏸ 已暂停天气层与壁纸轮换（{suspendInfo === "fullscreen" ? "全屏应用占用" : "电池供电"}），条件解除后自动恢复。
-                </p>
-              )}
-              <p className="hint">
-                双击桌面空白处显示/隐藏桌面图标 · 桌面空白处右键有快捷菜单(创建盒子 /
-                切换图标 / 刷新壁纸)。
-              </p>
-            </section>
-            <section className="card">
-              <h2>日志</h2>
-              <div className="status">{log}</div>
-            </section>
-          </>
+          <GeneralPage
+            busy={busy}
+            log={log}
+            autoStart={autoStart}
+            hwAccel={hwAccel}
+            pauseFs={pauseFs}
+            pauseBattery={pauseBattery}
+            suspendInfo={suspendInfo}
+            onEditDirs={() => setReady(false)}
+            onRescan={async () => {
+              const c = await invoke<AppConfig>("library_scan");
+              setCfg(c);
+              setLog(`已扫描 ${c.sequence.length} 项`);
+            }}
+            onToggleAutoStart={(on) => void toggleAutoStart(on)}
+            onToggleHwAccel={(on) => void toggleHwAccel(on)}
+            onTogglePauseFullscreen={(on) => void togglePauseFullscreen(on)}
+            onTogglePauseBattery={(on) => void togglePauseBattery(on)}
+          />
         )}
 
         {page === "wallpaper" && (
-          <section className="card">
-            <h2>壁纸序列</h2>
-            <div className="row">
-              <button
-                className="primary"
-                disabled={busy || cfg.sequence.length === 0}
-                onClick={applyNext}
-              >
-                播放下一张
-              </button>
-              <button disabled={busy} onClick={shuffle}>
-                随机重排
-              </button>
-              <button disabled={busy} onClick={importWallpaper}>
-                导入壁纸(移入目录)
-              </button>
-              <label className="field">
-                自动切换
-                <select
-                  value={cfg.switchIntervalSec}
-                  onChange={(e) => void setIntervalSec(Number(e.target.value))}
-                >
-                  {INTERVALS.map((i) => (
-                    <option key={i.v} value={i.v}>
-                      {i.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <span className="path">
-                {cfg.sequence[cfg.currentIndex]
-                  ? `当前 [${cfg.currentIndex + 1}] ${cfg.sequence[cfg.currentIndex].name}`
-                  : "空"}
-              </span>
-            </div>
-            <div className="row" style={{ marginTop: 8 }}>
-              <label className="field">
-                填充方式
-                <select
-                  value={cfg.wallpaperFill}
-                  onChange={(e) => {
-                    const fill = e.target.value;
-                    setBusy(true);
-                    void invoke("wallpaper_fill_set", { fill })
-                      .then((c) => {
-                        setCfg(c as AppConfig);
-                        setLog(`填充方式：${fill}`);
-                      })
-                      .catch((e) => setLog(String(e)))
-                      .finally(() => setBusy(false));
-                  }}
-                >
-                  <option value="fill">填充(裁切铺满)</option>
-                  <option value="fit">适应(完整显示)</option>
-                  <option value="stretch">拉伸</option>
-                  <option value="center">居中</option>
-                  <option value="tile">平铺</option>
-                </select>
-              </label>
-              <label className="field" style={CHECK_ROW}>
-                <input
-                  type="checkbox"
-                  checked={cfg.sequenceRandom === true}
-                  onChange={(e) => void setSequenceRandom(e.target.checked)}
-                />
-                随机顺序
-              </label>
-              <span className="hint">
-                序列共 {cfg.sequence.length} 张 · 子目录里的壁纸已一并计入
-              </span>
-            </div>
-            <div className="seq">
-              {cfg.sequence.map((it, i) => (
-                <div key={it.id} className={`seq-card ${i === cfg.currentIndex ? "on" : ""}`}>
-                  <button className="thumb-btn" onClick={() => applyIndex(i)} title={it.path}>
-                    {it.thumb ? (
-                      <img
-                        className="thumb"
-                        src={convertFileSrc(it.thumb)}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                      />
-                    ) : (
-                      <div className="thumb video">
-                        <span>{it.kind === "video" ? "VID" : "…"}</span>
-                      </div>
-                    )}
-                    <span className="thumb-name">{it.name}</span>
-                  </button>
-                  <button className="del" onClick={() => deleteItem(it)} title="移到回收站">
-                    ×
-                  </button>
-                </div>
-              ))}
-            </div>
-            {video.isVideo && (
-              <div className="row" style={{ alignItems: "center", marginTop: 10 }}>
-                <button onClick={() => void patchVideo({ playing: !video.playing })}>
-                  {video.playing ? "暂停视频" : "播放视频"}
-                </button>
-                <button onClick={() => void patchVideo({ muted: !video.muted })}>
-                  {video.muted ? "取消静音" : "静音"}
-                </button>
-                <input
-                  type="range"
-                  min={0}
-                  max={100}
-                  value={video.volume}
-                  disabled={video.muted}
-                  onChange={(e) => void patchVideo({ volume: Number(e.target.value) })}
-                  style={{ width: 130 }}
-                />
-                <span className="hint">
-                  {video.volume}%{video.muted ? "（当前静音）" : ""}
-                </span>
-              </div>
-            )}
-            <p className="hint">
-              缩略图点击即应用；「导入」把文件移入已设目录；删除进回收站。自动切换由后台线程执行,主窗口隐藏也照常工作。
-            </p>
-          </section>
+          <WallpaperPage
+            cfg={cfg}
+            busy={busy}
+            video={video}
+            onApplyNext={() => void applyNext()}
+            onShuffle={() => void shuffle()}
+            onImport={() => void importWallpaper()}
+            onIntervalChange={(sec) => void setIntervalSec(sec)}
+            onApplyIndex={(i) => void applyIndex(i)}
+            onDeleteItem={(it) => void deleteItem(it)}
+            onRandomChange={(on) => void setSequenceRandom(on)}
+            onFillChange={changeFill}
+            onPatchVideo={(patch) => void patchVideo(patch)}
+          />
         )}
 
         {page === "weather" && (
-          <section className="card">
-            <h2>天气</h2>
-            <div className="row">
-              <button
-                className={cfg.weather.enabled ? "primary" : ""}
-                disabled={busy}
-                onClick={toggleWeather}
-              >
-                {cfg.weather.enabled ? "关闭天气层" : "开启天气层"}
-              </button>
-              <button disabled={busy} onClick={geoIp}>
-                IP 自动定位
-              </button>
-              <label className="field">
-                叠加模式
-                <select
-                  value={overlayMode}
-                  onChange={(e) =>
-                    setOverlayMode(e.target.value as "wallpaper" | "immersive")
-                  }
-                >
-                  <option value="wallpaper">壁纸层(全屏雨,窗口在上)</option>
-                  <option value="immersive">沉浸(窗边飞溅/滴水/积水,不盖窗口)</option>
-                </select>
-              </label>
-              <label className="field">
-                特效预设
-                <select
-                  value={fxPreset}
-                  onChange={(e) => {
-                    const p = e.target.value as FxPreset;
-                    setFxPreset(p);
-                  }}
-                >
-                  <optgroup label="天气(跟随天气层)">
-                    {FX_PRESET_OPTIONS.filter((o) => !isSpecialFx(o.value)).map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="特效(可定时)">
-                    {FX_PRESET_OPTIONS.filter((o) => isSpecialFx(o.value)).map((o) => (
-                      <option key={o.value} value={o.value}>
-                        {o.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                </select>
-              </label>
-              {isSpecialFx(fxPreset) && (
-                <label className="field">
-                  出现时间(留空=不定时)
-                  <span style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                    <input
-                      type="time"
-                      value={fxStart}
-                      onChange={(e) => {
-                        setFxStart(e.target.value);
-                        void saveSchedule(e.target.value, fxEnd);
-                      }}
-                      style={timeInput}
-                    />
-                    <span>至</span>
-                    <input
-                      type="time"
-                      value={fxEnd}
-                      onChange={(e) => {
-                        setFxEnd(e.target.value);
-                        void saveSchedule(fxStart, e.target.value);
-                      }}
-                      style={timeInput}
-                    />
-                    {(fxStart || fxEnd) && (
-                      <button onClick={() => {
-                          setFxStart("");
-                          setFxEnd("");
-                          void saveSchedule("", "");
-                        }}
-                      >
-                        清除
-                      </button>
-                    )}
-                  </span>
-                </label>
-              )}
-              <button
-                disabled={busy || !cfg.weather.enabled}
-                className={previewing ? "primary" : ""}
-                onClick={() => void togglePreview()}
-              >
-                {previewing ? "返回真实天气" : "预览天气效果"}
-              </button>
-            </div>
-            <div className="row" style={{ marginTop: 10 }}>
-              <label className="field grow">
-                搜索城市/地区
-                <div className="file-row">
-                  <input
-                    className="input"
-                    value={cityQuery}
-                    onChange={(e) => setCityQuery(e.target.value)}
-                    placeholder="惠州 / Shanghai / Tokyo…"
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") void searchCity();
-                    }}
-                  />
-                  <button disabled={busy} onClick={searchCity}>
-                    搜索
-                  </button>
-                </div>
-              </label>
-            </div>
-            {cityHits.length > 0 && (
-              <div className="seq">
-                {cityHits.map((h, i) => (
-                  <button key={`${h.name}-${i}`} className="seq-item" onClick={() => pickCity(h)}>
-                    {h.name} · {h.admin} {h.country} · {Number(h.lat).toFixed(2)},
-                    {Number(h.lon).toFixed(2)}
-                  </button>
-                ))}
-              </div>
-            )}
-            <div className="row" style={{ marginTop: 10 }}>
-              <label className="field">
-                任务栏
-                <select
-                  value={taskbarMode}
-                  onChange={(e) => void changeTaskbar(e.target.value)}
-                >
-                  <option value="off">默认(系统外观)</option>
-                  <option value="key">全透明(图标不变淡)</option>
-                  <option value="keyblur">毛玻璃(图标不变淡)</option>
-                  <option value="hidden">整条隐形(图标一起消失)</option>
-                </select>
-              </label>
-              <span className="hint" style={{ alignSelf: "center", maxWidth: 430 }}>
-                前两项只把任务栏那条底色抠掉,图标/时钟/托盘按原样画,所以不会跟着变淡。
-                毛玻璃靠系统的模糊背景,部分 Win11 版本会拒绝,拒绝了就自动退回全透明。
-              </span>
-            </div>
-            {lastWeather && (
-              <p className="hint" style={{ whiteSpace: "normal" }}>
-                {lastWeather}
-              </p>
-            )}
-            <p className="hint">
-              当前：{cfg.weather.city} ({cfg.weather.country}) · {cfg.weather.lat.toFixed(3)},{" "}
-              {cfg.weather.lon.toFixed(3)} ·{" "}
-              {cfg.weather.mode === "auto"
-                ? "IP 定位"
-                : cfg.weather.mode === "manual"
-                  ? "手动选择"
-                  : "内置默认"}
-            </p>
-            {cachedWeather && (
-              <p className="hint">
-                Dock 挂件读数：{cachedWeather.temperatureC.toFixed(1)}° ·{" "}
-                {fxFromWmo(cachedWeather.weatherCode)} ·{" "}
-                {new Date(cachedWeather.fetchedAt).toLocaleTimeString()}
-              </p>
-            )}
-          </section>
+          <WeatherPage
+            cfg={cfg}
+            busy={busy}
+            overlayMode={overlayMode}
+            fxPreset={fxPreset}
+            fxStart={fxStart}
+            fxEnd={fxEnd}
+            previewing={previewing}
+            cityQuery={cityQuery}
+            cityHits={cityHits}
+            taskbarMode={taskbarMode}
+            lastWeather={lastWeather}
+            cachedWeather={cachedWeather}
+            onToggleWeather={() => void toggleWeather()}
+            onGeoIp={() => void geoIp()}
+            onOverlayMode={setOverlayMode}
+            onFxPreset={setFxPreset}
+            onFxStart={(v) => {
+              setFxStart(v);
+              void saveSchedule(v, fxEnd);
+            }}
+            onFxEnd={(v) => {
+              setFxEnd(v);
+              void saveSchedule(fxStart, v);
+            }}
+            onClearSchedule={() => {
+              setFxStart("");
+              setFxEnd("");
+              void saveSchedule("", "");
+            }}
+            onPreview={() => void togglePreview()}
+            onCityQuery={setCityQuery}
+            onSearchCity={() => void searchCity()}
+            onPickCity={(h) => void pickCity(h)}
+            onTaskbarMode={(m) => void changeTaskbar(m)}
+          />
         )}
 
         {page === "dock" && (
@@ -1332,161 +993,32 @@ export default function App() {
         )}
 
         {page === "boxes" && (
-          <>
-            <section className="card">
-              <h2>桌面盒子(对标 DeskBox)</h2>
-              <BoxesManager onLog={setLog} />
-            </section>
-            <section className="card">
-              <h2>盒子主题</h2>
-              <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, margin: "6px 0" }}>
-                <span style={{ width: 90, opacity: 0.8 }}>不透明度</span>
-                <input
-                  type="range"
-                  min={0.2}
-                  max={0.98}
-                  step={0.02}
-                  value={boxTheme.opacity}
-                  onChange={(e) => void setThemeField({ opacity: Number(e.target.value) })}
-                  style={{ flex: 1 }}
-                />
-                <span style={{ width: 34, textAlign: "right", opacity: 0.8 }}>
-                  {Math.round(boxTheme.opacity * 100)}%
-                </span>
-              </label>
-              <label style={{ display: "flex", alignItems: "center", gap: 10, fontSize: 12, margin: "6px 0" }}>
-                <span style={{ width: 90, opacity: 0.8 }}>模糊度</span>
-                <input
-                  type="range"
-                  min={0}
-                  max={40}
-                  step={1}
-                  value={boxTheme.blur}
-                  onChange={(e) => void setThemeField({ blur: Number(e.target.value) })}
-                  style={{ flex: 1 }}
-                />
-                <span style={{ width: 34, textAlign: "right", opacity: 0.8 }}>
-                  {boxTheme.blur}px
-                </span>
-              </label>
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 8,
-                  fontSize: 12.5,
-                  margin: "6px 0",
-                  cursor: "pointer",
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={boxTheme.showTitle}
-                  onChange={(e) => void setThemeField({ showTitle: e.target.checked })}
-                />
-                显示盒子标题栏
-              </label>
-            </section>
-            <section className="card">
-              <h2>整理规则</h2>
-              <p className="hint" style={{ marginTop: 0 }}>
-                按后缀把桌面文件自动归入对应盒子。逗号分隔多个后缀,例如 .jpg,.png。
-              </p>
-              {rules.map((r, i) => (
-                <div key={i} style={{ display: "flex", gap: 8, alignItems: "center", margin: "6px 0" }}>
-                  <input
-                    className="input"
-                    style={{ maxWidth: 220 }}
-                    value={r.exts}
-                    placeholder=".jpg,.png"
-                    onChange={(e) => {
-                      const next = [...rules];
-                      next[i] = { ...r, exts: e.target.value };
-                      void saveRules(next);
-                    }}
-                  />
-                  <span style={{ fontSize: 12, opacity: 0.6 }}>→</span>
-                  <select
-                    value={r.boxId}
-                    onChange={(e) => {
-                      const next = [...rules];
-                      next[i] = { ...r, boxId: e.target.value };
-                      void saveRules(next);
-                    }}
-                  >
-                    <option value="">选择盒子…</option>
-                    {boxOptions.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.title}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    onClick={() => void saveRules(rules.filter((_, j) => j !== i))}
-                  >
-                    删除
-                  </button>
-                </div>
-              ))}
-              <div className="row" style={{ marginTop: 10 }}>
-                <button
-                  onClick={() =>
-                    void saveRules([...rules, { exts: "", boxId: boxesFirstId() }])
-                  }
-                >
-                  ＋ 添加规则
-                </button>
-                <button className="primary" disabled={busy} onClick={() => void runOrganize()}>
-                  立即整理桌面
-                </button>
-              </div>
-            </section>
-          </>
+          <BoxesPage
+            busy={busy}
+            boxTheme={boxTheme}
+            rules={rules}
+            boxOptions={boxOptions}
+            onThemeField={(patch) => void setThemeField(patch)}
+            onSaveRules={(r) => void saveRules(r)}
+            onFirstBoxId={boxesFirstId}
+            onRunOrganize={() => void runOrganize()}
+            onLog={(line) => setLog(line)}
+          />
         )}
 
         {page === "backup" && (
-          <section className="card">
-            <h2>备份桌面布局</h2>
-            <div className="row">
-              <button className="primary" disabled={busy} onClick={() => void doBackup()}>
-                立即备份
-              </button>
-              <span className="hint" style={{ alignSelf: "center" }}>
-                每天自动备份一次,保留最近 7 份(盒子/壁纸/Dock 配置)。
-              </span>
-            </div>
-            <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
-              {backups.length === 0 && (
-                <span style={{ fontSize: 12, opacity: 0.5 }}>还没有备份</span>
-              )}
-              {backups.map((b) => (
-                <div key={b.id} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span className="path" style={{ flex: 1, whiteSpace: "normal" }}>
-                    {new Date(b.time * 1000).toLocaleString("zh-CN", { hour12: false })}
-                  </span>
-                  <button onClick={() => void applyBackup(b.id)}>应用</button>
-                  <button onClick={() => void deleteBackup(b.id)}>删除</button>
-                </div>
-              ))}
-            </div>
-          </section>
+          <BackupPage
+            busy={busy}
+            backups={backups}
+            onBackup={() => void doBackup()}
+            onApply={(id) => void applyBackup(id)}
+            onDelete={(id) => void deleteBackup(id)}
+          />
         )}
 
-        {page === "about" && (
-          <section className="card">
-            <h2>关于</h2>
-            <div style={{ textAlign: "center", padding: "18px 0" }}>
-              <div style={{ fontSize: 20, fontWeight: 650 }}>NexDesk</div>
-              <div className="muted" style={{ marginTop: 6 }}>
-                壁纸引擎 · 桌面整理 · Dock
-              </div>
-              <div className="muted" style={{ marginTop: 14 }}>
-                当前版本:0.1.0
-              </div>
-            </div>
-          </section>
-        )}
+        {page === "about" && <AboutPage />}
       </main>
     </div>
+    </WindowShell>
   );
 }

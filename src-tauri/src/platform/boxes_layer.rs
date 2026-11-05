@@ -33,16 +33,74 @@ pub struct HitRect {
 pub struct HitState {
     pub enabled: bool,
     pub force_interactive: bool,
+    /// A box context menu is open. A popup menu is positioned at the cursor
+    /// and routinely extends past the box it belongs to; the window must stay
+    /// interactive for the whole screen while it is up, otherwise every item
+    /// outside the box rect is painted but unclickable (the hit test would
+    /// hand those pixels to the desktop).
+    pub menu_open: bool,
     pub rects: Vec<HitRect>,
+    /// Window origin + scale, refreshed by the hit-test loop. Caching them
+    /// lets `point_in_box` answer with plain atomics — it is called from the
+    /// desktop shell's click worker, where a Tauri IPC round trip is not an
+    /// option.
+    pub origin: (f64, f64),
+    pub scale: f64,
 }
 
 pub static HIT: Mutex<HitState> = Mutex::new(HitState {
     enabled: false,
     force_interactive: false,
+    menu_open: false,
     rects: Vec::new(),
+    origin: (0.0, 0.0),
+    scale: 1.0,
 });
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+
+#[allow(non_camel_case_types)]
+type HWND = isize;
+#[allow(non_camel_case_types)]
+type BOOL = i32;
+
+#[repr(C)]
+struct WRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetWindowRect(hwnd: HWND, out: *mut WRect) -> BOOL;
+    fn IsWindow(hwnd: HWND) -> BOOL;
+}
+
+/// Read a window's screen rect without going through tao.
+///
+/// `WebviewWindow::outer_position` **panics** — it `expect`s a failing
+/// `GetWindowRect` — and the adopted wallpaper surface is a child of Explorer's
+/// `SHELLDLL_DefView`, so an Explorer restart destroys it underneath us. This
+/// loop polls geometry, so it is the first thing to hit the dead handle; doing
+/// the read here turns a process-killing panic into a `None`.
+fn win_rect(hwnd: HWND) -> Option<(i32, i32)> {
+    let mut rc = WRect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+        return None;
+    }
+    Some((rc.left, rc.top))
+}
+
+fn hwnd_alive(hwnd: HWND) -> bool {
+    hwnd != 0 && unsafe { IsWindow(hwnd) } != 0
+}
 
 static NOTIFY: OnceLock<SyncSender<()>> = OnceLock::new();
 
@@ -76,6 +134,14 @@ pub fn set_rects(rects: Vec<HitRect>) {
 pub fn set_override(on: bool) {
     if let Ok(mut g) = HIT.lock() {
         g.force_interactive = on;
+    }
+    poke();
+}
+
+/// Keep the whole layer interactive while one of its popups is open.
+pub fn set_menu_open(on: bool) {
+    if let Ok(mut g) = HIT.lock() {
+        g.menu_open = on;
     }
     poke();
 }
@@ -143,21 +209,42 @@ mod win {
             let Some(app) = super::super::current_app() else {
                 continue;
             };
-            let (enabled, force, rects) = match HIT.lock() {
-                Ok(g) => (g.enabled, g.force_interactive, g.rects.clone()),
+            let (enabled, force, menu, rects) = match HIT.lock() {
+                Ok(g) => (g.enabled, g.force_interactive, g.menu_open, g.rects.clone()),
                 Err(_) => continue,
             };
             let Some(window) = app.get_webview_window("wallpaper") else {
                 last_interactive = None;
                 continue;
             };
+            // A destroyed handle must not reach any tao getter: several of them
+            // unwrap their Win32 call and aborts the process (see `win_rect`).
+            let hwnd = match window.hwnd() {
+                Ok(h) => h.0 as HWND,
+                Err(_) => {
+                    last_interactive = None;
+                    continue;
+                }
+            };
+            if !hwnd_alive(hwnd) {
+                last_interactive = None;
+                continue;
+            }
+            // Cache the window geometry for `point_in_box`, which has to stay
+            // allocation- and IPC-free.
+            if let (Some((wx, wy)), Ok(scale)) = (win_rect(hwnd), window.scale_factor()) {
+                if let Ok(mut g) = HIT.lock() {
+                    g.origin = (wx as f64, wy as f64);
+                    g.scale = scale;
+                }
+            }
             if !enabled {
                 if last_interactive != Some(false) {
                     let _ = window.set_ignore_cursor_events(true);
                     last_interactive = Some(false);
                 }
             } else {
-                let interactive = force || cursor_inside(&window, &rects);
+                let interactive = force || menu || cursor_inside(&rects);
                 if last_interactive != Some(interactive) {
                     let _ = window.set_ignore_cursor_events(!interactive);
                     last_interactive = Some(interactive);
@@ -175,27 +262,57 @@ mod win {
         }
     }
 
-    fn cursor_inside(
-        window: &tauri::WebviewWindow,
-        rects: &[HitRect],
-    ) -> bool {
-        let Ok(pos) = window.outer_position() else {
-            return false;
-        };
-        let Ok(scale) = window.scale_factor() else {
-            return false;
-        };
+    fn cursor_inside(rects: &[HitRect]) -> bool {
         let mut cur = Point { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut cur) } == 0 {
             return false;
         }
-        let (cx, cy) = (cur.x as f64, cur.y as f64);
+        screen_inside(rects, cur.x, cur.y)
+    }
+
+    /// Resolve a screen point against the box rects using the geometry cached
+    /// at the top of the loop. Deliberately never touches the `WebviewWindow`:
+    /// its getters panic on a destroyed handle.
+    fn screen_inside(rects: &[HitRect], cx: i32, cy: i32) -> bool {
+        let Ok(g) = HIT.lock() else {
+            return false;
+        };
+        let (ox, oy) = g.origin;
+        let scale = g.scale;
+        drop(g);
+        let (cx, cy) = (cx as f64, cy as f64);
         for r in rects {
-            let x0 = pos.x as f64 + r.x * scale;
-            let y0 = pos.y as f64 + r.y * scale;
+            let x0 = ox + r.x * scale;
+            let y0 = oy + r.y * scale;
             let x1 = x0 + r.w * scale;
             let y1 = y0 + r.h * scale;
             if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a screen-space point is over an interactive box. Used by the
+    /// desktop click workers (double-click icon toggle, right-click desktop
+    /// menu): the click-through wallpaper window may be the window under the
+    /// cursor, but a click over a box belongs to the box, not the desktop.
+    ///
+    /// Runs on the shell worker, so it takes the cached geometry only — no
+    /// window handle lookups, no IPC.
+    pub fn point_in_box(cx: i32, cy: i32) -> bool {
+        let (enabled, rects, origin, scale) = match HIT.lock() {
+            Ok(g) => (g.enabled, g.rects.clone(), g.origin, g.scale),
+            Err(_) => return false,
+        };
+        if !enabled || rects.is_empty() || scale <= 0.0 {
+            return false;
+        }
+        let (cx, cy) = (cx as f64, cy as f64);
+        for r in &rects {
+            let x0 = origin.0 + r.x * scale;
+            let y0 = origin.1 + r.y * scale;
+            if cx >= x0 && cx <= x0 + r.w * scale && cy >= y0 && cy <= y0 + r.h * scale {
                 return true;
             }
         }
@@ -215,9 +332,13 @@ mod other {
     }
 
     pub fn notify_cursor_moved() {}
+
+    pub fn point_in_box(_cx: i32, _cy: i32) -> bool {
+        false
+    }
 }
 
-#[cfg(windows)]
-pub use win::*;
 #[cfg(not(windows))]
 pub use other::*;
+#[cfg(windows)]
+pub use win::*;

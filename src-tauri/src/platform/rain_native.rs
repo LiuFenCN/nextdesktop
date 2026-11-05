@@ -63,15 +63,7 @@ extern "system" {
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     fn GetWindowLongPtrW(hwnd: HWND, n_index: i32) -> isize;
     fn SetWindowLongPtrW(hwnd: HWND, n_index: i32, v: isize) -> isize;
-    fn SetWindowPos(
-        hwnd: HWND,
-        after: HWND,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        flags: u32,
-    ) -> BOOL;
+    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
     fn CreateWindowExW(
         ex: u32,
@@ -302,15 +294,7 @@ impl RainOverlay {
                     | WS_EX_TOOLWINDOW
                     | WS_EX_NOACTIVATE;
                 let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
-                let _ = SetWindowPos(
-                    hwnd,
-                    HWND_TOP,
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                let _ = SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
             let msg = format!("overlay {w}x{h} buf {rw}x{rh}");
@@ -571,15 +555,7 @@ fn rain_loop(
                     d.y += d.vy * dt;
                     if d.y < h + 10.0 {
                         put(
-                            buf_bits,
-                            buf_w,
-                            buf_h,
-                            d.x as i32,
-                            d.y as i32,
-                            180,
-                            210,
-                            255,
-                            200,
+                            buf_bits, buf_w, buf_h, d.x as i32, d.y as i32, 180, 210, 255, 200,
                         );
                     }
                 }
@@ -667,15 +643,7 @@ fn rain_loop(
         };
         unsafe {
             let _ = UpdateLayeredWindow(
-                hwnd,
-                screen_dc,
-                &dst,
-                &size,
-                mem_dc,
-                &src,
-                0,
-                &blend,
-                ULW_ALPHA,
+                hwnd, screen_dc, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA,
             );
         }
 

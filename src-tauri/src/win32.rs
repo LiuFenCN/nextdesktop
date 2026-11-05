@@ -89,6 +89,17 @@ extern "system" {
     pub fn DeleteObject(obj: isize) -> i32;
     pub fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     pub fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    pub fn BitBlt(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        src: *mut c_void,
+        src_x: i32,
+        src_y: i32,
+        rop: u32,
+    ) -> i32;
 }
 
 #[link(name = "dwmapi")]

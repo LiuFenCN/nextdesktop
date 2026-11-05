@@ -1,6 +1,6 @@
 # NexDesk
 
-桌面美化引擎：壁纸 + 天气特效 + **桌面盒子(DeskBox 式)** + Dock + 桌面分区。
+桌面美化引擎：壁纸 + 天气特效 + **桌面盒子(DeskBox 式)** + Dock。
 当前实现面向 Windows（raw Win32/Shell FFI）；Linux/macOS 仅有窗口层回退，尚未实现。
 
 ## 技术栈
@@ -74,10 +74,6 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
 - Canvas 粒子画在壁纸窗口内;原生 GDI 雨层(`rain_native`)备选
 - 沉浸/壁纸两种叠加模式
 
-### 桌面分区(DeskMakeover 式)
-
-- 网格分区编辑器、烘焙进壁纸、一键还原快照
-
 ### 系统行为
 
 - **多显示器**：Dock/盒子/天气层按 `settings.monitor` 锚定到具体显示器，每屏用
@@ -89,7 +85,7 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
 - **开机自启**：注册表 `HKCU\...\Run` 指向当前 exe 路径，面板可开关
 - **脏退出还原**：启动写 `nexdesk-run.json` 标记、正常退出删除；崩溃后下次启动
   据残留标记自动还原桌面（图标显示、任务栏自动隐藏、系统壁纸）
-- 所有偏好与盒子/分区/Dock 配置统一存 `%APPDATA%\com.nexdesk.app\`，
+- 所有偏好与盒子/Dock 配置统一存 `%APPDATA%\com.nexdesk.app\`，
   不再依赖启动目录
 
 ## 仓库结构

@@ -48,7 +48,7 @@ impl WallpaperCompositor {
                 wind_deg: 200.0,
                 wind_kmh: 12.0,
                 paused: false,
-            immersive: false,
+                immersive: false,
             })),
             paint_thread: None,
             spi_thread: None,

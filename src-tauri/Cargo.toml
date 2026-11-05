@@ -27,6 +27,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 [target.'cfg(windows)'.dependencies]
 # Desktop-layer uses raw user32 FFI in platform/windows.rs to avoid
 # windows-crate version conflicts with Tauri's transitive dependencies.
+webview2-com = "0.38"
+windows-core = "0.61"
 
 [features]
 default = ["custom-protocol"]
@@ -39,6 +41,12 @@ custom-protocol = ["tauri/custom-protocol"]
 # C, which is why check.cmd stayed green while build.cmd broke.
 [profile.dev]
 debug = 0
+# The launchpad's glass backdrop blurs a ~640x480 snapshot on every open;
+# at opt-level 0 that cost measured ~0.7 s and delayed the window show.
+opt-level = 1
+
+[profile.dev.package.image]
+opt-level = 3
 
 [profile.release]
 # Tauri's recommended shipping profile: one codegen unit + fat LTO + stripped

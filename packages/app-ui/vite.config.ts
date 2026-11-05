@@ -18,8 +18,8 @@ export default defineConfig({
       input: {
         main: resolve(root, "index.html"),
         wallpaper: resolve(root, "wallpaper.html"),
-        panel: resolve(root, "panel.html"),
         start: resolve(root, "start.html"),
+        flyout: resolve(root, "flyout.html"),
       },
     },
   },

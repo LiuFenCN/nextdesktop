@@ -159,11 +159,17 @@ mod schedule_tests {
         assert!(!none.schedule_blocks(0));
         none.schedule_start = Some("21:30".into());
         assert!(!none.schedule_blocks(12 * 60), "half a window is no window");
-        assert!(window("21:30", "21:30").schedule_blocks(12 * 60) == false, "empty window");
+        assert!(
+            window("21:30", "21:30").schedule_blocks(12 * 60) == false,
+            "empty window"
+        );
         assert!(
             !window("banana", "06:00").schedule_blocks(3 * 60),
             "unparsable input must not silence the layer"
         );
-        assert!(!window("25:00", "06:00").schedule_blocks(3 * 60), "out of range");
+        assert!(
+            !window("25:00", "06:00").schedule_blocks(3 * 60),
+            "out of range"
+        );
     }
 }
