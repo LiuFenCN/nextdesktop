@@ -1628,8 +1628,6 @@ fn spawn_flyout_guard() {
         fn GetAsyncKeyState(vk: i32) -> i16;
         fn GetCursorPos(p: *mut Pt) -> i32;
         fn GetWindowRect(h: isize, r: *mut Rc) -> i32;
-        fn GetForegroundWindow() -> isize;
-        fn SetForegroundWindow(h: isize) -> i32;
     }
     unsafe fn click_outside(h: isize) -> bool {
         // Bit 15 is "down right now", bit 0 is "went down since the last call".
@@ -1689,18 +1687,19 @@ fn spawn_flyout_guard() {
                     continue;
                 }
                 // Reading the hidden icons means opening the shell's own
-                // overflow for a moment, and that window is the foreground for
-                // the whole read. Hiding then would dismiss the very panel the
-                // click asked for, so outlive the read plus the shell's close.
+                // overflow for a moment. Do not dismiss our panel during that
+                // window - it would hide the very panel the click asked for -
+                // but also do not take the foreground back: the shell tears the
+                // island's content down the instant it loses it, and the read
+                // came home with nothing. Our panel does not need the stacking
+                // race any more, because the helper parks the island off screen
+                // and makes it transparent for the whole trip.
                 let tray = FLYOUT_KIND
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .as_deref()
                     == Some("tray");
                 if tray && crate::tray_watch::reading() {
-                    if unsafe { GetForegroundWindow() } != h {
-                        unsafe { SetForegroundWindow(h) };
-                    }
                     continue;
                 }
                 if unsafe { click_outside(h) } {
