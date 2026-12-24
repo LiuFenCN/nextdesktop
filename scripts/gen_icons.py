@@ -2,7 +2,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-root = Path(r"<repo>\src-tauri\icons")
+root = Path(__file__).resolve().parent.parent / "src-tauri" / "icons"
 root.mkdir(parents=True, exist_ok=True)
 
 
