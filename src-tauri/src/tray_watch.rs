@@ -526,8 +526,26 @@ try {
   }
 } catch {}
 
+# Remember the app that owns this helper. An uninstaller kills nextdesktop.exe
+# but not PowerShell children, and a helper that kept running after its app
+# exited would keep the install directory busy. Exit as soon as the owner is
+# gone (or its PID was recycled by something else).
+$parentId = 0
+try {
+  $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop
+  if ($self) { $parentId = [int]$self.ParentProcessId }
+} catch {}
+
 while ($true) {
   try {
+    if ($parentId -gt 0 -and $tick % 10 -eq 0) {
+      $ownerAlive = $false
+      try {
+        $owner = Get-Process -Id $parentId -ErrorAction Stop
+        if ($owner.ProcessName -eq 'nextdesktop') { $ownerAlive = $true }
+      } catch {}
+      if (-not $ownerAlive) { Say 'dead parent-gone'; exit }
+    }
     if (Test-Path $cmdFile) {
       $verb = ''
       try { $verb = (Get-Content $cmdFile -Raw -ErrorAction Stop).Trim(); Remove-Item $cmdFile -Force -ErrorAction Stop } catch { $verb = '' }
@@ -767,6 +785,10 @@ fn run(script: &std::path::Path) -> std::io::Result<String> {
         // drive colon, so the helper would watch a path of `F` and never see a
         // refresh request.
         .env("NEXDESK_TRAY_CMD", &cmd)
+        // Never inherit the app's working directory. On Windows a helper still
+        // running during uninstall would hold the install folder open and make
+        // the uninstaller leave an empty directory behind.
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped());
