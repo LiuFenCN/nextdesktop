@@ -75,7 +75,7 @@ fn schedule_followup_sync(app: &AppHandle) {
     });
 }
 
-/// Bring every per-box window in line with `nexdesk-boxes.json`.
+/// Bring every per-box window in line with `nextdesktop-boxes.json`.
 ///
 /// Idempotent: existing windows are repositioned/resized, missing ones created,
 /// and windows whose box was deleted or hidden are destroyed. Safe on startup,
@@ -168,7 +168,7 @@ fn create(app: &AppHandle, b: &crate::desktop_boxes::DesktopBoxDto, w: f64, h: f
         label.clone(),
         tauri::WebviewUrl::App(url.into()),
     )
-    .title(format!("NexDesk 盒子 {}", b.title))
+    .title(format!("NextDesktop 盒子 {}", b.title))
     .inner_size(w, h)
     .min_inner_size(MIN_W, 60.0)
     // Frameless and transparent: the box's own glass panel is the window, so

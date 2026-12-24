@@ -2798,7 +2798,7 @@ fn folder_list_sync(path: String) -> Result<serde_json::Value, String> {
 /// nothing. Runs the same sequence_next chain off the main thread.
 fn spawn_auto_switch(app: tauri::AppHandle) {
     std::thread::Builder::new()
-        .name("nexdesk-auto-switch".into())
+        .name("nextdesktop-auto-switch".into())
         .spawn(move || {
             let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
             let _ = config::SWITCH_WAKE.set(tx);
@@ -2870,7 +2870,7 @@ fn spawn_auto_switch(app: tauri::AppHandle) {
 /// is up, and the page only has to listen.
 fn spawn_thumb_backfill(app: tauri::AppHandle) {
     std::thread::Builder::new()
-        .name("nexdesk-thumbs".into())
+        .name("nextdesktop-thumbs".into())
         .spawn(move || {
             let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
             let _ = config::THUMB_WAKE.set(tx);
@@ -3080,10 +3080,12 @@ fn schtasks(args: &[&str]) -> (i32, String) {
     }
 }
 
-const AUTOSTART_TASK: &str = "NexDesk";
+const AUTOSTART_TASK: &str = "NextDesktop";
+const LEGACY_AUTOSTART_TASK: &str = "NexDesk";
 
-/// Drop the old Run-key entry, which is what earlier builds wrote. It carries
-/// a literal backslash-quote pair, so Windows could never have launched it.
+/// Drop the old Run-key entries, which is what earlier builds wrote. One of
+/// them carried a literal backslash-quote pair, so Windows could never have
+/// launched it. Both the legacy NexDesk value and the current one are removed.
 fn autostart_clear_run_key() {
     use crate::win32::{RegCloseKey, RegOpenKeyExW};
     #[link(name = "advapi32")]
@@ -3096,12 +3098,36 @@ fn autostart_clear_run_key() {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let name: Vec<u16> = "NexDesk".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let mut hk = 0isize;
-        if RegOpenKeyExW(HKCU, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hk) == 0 && hk != 0 {
-            let _ = RegDeleteValueW(hk, name.as_ptr());
-            RegCloseKey(hk);
+    for label in [AUTOSTART_TASK, LEGACY_AUTOSTART_TASK] {
+        let name: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut hk = 0isize;
+            if RegOpenKeyExW(HKCU, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hk) == 0 && hk != 0 {
+                let _ = RegDeleteValueW(hk, name.as_ptr());
+                RegCloseKey(hk);
+            }
+        }
+    }
+}
+
+/// Move the old `NexDesk` logon task to the new `NextDesktop` name. If the
+/// old task was enabled, recreate it for this executable and remove the old
+/// entry so Task Scheduler does not keep a stale copy after an upgrade.
+fn migrate_legacy_autostart() {
+    autostart_clear_run_key();
+    let (old_code, _) = schtasks(&["/Query", "/TN", LEGACY_AUTOSTART_TASK]);
+    if old_code != 0 {
+        return;
+    }
+    let (del_code, del_out) = schtasks(&["/Delete", "/TN", LEGACY_AUTOSTART_TASK, "/F"]);
+    blog(&format!("autostart: delete legacy task -> {del_code} {del_out}"));
+    if del_code != 0 {
+        return;
+    }
+    if !autostart_get() {
+        match autostart_set(true) {
+            Ok(v) => blog(&format!("autostart: migrated legacy task -> {v}")),
+            Err(e) => blog(&format!("autostart: migrate legacy task failed -> {e}")),
         }
     }
 }
@@ -3303,13 +3329,17 @@ pub fn run() {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         {
             let _ = std::fs::write(
-                dir.join("nexdesk-env.log"),
+                dir.join("nextdesktop-env.log"),
                 format!("{}work_dir={}\n", msg, crate::paths::work_dir().display()),
             );
         }
     }
     // Resolve the app data root ONCE, before any module reads its config.
-    // On a fresh machine this is %APPDATA%\com.nexdesk.app, not the
+    // Migration runs first so a user upgrading from the old NexDesk build
+    // keeps their config/boxes/dock/thumbnails under the new folder and no
+    // duplicate legacy directory is left behind.
+    crate::paths::migrate_legacy_data();
+    // On a fresh machine this is %APPDATA%\com.nextdesktop.app, not the
     // developer's checkout path — every previous version hardcoded
     // <repo>, so config never persisted anywhere else.
     crate::paths::init(None);
@@ -3355,7 +3385,7 @@ pub fn run() {
         }
     }
     // WebView2 GPU toggle must be set before any WebView is created.
-    // `--disable-http-cache` too: when NexDesk.exe is replaced in place the
+    // `--disable-http-cache` too: when NextDesktop.exe is replaced in place the
     // tauri://asset keys survive, and the profile's HTTP cache kept serving
     // the previous build's frontend bundle (measured: Cache_Data untouched
     // for a day while the new exe logged the new code path every launch) —
@@ -3401,7 +3431,7 @@ pub fn run() {
             fn GetLastError() -> u32;
         }
         use std::os::windows::ffi::OsStrExt as _;
-        let name: Vec<u16> = std::ffi::OsStr::new("NexDeskSingleInstance")
+        let name: Vec<u16> = std::ffi::OsStr::new("NextDesktopSingleInstance")
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -3644,7 +3674,7 @@ pub fn run() {
                 blog("start-menu icons: prewarm done");
             });
             blog(&format!(
-                "startup: NexDesk {} ({}) root={} setup entered +{}ms",
+                "startup: NextDesktop {} ({}) root={} setup entered +{}ms",
                 env!("CARGO_PKG_VERSION"),
                 if cfg!(debug_assertions) {
                     "debug"
@@ -3675,9 +3705,9 @@ pub fn run() {
             }
             config::write_run_marker();
             // Own taskbar identity before any window exists: this is what makes
-            // the settings window keep its icon and stay grouped under NexDesk.
+            // the settings window keep its icon and stay grouped under NextDesktop.
             #[cfg(windows)]
-            platform::set_app_user_model_id("com.nexdesk.app");
+            platform::set_app_user_model_id("com.nextdesktop.app");
             // From here on a crash leaves the desktop icon-less with nothing
             // left to run the restore path — this companion is that path.
             spawn_restore_guard();
@@ -3778,8 +3808,9 @@ pub fn run() {
             // Rewrite the logon task with this binary's current path, so a
             // rebuild that moves/changes the exe does not leave autostart
             // pointing at something that no longer exists.
+            migrate_legacy_autostart();
             std::thread::Builder::new()
-                .name("nexdesk-autostart".into())
+                .name("nextdesktop-autostart".into())
                 .spawn(autostart_refresh)
                 .ok();
             // Auto wallpaper rotation (background thread — see doc above).
@@ -3802,11 +3833,11 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building NexDesk")
+        .expect("error while building NextDesktop")
         .run(|app_handle, event| {
             match event {
                 RunEvent::Ready => {
-                    // NexDesk owns the desktop while it runs: Explorer's icons go
+                    // NextDesktop owns the desktop while it runs: Explorer's icons go
                     // away and the boxes/widgets sit on the wallpaper. They come
                     // back on exit (`restore_system_state`, also reached by the
                     // crash guard at the next launch). Done first, so no frame
@@ -3922,7 +3953,7 @@ pub fn run() {
                     }
                     // Fourth (delayed): the settings window, hidden. Building a
                     // WebView2 costs ~1.4 s of main-thread freeze, and the tray
-                    // menu's "显示 NexDesk" ran that build *inside the click* —
+                    // menu's "显示 NextDesktop" ran that build *inside the click* —
                     // every first open read as "点了卡半天". Warm it once the
                     // desktop has settled; a click after that just shows it.
                     let app4 = app_handle.clone();
@@ -3993,7 +4024,7 @@ pub fn run() {
         });
 }
 
-/// Put the desktop back the way it was before NexDesk touched it: original
+/// Put the desktop back the way it was before NextDesktop touched it: original
 /// wallpaper, desktop icons visible, stock taskbar, taskbar un-tucked.
 ///
 /// Every step is idempotent, because this runs twice in the life of the app:
@@ -4004,9 +4035,9 @@ pub(crate) fn restore_system_state(reason: &str) {
     #[cfg(windows)]
     {
         // Restore the wallpaper we captured, or — if we never got a usable
-        // original (the registry was already a NexDesk image on first look) —
+        // original (the registry was already a NextDesktop image on first look) —
         // fall back to the stock Windows wallpaper so the desktop isn't left on
-        // a random NexDesk picture. Blocking, per `set_system_wallpaper_blocking`.
+        // a random NextDesktop picture. Blocking, per `set_system_wallpaper_blocking`.
         // Prefer the image the user was actually looking at. Restoring the
         // *captured* original instead leaves the desktop on whatever wallpaper
         // pre-dated the shell — measured 2026-11-17, straight after a clean
@@ -4041,7 +4072,7 @@ pub(crate) fn restore_system_state(reason: &str) {
     let _ = platform::taskbar_accent_set("off");
     let _ = platform::raise_taskbar();
     // Only undo the auto-hide *we* forced — if the user had their own taskbar
-    // set to auto-hide, that choice must survive NexDesk.
+    // set to auto-hide, that choice must survive NextDesktop.
     if cfg.taskbar_autohide_forced {
         let _ = platform::taskbar_autohide_set(false);
         cfg.taskbar_autohide_forced = false;
@@ -4165,7 +4196,7 @@ fn startup_ms() -> u128 {
     STARTED.get().map(|t| t.elapsed().as_millis()).unwrap_or(0)
 }
 
-/// True when this process is the only NexDesk on the desktop.
+/// True when this process is the only NextDesktop on the desktop.
 ///
 /// A named kernel mutex, not a lock file: the handle dies with the process, so a
 /// crash never leaves a stale "another copy is running" marker behind. The
@@ -4184,11 +4215,28 @@ fn single_instance_guard() -> bool {
             ) -> isize;
             fn GetLastError() -> u32;
             fn CloseHandle(handle: isize) -> i32;
+            fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> isize;
         }
         const ERROR_ALREADY_EXISTS: u32 = 183;
-        let name: Vec<u16> = "Local\\com.nexdesk.app.instance\0"
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let name: Vec<u16> = "Local\\com.nextdesktop.app.instance\0"
             .encode_utf16()
             .collect();
+        let legacy_names: [Vec<u16>; 2] = [
+            "Local\\com.nexdesk.app.instance\0".encode_utf16().collect(),
+            "NexDeskSingleInstance\0".encode_utf16().collect(),
+        ];
+        let legacy_running = || -> bool {
+            legacy_names.iter().any(|legacy| {
+                let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, legacy.as_ptr()) };
+                if h != 0 {
+                    unsafe { CloseHandle(h) };
+                    true
+                } else {
+                    false
+                }
+            })
+        };
         // A relaunch that lands while the old copy is still tearing down used to
         // win the mutex mid-teardown and then build a process whose *every*
         // WebView window silently failed: `build()` returned Ok, the manager
@@ -4200,6 +4248,18 @@ fn single_instance_guard() -> bool {
         // browser process finish releasing the shared user-data folder.
         let mut waited = 0u32;
         for attempt in 0..20 {
+            // A still-running legacy NexDesk instance owns the desktop. Never
+            // start a second engine beside it: wait for it to exit, otherwise
+            // both versions would fight over the wallpaper, taskbar and hooks.
+            if legacy_running() {
+                blog("guard: legacy NexDesk instance still running — waiting for it to exit");
+                if attempt == 19 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                waited += 1;
+                continue;
+            }
             let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
             if handle == 0 {
                 // Never block startup because a kernel object could not be made.
@@ -4208,6 +4268,16 @@ fn single_instance_guard() -> bool {
             if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
                 // Held until the process exits; no explicit release needed.
                 std::mem::forget(handle);
+                // Also take the legacy names so an old build cannot be started
+                // beside this one after an upgrade. They vanish with this process.
+                for legacy in &legacy_names {
+                    let h = unsafe { CreateMutexW(std::ptr::null_mut(), 0, legacy.as_ptr()) };
+                    if h != 0 && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                        std::mem::forget(h);
+                    } else if h != 0 {
+                        unsafe { CloseHandle(h) };
+                    }
+                }
                 if waited > 0 {
                     // The mutex can be released a moment before the old process
                     // has finished dropping its WebView2 environment; a new
@@ -4243,7 +4313,7 @@ fn single_instance_guard() -> bool {
 /// block), so a marker file in the work dir is the reliable channel.
 pub(crate) fn perf_flag() -> bool {
     std::env::var("NEXDESK_PERF").is_ok()
-        || crate::paths::work_dir().join("nexdesk-perf.on").exists()
+        || crate::paths::work_dir().join("nextdesktop-perf.on").exists()
 }
 
 /// Suppress the console window of a child process.
@@ -4265,20 +4335,20 @@ pub fn hide_console(cmd: &mut std::process::Command) {
 #[cfg(not(windows))]
 pub fn hide_console(_cmd: &mut std::process::Command) {}
 
-/// Debug log (`work_dir()/nexdesk-boxes-debug.log`), appended then rotated to a
+/// Debug log (`work_dir()/nextdesktop-boxes-debug.log`), appended then rotated to a
 /// single `.1` generation past ~1 MiB. Appends (O(1)) instead of rewriting
 /// the whole file — this used to be called per Win32 message.
 fn blog(msg: &str) {
     use std::fmt::Write as _;
     use std::io::Write as _;
     let dir = crate::paths::work_dir();
-    let path = dir.join("nexdesk-boxes-debug.log");
+    let path = dir.join("nextdesktop-boxes-debug.log");
     const MAX_BYTES: u64 = 1024 * 1024;
     if std::fs::metadata(&path)
         .map(|m| m.len() > MAX_BYTES)
         .unwrap_or(false)
     {
-        let _ = std::fs::rename(&path, dir.join("nexdesk-boxes-debug.log.1"));
+        let _ = std::fs::rename(&path, dir.join("nextdesktop-boxes-debug.log.1"));
     }
     let mut line = String::with_capacity(msg.len() + 16);
     let _ = writeln!(
@@ -4300,13 +4370,13 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem};
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let show = MenuItem::with_id(app, "show", "显示 NexDesk", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "显示 NextDesktop", true, None::<&str>)?;
     let icons = MenuItem::with_id(app, "icons", "隐藏/显示桌面图标", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &icons, &quit])?;
 
-    let mut builder = TrayIconBuilder::with_id("nexdesk-tray")
-        .tooltip("NexDesk")
+    let mut builder = TrayIconBuilder::with_id("nextdesktop-tray")
+        .tooltip("NextDesktop")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| {
@@ -4355,14 +4425,14 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 
 fn selftest() {
     use std::fmt::Write as _;
-    let log_path = std::env::temp_dir().join("nexdesk-selftest.log");
+    let log_path = std::env::temp_dir().join("nextdesktop-selftest.log");
     let mut out = String::new();
     // Every support report starts with these three: which build, which data
     // root, which profile. "My config never saved" was always a wrong-root
     // problem, and the exe has no console to ask.
     let _ = writeln!(
         out,
-        "==== NexDesk {} selftest, {} ====",
+        "==== NextDesktop {} selftest, {} ====",
         env!("CARGO_PKG_VERSION"),
         chrono::Local::now()
     );
@@ -4437,7 +4507,7 @@ fn selftest() {
         desktop_boxes::category_of("a.docx"),
     );
     let tmp = std::env::temp_dir().join(format!(
-        "nexdesk-selftest-{}",
+        "nextdesktop-selftest-{}",
         chrono::Utc::now().timestamp_millis()
     ));
     let _ = std::fs::create_dir_all(&tmp);
@@ -4584,7 +4654,7 @@ fn selftest() {
     // Multi-monitor and per-DPI placement are otherwise only observable by
     // launching the engine, which mutates the live desktop. Printing what every
     // layer would compute lets any machine be checked with one command:
-    // `NexDesk.exe --selftest`, then read %TEMP%\nexdesk-selftest.log.
+    // `NextDesktop.exe --selftest`, then read %TEMP%\nextdesktop-selftest.log.
     #[cfg(windows)]
     {
         let mons = platform::monitors::all();
@@ -4688,7 +4758,7 @@ fn selftest() {
         // The boxes layer no longer polls disk on a timer; it reacts to the
         // kernel notification, so prove the mechanism here rather than
         // requiring a GUI session.
-        let watch_dir = std::env::temp_dir().join(format!("nexdesk-watch-{}", std::process::id()));
+        let watch_dir = std::env::temp_dir().join(format!("nextdesktop-watch-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&watch_dir);
         let _ = writeln!(out, "folder watch probe: {}", box_watch::probe(&watch_dir));
         let _ = std::fs::remove_dir_all(&watch_dir);

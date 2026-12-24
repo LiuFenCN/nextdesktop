@@ -444,7 +444,7 @@ pub struct AppConfig {
     pub hw_accel: bool,
     /// Generated the built-in default wallpaper once (desktop never bare).
     pub default_wallpaper_done: bool,
-    /// OS wallpaper before NexDesk first touched it — restored on exit.
+    /// OS wallpaper before NextDesktop first touched it — restored on exit.
     pub original_wallpaper: String,
     /// Special-FX settings, persisted so a restart keeps the preset, the
     /// intensity and the schedule window the user chose.
@@ -452,7 +452,7 @@ pub struct AppConfig {
     /// Taskbar accent picked in the panel. Re-applied at launch; exit still
     /// restores the stock taskbar, so this is intent, not current state.
     pub taskbar_accent: String,
-    /// NexDesk hid the *system* taskbar (dock on / autohide toggle). Only
+    /// NextDesktop hid the *system* taskbar (dock on / autohide toggle). Only
     /// undo what we actually did when restoring — the user's own auto-hide
     /// choice must survive an exit. Persisted, so a crash still restores it.
     pub taskbar_autohide_forced: bool,
@@ -469,7 +469,7 @@ pub struct AppConfig {
     /// page still measures and the window follows.
     pub flyout_heights: Vec<(String, u32)>,
     /// Appearance presets (material / motion / radius). Lives here rather than
-    /// in `nexdesk-boxes.json` because it governs the dock, the flyout and the
+    /// in `nextdesktop-boxes.json` because it governs the dock, the flyout and the
     /// settings window too — not just the desktop content.
     #[serde(default)]
     pub theme: crate::theme::Prefs,
@@ -535,7 +535,7 @@ pub fn load() -> AppConfig {
             // that rewrites the file with a Windows editor or PowerShell adds
             // one, and the old loader answered with `default()` — measured
             // 2026-11-17: a 141-picture wallpaper sequence plus every setting
-            // silently vanished into `nexdesk-config.json.corrupt`, and the
+            // silently vanished into `nextdesktop-config.json.corrupt`, and the
             // desktop came back as a bare gradient ("壁纸怎么不见了"). Strip it
             // instead of throwing the file away.
             let s = strip_bom(&s).to_string();
@@ -750,7 +750,7 @@ mod scan_tests {
     fn scan_dir_reaches_into_subfolders_and_groups_by_album() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join("nexdesk-scan-test");
+            .join("nextdesktop-scan-test");
         let _ = std::fs::remove_dir_all(&root);
         let wallpapers = root.join("wallpapers");
         touch(&wallpapers.join("top.png"));
@@ -1234,12 +1234,12 @@ mod tests {
     use super::*;
 
     /// All persistence under test goes to a throwaway data root, never the
-    /// user's real `%APPDATA%\com.nexdesk.app` files. Under `target/` because
+    /// user's real `%APPDATA%\com.nextdesktop.app` files. Under `target/` because
     /// that is the one writable location every machine has.
     fn sandbox_root() -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
-            .join("nexdesk-test");
+            .join("nextdesktop-test");
         std::fs::create_dir_all(&dir).expect("create test data root");
         crate::paths::init(Some(dir.clone()));
         dir

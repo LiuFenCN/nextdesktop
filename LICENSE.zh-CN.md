@@ -4,7 +4,7 @@
 > 具有法律约束力的是仓库根目录 `LICENSE` 文件中的英文原文（GNU AGPL v3, 19 November 2007）。
 > 两者如有歧义或冲突，一律以英文原文为准。
 
-本项目 NexDesk 以 **AGPL-3.0-only** 授权（见 `Cargo.toml` 的 `license` 字段）。
+本项目 NextDesktop 以 **AGPL-3.0-only** 授权（见 `Cargo.toml` 的 `license` 字段）。
 
 ---
 

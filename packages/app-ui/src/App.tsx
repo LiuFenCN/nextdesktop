@@ -11,7 +11,7 @@ import {
   type FxPreset,
   type SequenceLike,
   type WeatherSnapshot,
-} from "@nexdesk/shared";
+} from "@nextdesktop/shared";
 import { WindowShell } from "./win-shell";
 import { BoxesManager } from "./boxes-manager";
 import { DockManager } from "./dock-manager";
@@ -140,7 +140,7 @@ const PAGE_SUBTITLE: Partial<Record<PageId, string>> = {
   boxes: "桌面整理盒子",
   widgets: "桌面小组件",
   backup: "配置快照与恢复",
-  about: "关于 NexDesk",
+  about: "关于 NextDesktop",
 };
 
 
@@ -183,7 +183,7 @@ export default function App() {
     cameraRev: 0,
   });
   const [programClips, setProgramClips] = useState<ProgramClipOption[]>([]);
-  // Schedule and taskbar accent are stored in nexdesk-config.json (they used
+  // Schedule and taskbar accent are stored in nextdesktop-config.json (they used
   // to be localStorage-only, so the wallpaper webview and a restart could not
   // both see them). Empty schedule string = not scheduled.
   const [fxStart, setFxStart] = useState("");
@@ -584,7 +584,7 @@ export default function App() {
   const changeTaskbar = async (mode: string) => {
     setTaskbarMode(mode);
     try {
-      // The command persists the choice into nexdesk-config.json — the panel
+      // The command persists the choice into nextdesktop-config.json — the panel
       // used to keep it in localStorage, which nothing else could read.
       const msg = await invoke<string>("taskbar_accent_set", { mode });
       setLog(msg);
@@ -1134,7 +1134,7 @@ export default function App() {
       <div className="shell">
         <header className="top">
           <div>
-            <h1>NexDesk</h1>
+            <h1>NextDesktop</h1>
             <p className="muted">首次启动 · 设置壁纸目录</p>
           </div>
         </header>

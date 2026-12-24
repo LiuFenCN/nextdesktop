@@ -209,13 +209,13 @@ function BoxViewImpl(props: BoxViewProps) {
     draggable: true,
     onDragStart: (e: React.DragEvent) => {
       const paths = selected.has(it.path) && selected.size > 1 ? [...selected] : [it.path];
-      window.__nexdeskDrag = { paths };
+      window.__nextdesktopDrag = { paths };
       e.dataTransfer.setData("text/plain", paths.join("\n"));
       e.dataTransfer.effectAllowed = "move";
       onDragCount(paths.length);
     },
     onDragEnd: () => {
-      window.__nexdeskDrag = null;
+      window.__nextdesktopDrag = null;
       onDragCount(0);
     },
     onPointerDown: (e: React.PointerEvent) => {
@@ -475,16 +475,16 @@ function BoxViewImpl(props: BoxViewProps) {
         e.preventDefault();
         onDragLeave();
         onDragCount(0);
-        const tab = window.__nexdeskTabDrag;
+        const tab = window.__nextdesktopTabDrag;
         if (tab && tab.boxId !== box.id) {
           // A tab dragged in from another box merges into this one.
           onMergeTab(box.id, tab.boxId, tab.folder, tab.filter);
-          window.__nexdeskTabDrag = null;
+          window.__nextdesktopTabDrag = null;
           return;
         }
-        if (window.__nexdeskDrag?.paths?.length) {
-          onDropFiles(window.__nexdeskDrag.paths);
-          window.__nexdeskDrag = null;
+        if (window.__nextdesktopDrag?.paths?.length) {
+          onDropFiles(window.__nextdesktopDrag.paths);
+          window.__nextdesktopDrag = null;
           return;
         }
         // External Explorer drop: the shell already wrote the files; the
@@ -614,22 +614,22 @@ function BoxViewImpl(props: BoxViewProps) {
                 onDragStart={(e) => {
                   e.dataTransfer.effectAllowed = "move";
                   e.dataTransfer.setData(
-                    "application/x-nexdesk-tab",
+                    "application/x-nextdesktop-tab",
                     JSON.stringify({ boxId: box.id, index: ti, folder: t.folder, filter: t.filter || "" }),
                   );
-                  window.__nexdeskTabDrag = { boxId: box.id, index: ti, folder: t.folder, filter: t.filter || "" };
+                  window.__nextdesktopTabDrag = { boxId: box.id, index: ti, folder: t.folder, filter: t.filter || "" };
                 }}
                 onDragEnd={() => {
-                  window.__nexdeskTabDrag = null;
+                  window.__nextdesktopTabDrag = null;
                 }}
                 onDragOver={(e) => {
-                  if (!window.__nexdeskTabDrag) return;
+                  if (!window.__nextdesktopTabDrag) return;
                   e.preventDefault();
                   e.stopPropagation();
                   e.dataTransfer.dropEffect = "move";
                 }}
                 onDrop={(e) => {
-                  const src = window.__nexdeskTabDrag;
+                  const src = window.__nextdesktopTabDrag;
                   if (!src || src.boxId !== box.id || src.index === ti) return;
                   e.preventDefault();
                   e.stopPropagation();

@@ -31,7 +31,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      "@nexdesk/shared": resolve(root, "../shared/src/index.ts"),
+      "@nextdesktop/shared": resolve(root, "../shared/src/index.ts"),
     },
   },
 });

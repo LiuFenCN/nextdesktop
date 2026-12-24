@@ -36,7 +36,7 @@ export function GeneralPage(props: Props) {
         <h2>启动与性能</h2>
         <label className="set-row">
           <span className="set-row__text">
-            <span className="set-row__title">开机自动启动 NexDesk</span>
+            <span className="set-row__title">开机自动启动 NextDesktop</span>
             <span className="set-row__desc">登录 Windows 后在后台恢复壁纸、Dock 与桌面盒子。</span>
           </span>
           <input
@@ -48,7 +48,7 @@ export function GeneralPage(props: Props) {
         <label className="set-row">
           <span className="set-row__text">
             <span className="set-row__title">硬件加速</span>
-            <span className="set-row__desc">关闭可解决部分渲染异常，重启 NexDesk 后生效。</span>
+            <span className="set-row__desc">关闭可解决部分渲染异常，重启 NextDesktop 后生效。</span>
           </span>
           <input
             type="checkbox"

@@ -101,7 +101,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
   useEffect(() => {
     void reload();
     // A resolution/monitor change rewrites the picker's option list.
-    const un = listen("nexdesk://display", () => void reload());
+    const un = listen("nextdesktop://display", () => void reload());
     return () => {
       void un.then((f) => f());
     };

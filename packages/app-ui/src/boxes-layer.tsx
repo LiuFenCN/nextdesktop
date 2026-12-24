@@ -119,7 +119,7 @@ export function BoxesLayer({
   useEffect(() => {
     if (!enabled) return;
     const w = getCurrentWebviewWindow();
-    const un = w.listen("nexdesk://boxes-refresh", () => {
+    const un = w.listen("nextdesktop://boxes-refresh", () => {
       void load().then((list) => {
         for (const b of list) void refreshFiles(b);
       });
@@ -295,7 +295,7 @@ export function BoxesLayer({
               h: b.collapsed ? CAPSULE_H : b.h,
             }))
         : [];
-      window.__nexdeskBoxRects = rects;
+      window.__nextdesktopBoxRects = rects;
       void invoke("boxes_report_rects", { rects }).catch(() => undefined);
     }, 120);
   }, [boxes, enabled, surface]);
@@ -742,13 +742,13 @@ export function BoxesLayer({
       onDragStart={() => {
         // The tab's own onDragStart (target phase) already set this before the
         // event bubbles here. File drags leave it null and keep old behaviour.
-        if (window.__nexdeskTabDrag) {
+        if (window.__nextdesktopTabDrag) {
           setTabDragging(true);
           void invoke("boxes_set_interactive_override", { on: true }).catch(() => undefined);
         }
       }}
       onDragEnd={() => {
-        window.__nexdeskTabDrag = null;
+        window.__nextdesktopTabDrag = null;
         setTabDragging((was) => {
           if (was) {
             void invoke("boxes_set_interactive_override", { on: false }).catch(() => undefined);
@@ -764,12 +764,12 @@ export function BoxesLayer({
         <div
           style={{ position: "absolute", inset: 0, pointerEvents: "auto" }}
           onDragOver={(e) => {
-            if (!window.__nexdeskTabDrag) return;
+            if (!window.__nextdesktopTabDrag) return;
             e.preventDefault();
             e.dataTransfer.dropEffect = "move";
           }}
           onDrop={(e) => {
-            const src = window.__nexdeskTabDrag;
+            const src = window.__nextdesktopTabDrag;
             if (!src) return;
             e.preventDefault();
             void splitTab(src.boxId, src.folder, src.filter);

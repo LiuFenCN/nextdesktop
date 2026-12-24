@@ -13,7 +13,7 @@ src-tauri/cargo-vv.log
 src-tauri/hang.log
 src-tauri/paint_block.txt
 src-tauri/preview_block.txt
-src-tauri/nexdesk-build.*
+src-tauri/nextdesktop-build.*
 
 # Compiled binaries / installers
 *.exe
@@ -33,12 +33,15 @@ src-tauri/nexdesk-build.*
 *.tmp
 
 # User-generated config / data — these are per-machine and must NOT be committed
-nexdesk-config.json
-nexdesk-boxes.json
-nexdesk-zones.json
-nexdesk-dock.json
-nexdesk-selftest.log
-nexdesk-thumbs/
+nextdesktop-config.json
+nextdesktop-boxes.json
+nextdesktop-zones.json
+nextdesktop-dock.json
+nextdesktop-widgets.json
+nextdesktop-mixer-apps.json
+nextdesktop-run.json
+nextdesktop-selftest.log
+nextdesktop-thumbs/
 
 # Fetched program-wallpaper 3D models (fan-site game assets; local only, never bundled)
 programs/

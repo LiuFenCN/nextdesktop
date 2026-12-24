@@ -1,5 +1,5 @@
 {
-  "name": "@nexdesk/app-ui",
+  "name": "@nextdesktop/app-ui",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@nexdesk/shared": "*",
+    "@nextdesktop/shared": "*",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@types/three": "^0.187.0",

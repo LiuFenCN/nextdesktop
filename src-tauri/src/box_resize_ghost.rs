@@ -133,7 +133,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Handle, msg: u32, wp: usize, lp: isize)
 fn class_atom() -> u16 {
     static ATOM: OnceLock<u16> = OnceLock::new();
     *ATOM.get_or_init(|| {
-        let name: Vec<u16> = "NexDeskResizeGhost\0".encode_utf16().collect();
+        let name: Vec<u16> = "NextDesktopResizeGhost\0".encode_utf16().collect();
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
             style: 0,
@@ -242,8 +242,8 @@ pub fn start(app: AppHandle, window: tauri::WebviewWindow) {
         if atom == 0 {
             return;
         }
-        let class: Vec<u16> = "NexDeskResizeGhost\0".encode_utf16().collect();
-        let title: Vec<u16> = "NexDeskResize\0".encode_utf16().collect();
+        let class: Vec<u16> = "NextDesktopResizeGhost\0".encode_utf16().collect();
+        let title: Vec<u16> = "NextDesktopResize\0".encode_utf16().collect();
         let ghost = unsafe {
             CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE

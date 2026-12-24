@@ -3,7 +3,7 @@
 // request on the same sky.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { WeatherSnapshot } from "@nexdesk/shared";
+import type { WeatherSnapshot } from "@nextdesktop/shared";
 import type { BodyProps } from "./Panel";
 
 type Location = { city: string; lat: number; lon: number };

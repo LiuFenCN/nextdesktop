@@ -1,5 +1,5 @@
 // Widget gallery + layer controls. Everything here talks to the same
-// nexdesk-widgets.json the wallpaper layer renders from, so a change shows up
+// nextdesktop-widgets.json the wallpaper layer renders from, so a change shows up
 // on the desktop immediately (widgets://changed).
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";

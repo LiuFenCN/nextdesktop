@@ -1,4 +1,4 @@
-# NexDesk 开发日志
+# NextDesktop 开发日志
 
 # 2026-11-20 · 七件事：圆角、沉浸模式、连续预览、五类特效、设置窗、任务栏
 
@@ -117,7 +117,7 @@ IPC + WebView 重排，按下手柄的第一秒就把窗口的消息循环堵住
   `GetCursorPos`，按增量 `SetWindowPos(SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)`，
   最小 180×110，松开左键后回调最终尺寸。
 - 新增命令 `resize_native`：从窗口 label（`widget-<id>`）取组件 id，缩放结束后按
-  `scale_factor` 把物理尺寸换算成逻辑尺寸写回 `nexdesk-widgets.json`，再 `sync` +
+  `scale_factor` 把物理尺寸换算成逻辑尺寸写回 `nextdesktop-widgets.json`，再 `sync` +
   广播，重启后沿用。
 - 页面侧只负责「按下就叫一次」：`onResizeStart` → `invoke('resize_native')`，不再
   自己算尺寸。
@@ -231,7 +231,7 @@ frame"，Linux 上的 WeatherWidget 干脆只剩字和图标，Minimal Widgets �
 
 现象：盒子里每张 PNG/JPG 都顶着同一张「粉发女孩 + 放大镜」小图。放大截图对着干的
 宿主文件看：`1_albedo.jpg` 是人脸 albedo、`1_normal.jpg` 是紫蓝法线图、`0000.png`
-是蓝衣女孩 —— 三者内容都和格子里那个「粉发女孩」无关。旁边 `%APPDATA%\com.nexdesk.app\
+是蓝衣女孩 —— 三者内容都和格子里那个「粉发女孩」无关。旁边 `%APPDATA%\com.nextdesktop.app\
 dock-icons` 里的 400 个图标也排除了「这就是图片关联图标」的可能。
 
 查下去是两层问题叠在一起：
@@ -270,7 +270,7 @@ dock-icons` 里的 400 个图标也排除了「这就是图片关联图标」的
 
 - 启动：`RunEvent::Ready` 的第一件事就是 `desktop_shell::set_desktop_icons_hidden(true)`，
   比 `restore_boxes_layer` 还早，所以没有哪一帧是「图标和盒子并存」的。
-  顺手把 `nexdesk-boxes.json` 的 `hideIcons` 写成 true（`desktop_boxes::set_hide_icons_pref`），
+  顺手把 `nextdesktop-boxes.json` 的 `hideIcons` 写成 true（`desktop_boxes::set_hide_icons_pref`），
   否则控制面板那个开关会显示「关」而图标明明不在，用户只会以为开关坏了。
 - 退出：没加新逻辑 —— `RunEvent::Exit` → `restore_system_state("exit")` 本来就调
   `desktop_shell::restore_desktop_icons()`（清 `HideIcons` / Shell Bags 的 `NOICONS`，
@@ -278,7 +278,7 @@ dock-icons` 里的 400 个图标也排除了「这就是图片关联图标」的
   「崩溃后下次启动补救」，现在它也是正常退出的收尾。
 - 只藏 `SysListView32`，`SHELLDLL_DefView` 永远 `ShowWindow` 都不碰 —— DefView 同时画壁纸，
   藏它就是把桌面弄黑（2026-11-19 已经踩过一次，见下文）。
-- 强制结束进程（任务管理器）不会触发导出，图标会留到下次启动；`nexdesk-run.json` 的脏标记
+- 强制结束进程（任务管理器）不会触发导出，图标会留到下次启动；`nextdesktop-run.json` 的脏标记
   会在下次 `setup` 时先跑一遍同样的 `restore_system_state`，所以不会永久黑着。
 - 实测：启动后截图 666 个图标全无、壁纸 + 3 组件 + 1 盒子都在；`--icons=show` 4 秒后
   图标全回；再 `--icons=hide` 又消失。日志 `startup: desktop icons hidden (restored on exit)`。
@@ -341,7 +341,7 @@ tone 目前没有对应的 token；桌面是深色底，暂不影响。
 ## 2026-11-19 · 拖 dock 就卡死：`DOCK_MOVE` 自己锁死自己
 
 现象：拖完 dock 松手，整个程序不再响应（时钟停在拖动那一刻），随后进程消失；
-Windows 事件日志里 `AppHangTransient` / `P1: NexDesk.exe`，时间正好在 `dock: lbtn up` 之后，
+Windows 事件日志里 `AppHangTransient` / `P1: NextDesktop.exe`，时间正好在 `dock: lbtn up` 之后，
 日志里也缺了本该紧跟其后的 `dock: drag ended, align=…`。
 
 原因在 `WM_LBUTTONUP` 的收尾分支：它先 `DOCK_MOVE.lock()` 拿下拖拽状态，
@@ -389,7 +389,7 @@ DefWindowProc 对这种窗口不进循环，函数照样返回成功，于是**�
 `vis=True`、列表 666 项、`vis=False`、桌面光板），所以**显示时还要 `ShowWindow(def, SW_SHOW)`**；
 显示不会拿走壁纸，隐藏才会。
 
-为了不再靠手点验证，加了 `NexDesk.exe --icons=hide|show|toggle`（在单实例互斥之前处理，
+为了不再靠手点验证，加了 `NextDesktop.exe --icons=hide|show|toggle`（在单实例互斥之前处理，
 所以对正在运行的实例也有效）。实测：hide → 壁纸在、图标没了、盒子组件都在；show → 666 个图标全回来。
 
 ## 2026-11-18 · 一盒一窗之后：天气真正有读数、盒子能打字、自启的真相
@@ -421,7 +421,7 @@ DefWindowProc 对这种窗口不进循环，函数照样返回成功，于是**�
 
 **一盒一窗**（路线 1 的最后一块）：
 
-- `src-tauri/src/box_windows.rs`：`sync()` 按 `nexdesk-boxes.json` 建/改/删 `box-<id>`
+- `src-tauri/src/box_windows.rs`：`sync()` 按 `nextdesktop-boxes.json` 建/改/删 `box-<id>`
   窗口，尺寸 = 盒子 `w×h`（折叠时 `w×36`）；无边框、透明、`shadow(false)`、
   `skip_taskbar`、`resizable(true)`，最后写 `WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW`
   并 700ms 后再补一次（同组件，`set_always_on_bottom` 会重刷 tao 缓存的样式）。
@@ -445,7 +445,7 @@ DefWindowProc 对这种窗口不进循环，函数照样返回成功，于是**�
 
 **黑桌面（“重启后桌面文件看不到”）的真凶抓到了**：
 
-- 现象：开机启动 NexDesk 后桌面纯黑——壁纸没有、图标不画，但
+- 现象：开机启动 NextDesktop 后桌面纯黑——壁纸没有、图标不画，但
   `SHELLDLL_DefView` `IsWindowVisible=true`、`SysListView32` 仍报 `items=666`。
   重启 explorer 才恢复。
 - 元凶是 `desktop_shell::unlayer_icon_window()`：它把 `WS_EX_LAYERED` 从
@@ -464,7 +464,7 @@ DefWindowProc 对这种窗口不进循环，函数照样返回成功，于是**�
 用户选了「壁纸在图标层下面 + 盒子/组件/图标三者同时可见」。既然全屏 WebView 摆在
 `Progman` 之上就一定盖图标、挂进 `DefView` 底层又会黑屏，那就换窗口模型：
 
-- `src-tauri/src/widget_windows.rs`：按 `nexdesk-widgets.json` 给每个可见组件建一个
+- `src-tauri/src/widget_windows.rs`：按 `nextdesktop-widgets.json` 给每个可见组件建一个
   `widget-<id>` 窗口 —— 无边框、`transparent(true)`、`background_color(0,0,0,0)`、
   `shadow(false)`、`skip_taskbar(true)`、`focused(false)`，尺寸/坐标直接来自配置。
   `sync()` 幂等：有则改尺寸坐标、无则建、删/隐藏则 `destroy()`。`widgets_save`、
@@ -495,7 +495,7 @@ DefWindowProc 对这种窗口不进循环，函数照样返回成功，于是**�
 
 **当场修掉的两个故障**（不是代码问题，是状态问题）：
 
-- 开机没自启：`HKCU\...\Run` 里根本没有 `NexDesk` 项，从来没写进去过。补写指向当前 exe。
+- 开机没自启：`HKCU\...\Run` 里根本没有 `NextDesktop` 项，从来没写进去过。补写指向当前 exe。
 - 桌面文件看不见：`HKCU\...\Explorer\Advanced\HideIcons=1` 残留 + Shell Bags 里的
   `NOICONS`（0x1000）没清。进程被重启打断时没跑到还原逻辑，图标隐藏就被 Explorer
   记进了注册表。清完向 `SHELLDLL_DefView` 发 `WM_COMMAND 0x7402`（和右键菜单同一动作），
@@ -544,7 +544,7 @@ CircuitousTwo、SysDash、QuickNote）基本是同一套语言——左上角一
 **架构选择：不新开窗口，直接复用盒子层**。小组件和桌面盒子是同一种东西——画在壁纸上的
 实心面板，只有面板像素该吃鼠标。于是：
 
-- `src-tauri/src/widgets.rs` 负责 `nexdesk-widgets.json`（`layerEnabled` + `settings` +
+- `src-tauri/src/widgets.rs` 负责 `nextdesktop-widgets.json`（`layerEnabled` + `settings` +
   `widgets[]`）、首启播种、越界钳制；`WidgetDto` 的 `options` 是自由 JSON，加新组件类型
   不用改 schema。
 - 命中测试没有另起一套 hook：`HitState` 增加 `widgets_enabled` 和独立的 `widget_rects`。
@@ -582,9 +582,9 @@ CircuitousTwo、SysDash、QuickNote）基本是同一套语言——左上角一
 全部通过；`cargo check` 第一次被 rustc 自身 `STATUS_STACK_BUFFER_OVERRUN` 打断（编译
 `windows` crate 时崩，非代码问题），降并行度重跑即过。新增代码零告警。
 
-**复核（同日二次构建）**：`npm run typecheck`、`cargo clippy -p nexdesk`（0 error，
-warnings 全是仓库既有项）、`scripts\build.cmd` 全部通过，产物 `NexDesk.exe`
-18.5 MB 已覆盖到仓库根。运行期验证：写 `nexdesk-widgets.json` 只留
+**复核（同日二次构建）**：`npm run typecheck`、`cargo clippy -p nextdesktop`（0 error，
+warnings 全是仓库既有项）、`scripts\build.cmd` 全部通过，产物 `NextDesktop.exe`
+18.5 MB 已覆盖到仓库根。运行期验证：写 `nextdesktop-widgets.json` 只留
 `layerEnabled: true` 与空组件表后启动，日志出现
 `restore(widgets): layer_enabled=true widgets=0`，随后 `ensure_starter_widgets`
 播下时钟/天气/系统监控三条（40,40 / 40,200 / 40,370），壁纸页 `boxes_get`
@@ -651,7 +651,7 @@ SMTO_NOTIMEOUTIFNOTHUNG, 200ms)`，超时当作"有选中"保守拒绝；`title_
   `VirtualAllocEx` + `WriteProcessMemory` 把点写过去，再把结果读回来。
 - **`OpenProcess` 需要的权限是 `VM_READ|VM_WRITE|VM_OPERATION`**，不是 `QUERY_INFORMATION`
   那几样。而 agent 这边 Git Bash 起的子进程跑在 **Low IL**（`elevated=false`），对
-  Explorer 一律 `err 5`；NexDesk 自己是 High，所以**探针必须提权跑**，否则症状是"每
+  Explorer 一律 `err 5`；NextDesktop 自己是 High，所以**探针必须提权跑**，否则症状是"每
   一个点都答不上来"，看起来像探针坏了。`probe_access_ladder()` 就是把 4 个权限位逐个
   试一遍打出来，一眼看出卡在哪个权限还是卡在 IL。
 - `VirtualAllocEx` **别按点分配**：一屏幕 1590 个点alloc/free 来回几千次之后直接失
@@ -671,9 +671,9 @@ desktop_shell: dblclick toggled desktop icons -> shown
 desktop_shell: dblclick at (348,588) hidden=false hit=Some(-1) probe=ok        -> blank wallpaper | raw=0x360d12:'SysListView32' target=0x65190c:'Progman' "Program Manager"
 desktop_shell: dblclick toggled desktop icons -> hidden
 desktop_shell: dblclick at (247,600) hidden=false hit=Some(30) probe=ok        -> landed on an icon
-desktop_shell: dblclick at (388,484) hidden=false hit=None    probe=not-asked -> landed on a box | raw=0x6304b8:'Chrome_RenderWidgetHostHWND' target=0x3510ea:'Tauri Window' "NexDesk Wallpaper"
-desktop_shell: dblclick at (300,684) hidden=false hit=None    probe=not-asked -> belongs to another window | raw=0x7a08c6:'DirectUIHWND' target=0x4e075e:'CabinetWClass' "zzzNexDeskHitProof - 文件资源管理器"
-desktop_shell: dblclick at (268,972) hidden=true  hit=None    probe=not-asked -> belongs to another window | raw=0x1cd0f8e:'WindowsForms10.Static.app…' target=0x6409c0:'WindowsForms10.Window.8.app…' "NexDeskHitProofHolder"
+desktop_shell: dblclick at (388,484) hidden=false hit=None    probe=not-asked -> landed on a box | raw=0x6304b8:'Chrome_RenderWidgetHostHWND' target=0x3510ea:'Tauri Window' "NextDesktop Wallpaper"
+desktop_shell: dblclick at (300,684) hidden=false hit=None    probe=not-asked -> belongs to another window | raw=0x7a08c6:'DirectUIHWND' target=0x4e075e:'CabinetWClass' "zzzNextDesktopHitProof - 文件资源管理器"
+desktop_shell: dblclick at (268,972) hidden=true  hit=None    probe=not-asked -> belongs to another window | raw=0x1cd0f8e:'WindowsForms10.Static.app…' target=0x6409c0:'WindowsForms10.Window.8.app…' "NextDesktopHitProofHolder"
 ```
 
 `raw=` 是 `WindowFromPoint` 的原始回答（用来看它又被自家哪层骗了），`target=` 是走完
@@ -681,7 +681,7 @@ Z 序之后的真实归属，四种结论里只有 `blank wallpaper` 会动图�
 那个泄漏**：`raw` 指着文件夹窗口的 `DirectUIHWND`（它和桌面图标列表同名同类），但 `target`
 爬到顶层 owner 认出 `CabinetWClass` → 拒绝。最后一行是同一个判定的另一种形态——`target`
 是测试脚本自己造的 WinForms 窗口，说明"别人家的窗口"这条路不依赖资源管理器。第三行则相反：
-`target` 一路爬到自家壁纸窗口 `NexDesk Wallpaper`，但因为该点落在盒子矩形里，被
+`target` 一路爬到自家壁纸窗口 `NextDesktop Wallpaper`，但因为该点落在盒子矩形里，被
 `point_in_box` 判成盒子；这一条是**对的**，只是我的验证脚本原先不知道盒子在哪，把它当成了
 "空白桌面"（见下面第 10 轮的坑）。
 
@@ -691,7 +691,7 @@ Explorer（`not-asked`），图标开着却没答上来才给失败原因（`fai
 样，取自 `probe_where_name`）——以前这里打的是 `probe=?`，读日志的人分不清"这次没问"和
 "问了但废了"。
 
-**验证矩阵**（第 10/11/12 轮全在同一个 build 上：`NexDesk.exe` SHA256 前缀
+**验证矩阵**（第 10/11/12 轮全在同一个 build 上：`NextDesktop.exe` SHA256 前缀
 `4C09C86AA87C`，2560×1440、`GetDoubleClickTime()=500`、图标列铺到 679 项，每一次点击
 的 `SetCursorPos` 实测 `drift=0`）：
 
@@ -699,8 +699,8 @@ Explorer（`not-asked`），图标开着却没答上来才给失败原因（`fai
 | --- | --- | --- |
 | 空白处双击 → 显示 | `(292,876)`、`(252,876)` | `hidden=true … -> blank wallpaper` + `toggled -> shown` |
 | 空白处双击 → 隐藏 | `(252,1068)`、`(364,972)` | `hit=Some(-1) probe=ok -> blank wallpaper` + `toggled -> hidden` |
-| 落在图标上 → 不动 | `(348,788)`，`find:` 确认过是自家 `zzzNexDeskHitProof` 的 item 663 | `hit=Some(663) probe=ok -> landed on an icon` |
-| 落在别人窗口里 → 不动 | `(268,972)` 被自家 WinForms 测试窗盖住 | `target=…'WindowsForms10.Window.8…' "NexDeskHitProofHolder" -> belongs to another window` |
+| 落在图标上 → 不动 | `(348,788)`，`find:` 确认过是自家 `zzzNextDesktopHitProof` 的 item 663 | `hit=Some(663) probe=ok -> landed on an icon` |
+| 落在别人窗口里 → 不动 | `(268,972)` 被自家 WinForms 测试窗盖住 | `target=…'WindowsForms10.Window.8…' "NextDesktopHitProofHolder" -> belongs to another window` |
 | 落在整理盒子上 → 不动 | `(388,484)`、`(348,404)`（盒子矩形 `118,184→923,547`） | `-> landed on a box` |
 | 同一个像素挪开窗口后 → 又能动 | `(268,972)` 窗口关掉再点 | `-> blank wallpaper` + `toggled -> shown` |
 
@@ -710,10 +710,10 @@ Explorer（`not-asked`），图标开着却没答上来才给失败原因（`fai
 
 **验证脚本自己踩的坑**（这轮返工四次全是它）：
 - 天气层建的时候传的是类名 `"STATIC"`，`GetClassNameW` 报回来的是 **`Static`**；按
-  `STATIC` 找永远找不到，害得我判定"雨没开"。按标题 `NexDeskWeather` 找才对。
+  `STATIC` 找永远找不到，害得我判定"雨没开"。按标题 `NextDesktopWeather` 找才对。
 - 图标隐藏时 `LVM_GETSELECTEDCOUNT` 拿到的是**隐藏前遗留的选中项**（非 0），探针里
   凡写"必须等于 0 才算空白点"就会拒绝屏幕上每一个点，看起来像"找不到空白桌面"。
-- 从脚本里拉 NexDesk 会挂：manifest 是 `highestAvailable`，未提权的调用方要等
+- 从脚本里拉 NextDesktop 会挂：manifest 是 `highestAvailable`，未提权的调用方要等
   consent，而 `-WindowStyle Hidden` 的授权框很容易被错过。已经提权的调用方直接用
   `UseShellExecute=false`（=裸 `CreateProcess`）最稳。
 - **计划任务拉起来的实例是半启动**：`schtasks /Create /RL HIGHEST` + `/Run` 确实不
@@ -766,7 +766,7 @@ Explorer（`not-asked`），图标开着却没答上来才给失败原因（`fai
   轮实测 `drift=0`；真正说了算的是 App 自己为这次点击打的那行日志，不是几何猜测。
 - **探针只问 Explorer"这里有没有图标"，它不知道自家盒子的存在**：第 10 轮两个"空白
   点" `(388,484)`、`(348,404)` 被拒成 `landed on a box`，看着像误判，其实**是 App 对
-  的**——`nexdesk-boxes.json` 里"桌面"盒子占 `118,184 → 923,547`，而 679 个图标的列
+  的**——`nextdesktop-boxes.json` 里"桌面"盒子占 `118,184 → 923,547`，而 679 个图标的列
   正好也在那一片。脚本必须自己读盒子矩形并把它们扣掉（CSS px 在这台 96 dpi 的机器上
   就等于屏幕 px，另外再留 40~60 px 余量）。顺带一条：marker 的**落点**也要扣掉盒子，
   否则"双击自己那个图标"测的其实是"双击盒子"。
@@ -825,7 +825,7 @@ Rust 用 `SetWindowPos` **保持底边不动**改高度（面板锚在点开的�
   21 个"点击 (0,0)"，看上去像"音量键点不开面板"。所有 Win32 调用都要 `[void](...)`。
 - dock 鼠标一离开就滑到屏幕外，记住的 y 下一次点下去打在壁纸上**且不报错**。每次注入点击前
   都要重新唤醒 dock、重新取 rect。
-- dock 的 tip 是 GDI 画的，UIA 只暴露窗口标题 `NexDesk Dock Label`，读不到文案。键的身份
+- dock 的 tip 是 GDI 画的，UIA 只暴露窗口标题 `NextDesktop Dock Label`，读不到文案。键的身份
   只能靠几何（音量键 = dock 右边缘 − 116）+ Rust 日志 `flyout: show {kind} @({ax},{ay})`。
 - 刚链接出来的未签名 exe 往共享 temp 目录写文件会被拒（os error 5），项目目录有 Defender
   白名单 —— 诊断产物写到 `.workbuddy/`。
@@ -956,7 +956,7 @@ inset 高光。**dock 例外**:它是纯软件光栅、没有 backdrop-filter,�
 星期用强调蓝,一个色块的日期看着像占位符。日期宽度没变(原来中间那个空格换成了 4px 间距),
 带电池的机器 `SYS_W` 仍放得下。
 
-这些图标的几何没法靠"读代码"确认,而启动 NexDesk 会隐藏系统任务栏、重挂壁纸,不该拿用户的
+这些图标的几何没法靠"读代码"确认,而启动 NextDesktop 会隐藏系统任务栏、重挂壁纸,不该拿用户的
 桌面当测试画布。所以补了 `tools_tray_preview.py`:按 `paint_tray_area`/`paint_sys_area` 的
 同一套坐标(2x 超采样 + 盒式降采样)离线画一张托盘/时钟预览,调形状时看它就行。
 
@@ -1032,7 +1032,7 @@ start_mouse_x)`,把这个抖动又锁进状态里,配合 12ms 节流,看起来�
 是想当然,量不出来就别赌——直接观察真正会变的几何量(画布盒)比观察"应该发生的事件"可靠。
 
 **残留设置框**:这个不是渲染问题,是单实例逻辑。设置窗早已改成按需创建(开机不建),但二次启动
-分支里,`FindWindowW("NexDesk")` 找不到可见窗口时会 `signal_open_settings()` 让已在跑的实例去
+分支里,`FindWindowW("NextDesktop")` 找不到可见窗口时会 `signal_open_settings()` 让已在跑的实例去
 **创建**设置窗——本意是"让双击别像没反应",实际变成"双击启动就冒出一个我没要的设置框"。更坑的是
 拿新构建覆盖旧实例时:新进程被判成第二实例直接 `return` 退出,还顺手弹了旧实例的设置窗,看着像
 新构建跑起来了,其实新构建根本没启动。改成第二实例只在有可见窗口时把它唤到前台,否则安静退出;
@@ -1041,17 +1041,17 @@ start_mouse_x)`,把这个抖动又锁进状态里,配合 12ms 节流,看起来�
 
 ## 2026-10-12 · 退出后桌面恢复不回:三个叠在一起的坑
 
-现象是退出 NexDesk 后壁纸没换回去。真正的原因不是一个,是三个叠在一起,任修一个都还会坏:
+现象是退出 NextDesktop 后壁纸没换回去。真正的原因不是一个,是三个叠在一起,任修一个都还会坏:
 
 1. **异步 SPI 撞上进程退出**。`set_system_wallpaper` 把 `SystemParametersInfoW` 丢给一个后台
    SPI 线程(容量 4 的 sync_channel,`try_send` 还不看结果)。壁纸切换路径要它异步是为了不卡首帧,
    但还原只在 `RunEvent::Exit` 跑一次,那里 closure 一返回进程就几乎立刻死了——最后一次换壁纸
    根本没发出去就被杀掉。所以还原专用 `set_system_wallpaper_blocking`,同步等 SPI 落定。
-2. **`original_wallpaper` 从来没抓到过**。读真实的 `nexdesk-config.json` 发现这个字段是空的。
+2. **`original_wallpaper` 从来没抓到过**。读真实的 `nextdesktop-config.json` 发现这个字段是空的。
    抓原壁纸发生在 `ensure_default_wallpaper` 里,只在为空时抓一次;要是那一次没抓到(时序、或
    注册表当时就是空),之后永远没有原图可还原。没有原图时,现在回落到 `windows_default_wallpaper()`
    (按 `%SystemRoot%\Web\Wallpaper\…\img0.jpg` 探测),而不是干脆不恢复。
-3. **自我污染**。注册表里当时存的是一张 NexDesk 自家目录的图,于是"抓原壁纸"把自家壁纸当成了
+3. **自我污染**。注册表里当时存的是一张 NextDesktop 自家目录的图,于是"抓原壁纸"把自家壁纸当成了
    原图写进配置,下次还原又换回自家图,桌面永远出不去。`ensure_default_wallpaper` 现在用
    `is_our_wallpaper` 比对目录前缀,自家图一律不记为原图。
 
@@ -1205,8 +1205,8 @@ in-flight Promise 表按扩展名合流，失败也记进 dead 集合；回声�
 
 ## 2026-10-11 · 封面回填在空转，而空转的原因是文件名在骗人
 
-上一条把回填搬进 Rust 之后，真机跑出来的结果是：`nexdesk-thumbs` 一个文件都没多（还是
-129 个，最新 `03:03:15`），`nexdesk-config.json` 的 mtime 却在往前走（`22:23:38.135` →
+上一条把回填搬进 Rust 之后，真机跑出来的结果是：`nextdesktop-thumbs` 一个文件都没多（还是
+129 个，最新 `03:03:15`），`nextdesktop-config.json` 的 mtime 却在往前走（`22:23:38.135` →
 `22:23:52.648`，那会儿就是"现在"）。141 项里 12 项没封面，封面数不涨、配置一直被重写
 = 我的线程在空转。老前端那句 `if (!r.generated) break` 的闸，我搬的时候漏了。
 
@@ -1227,12 +1227,12 @@ GBK 解那份 UTF-8 JSON，所有中文路径变成乱码，`Test-Path` 自然�
   那份 50KB 配置。
 - `crop_imm` 前把高度 clamp 了。一张全景图 resize 到 256x60 之后没有 144 行可裁，
   `crop_imm` 越界就 panic，而 release 是 `panic = "abort"`：那不是这个线程死，是整个
-  NexDesk 陪着死。视频分支早就 clamp 了，图片分支漏了。
+  NextDesktop 陪着死。视频分支早就 clamp 了，图片分支漏了。
 - 失败原因日志按源去重（进程内 `OnceLock<HashSet>`）。回填会反复醒来，一个永不生成的
   源如果不带去重，就是把调试日志往 1MB 上限上喂。
 
 没验证到的部分，说清楚：真机结果在下一条之前先记在这里 —— 新 exe 起来后
-`nexdesk-thumbs` 从 129 涨到 141，正好是那 12 个"扩展名撒谎"的源；日志里一条
+`nextdesktop-thumbs` 从 129 涨到 141，正好是那 12 个"扩展名撒谎"的源；日志里一条
 `thumb:` 失败都没有，也没有"parked"那句，说明 backlog 归零、线程安静挂在唤醒上。
 配置也不再被回填线程重写：现在 30s 一次的写盘来自 `auto-switch` 推进序列，那是它自己
 要持久化的东西。视频封面那条路没动：ffmpeg 不在 PATH 时以前是静默返回 None（现在会说是
@@ -1289,7 +1289,7 @@ GBK 解那份 UTF-8 JSON，所有中文路径变成乱码，`Test-Path` 自然�
 `restore_boxes_layer`：
 
 ```
-[06:42:51.876] startup: NexDesk 0.1.0 (debug) root=…
+[06:42:51.876] startup: NextDesktop 0.1.0 (debug) root=…
 [06:42:52.128] restore: layer_enabled=true boxes=5
 [06:42:53.654] restore: wallpaper window created     ← +1526ms，全是 sleep(1500)
 [06:42:54.841] restore: engine wallpaper shown
@@ -1351,9 +1351,9 @@ WebView2 一起建好，钱花在 setup 之前。要改成按需创建，等于�
   `open_settings_panel()`（托盘菜单「显示」、托盘左键、dock 右键「设置」）先 ensure
   再 unminimize/show/set_focus。确认过 Tauri v2 不会因为"最后一个窗口没了"退出：
   `manager::on_window_close` 只是把 label 从表里摘掉，没有隐藏的后半段。
-- 顺手补掉一个倒退：单实例逻辑靠 `FindWindowW("NexDesk")` 把第二次双击变成"抬起
+- 顺手补掉一个倒退：单实例逻辑靠 `FindWindowW("NextDesktop")` 把第二次双击变成"抬起
   设置窗"。现在开机根本没这个窗口，第二实例就成了"什么都没发生"，而那不叫防重复
-  启动，那叫像崩了。改成命名自动重置事件 `NexDeskOpenSettings`：老实例一个线程挂
+  启动，那叫像崩了。改成命名自动重置事件 `NextDesktopOpenSettings`：老实例一个线程挂
   在 `WaitForSingleObject(INFINITE)` 上（不烧 CPU），第二实例 `OpenEventW + SetEvent`
   把它叫醒去开设置。`CreateEventW/SetEvent/WaitForSingleObject` 的签名跟 `box_watch`
   那份逐字一致 —— 同一个 crate 里同名 FFI 符号只允许一种签名，改了就是 warning。
@@ -1381,7 +1381,7 @@ WebView2 一起建好，钱花在 setup 之前。要改成按需创建，等于�
 按需创建那笔代价是 **224ms**，比预想的小一个数量级（环境已经由壁纸窗初始化过，
 第二次只是建窗 + 加载页面）。224ms 不值得在 `Ready` 里提前付，所以没有预热。
 
-`NexDeskOpenSettings` 的握手在真机上验过：测试时误启了第二个实例，老实例立刻把设置
+`NextDesktopOpenSettings` 的握手在真机上验过：测试时误启了第二个实例，老实例立刻把设置
 窗弹了出来 —— 这既是验证，也是那次打扰你桌面的原因，抱歉。
 
 关闭那半边最后拆成了四段。第一次退出让外面的进程监视器抓到"最后一行日志 → 进程消失"
@@ -1410,7 +1410,7 @@ WebView2 一起建好，钱花在 setup 之前。要改成按需创建，等于�
 的时机 —— 那是碰真桌面的动作，没有症状就对不上药。
 
 验证：`cargo check --all-targets` 0 warning，26 个单测全过，`scripts/check.cmd`
-`All checks passed`。上面两段时间戳来自已暂存并正在运行的 `NexDesk.exe`，本轮四个
+`All checks passed`。上面两段时间戳来自已暂存并正在运行的 `NextDesktop.exe`，本轮四个
 改动（删 sleep、`Ready` 落地、预热换位、去窗口化 + 第二实例握手）都在里面。
 
 ## 2026-10-11 · 天气链路：抓取被挂件的开关挡住了，预览被十分钟后的轮询改掉
@@ -1459,7 +1459,7 @@ dock 的天气列 `weather=false`、`fx.preset=clear`。顺着这条链找到六
 后台轮询不再每十分钟把壁纸层重新 `SetWindowPos` 一次，那是给没人动过的值加一次可见抖动。
 
 验证：`cargo test` **26/26**（新增 `fx::schedule_tests` 三个：白天窗、跨午夜窗、"什么输入都
-不该静音天气层"），`scripts/check.cmd` 全绿 0 警告，`NexDesk.exe --selftest` 重新跑过并打印
+不该静音天气层"），`scripts/check.cmd` 全绿 0 警告，`NextDesktop.exe --selftest` 重新跑过并打印
 上面那行 chain。
 **真机判据**：开天气后十分钟内雨/云跟着真实读数变；预览某个特效，十分钟后**仍是那个特效**；
 设 21:30–06:00 后白天看不到雨、晚上自动出现；重启程序天气层自己回来；30 秒档连续轮播不再出现
@@ -1517,7 +1517,7 @@ accent policy 在那个层上基本被忽略。不往 explorer 注入 DLL 的前
 
 验证：`scripts/check.cmd` 全绿、0 警告；`cargo test` **23/23**（新增
 `taskbar_mode_tests::legacy_modes_map_to_the_icon_safe_ones`，把六条 legacy 映射 + 四条原样 +
-未知名字报错全钉住）；`scripts/build.cmd` 重新编过并暂存 `NexDesk.exe`。
+未知名字报错全钉住）；`scripts/build.cmd` 重新编过并暂存 `NextDesktop.exe`。
 **真机判据**：切"全透明"后任务栏图标的边缘仍然是原来的实心强度、壁纸从条底透出来；切"毛玻璃"
 如果这台机拒绝模糊，面板要显示"已退成全透明"而不是静默；重启后旧配置里的 `alpha:*` 不再把图标
 压暗。后台 200ms 的重应用循环照旧（它仍是已记录的待清理项）。
@@ -1587,7 +1587,7 @@ cl: 命令行 error D8050 : 无法执行“…\c1.dll”: 未能将命令行放�
 所以 `--message-format short` 会把真正的报错吞掉 —— 用 `cargo build -p <crate> -vv` 才能看到；
 中文错误信息还要先 `chcp 65001`，否则全是乱码。
 
-验证：`scripts/build.cmd` 从 `[2/3] rust` 走到 `OK: …\NexDesk.exe`（1m49s，仓库根已重新暂存）。
+验证：`scripts/build.cmd` 从 `[2/3] rust` 走到 `OK: …\NextDesktop.exe`（1m49s，仓库根已重新暂存）。
 
 ## 2026-10-11 · dock 媒体控制：⏮ ⏯ ⏭ 三个键 + 一行"正在播放"
 
@@ -1710,7 +1710,7 @@ immersive 只额外叠加水花/滴落/任务栏水洼；文件头的性能注�
    之所以难被发现，就是因为界面上说不出序列到底有多少张。
 
 两条新单测（共 19 个，全部 `--test-threads=1`，因为 `paths::init` 是进程级 `OnceLock`）：
-`scan_dir_reaches_into_subfolders_and_groups_by_album` 用 `target/nexdesk-scan-test` 下
+`scan_dir_reaches_into_subfolders_and_groups_by_album` 用 `target/nextdesktop-scan-test` 下
 构造的嵌套目录断言深度上限、非图片过滤和相册聚合；
 `sequence_random_jumps_around_without_repeating` 拿 12 项连抽 200 次，断言跳转次数 > 20
 且覆盖 ≥ 8 项。验证：`scripts/check.cmd`（bare，含前端）全绿。
@@ -1864,7 +1864,7 @@ origin；`img-src` 更是完全没有 asset。每张图都被 WebView2 拦成网
 
 同类审计收尾（找的是 panel 那种"两边都对不上"的缺陷）：把 Rust 侧所有 `emit` 的事件名跟前端
 所有 `listen` 的名字逐条对了一遍。`wallpaper://video` 确实有人听（wallpaper-main.tsx:104，只是写成
-多行、上一版 grep 没抓到），`nexdesk://display` 也确实由 display_watch 发出 —— 除 panel 之外没有
+多行、上一版 grep 没抓到），`nextdesktop://display` 也确实由 display_watch 发出 —— 除 panel 之外没有
 第二起"发了没人听"或"听了没人发"。窗口标签同样对了一遍：main / wallpaper / panel / start 都有
 创建方；`fx` 只剩若干 `if let Some(w) = get_webview_window("fx")` 的隐藏操作，属于无害空转，留着。
 
@@ -2100,7 +2100,7 @@ Ctrl+Alt+F —— 全是静默无效，而 `panel-main.tsx` 这几天一直在�
    `{fxInfo} · {kind} · ok`，fps/preset/遮挡物计数直接压在用户桌面上。改成
    **只在 `imgError` 时出现**的错误条（深红底、`role="status"`），保留 `fxInfo` 作为
    副行供排错；fps/preset 这类读数已由 `--selftest` 和
-   `%TEMP%\nexdesk-boxes-debug.log` 提供，不需要占用桌面。
+   `%TEMP%\nextdesktop-boxes-debug.log` 提供，不需要占用桌面。
 3. **`weather.mode` 三处不一致，合起来是一个撒谎的字段**：
    - 配置默认值和前端 `emptyCfg()` 都写 `mode: "auto"`，但坐标是硬编码的北京
      （`config.rs`），而全仓没有任何地方消费 `mode` —— 唯一会写 `"auto"` 的
@@ -2166,7 +2166,7 @@ Ctrl+Alt+F —— 全是静默无效，而 `panel-main.tsx` 这几天一直在�
    （`dir * cmpKey(a, b)`），目录优先无条件保留。
 
 **审计可靠性教训**：两份报告都有编造的标识符（`dock_settings` 命令、
-`theme_overridden`、`keep_awake`、`nexdesk://weather-refresh`、`organize_execute`
+`theme_overridden`、`keep_awake`、`nextdesktop://weather-refresh`、`organize_execute`
 扫用户目录、`theme/` 目录、`legacy-store.ts`、`wallpaper-anim.tsx`），实际都不
 存在；`DockSettings` 的 11 个字段全被消费（原生 dock 右键菜单 +
 `dock-manager.tsx` 的外观卡片，保存后 `native_request_config_reload()` 立即生
@@ -2189,7 +2189,7 @@ lib.rs:1135/1161 与 `zones_restore` 里自用）；`wallpaper-main.tsx:308-326`
    遍历，永不停歇，而 Explorer 拖进来的文件还是要等最多 5 秒才出现。现在 Rust 侧
    一个线程为每个盒子目录（含 tabs 的目录，去重、上限 60 —— `WaitForMultipleObjects`
    只吃 63 个句柄）开一个变更通知，`WaitForMultipleObjects` 等待任一命中就复用已有
-   的 `nexdesk://boxes-refresh` 事件；700ms 去抖（拷 200 张照片只刷一次），2 秒重建
+   的 `nextdesktop://boxes-refresh` 事件；700ms 去抖（拷 200 张照片只刷一次），2 秒重建
    句柄集（这是新增/删除盒子、重命名目录的纳管路径，重建只是 `exists()` + 一次内核
    调用，不是列目录）。只监听直接子项（`subtree=0`）：盒子列的就是这一层，递归进
    Pictures 会被每个子目录刷屏。
@@ -2207,8 +2207,8 @@ lib.rs:1135/1161 与 `zones_restore` 里自用）；`wallpaper-main.tsx:308-326`
    `strip="symbols"`（首次 release 6m25s，产物 14.4MB）。`panic="unwind"` 是刻意
    保留的 —— `lib.rs` 里的 `set_hook` 要靠展开栈把崩溃写进日志，改 `abort` 就只剩
    一个静默退出码。
-6. **README** 补「诊断」（`--selftest`、`%TEMP%\nexdesk-selftest.log` /
-   `nexdesk-boxes-debug.log`）与「系统行为」（多屏+DPI/分辨率变更响应、自动暂停、
+6. **README** 补「诊断」（`--selftest`、`%TEMP%\nextdesktop-selftest.log` /
+   `nextdesktop-boxes-debug.log`）与「系统行为」（多屏+DPI/分辨率变更响应、自动暂停、
    单实例、开机自启 HKCU Run、脏退出自动修复、%APPDATA% 配置）。
 
 ## 2026-10-10 · 警告清零 + `--selftest` 成为多屏/DPI 体检入口
@@ -2261,7 +2261,7 @@ lib.rs:1135/1161 与 `zones_restore` 里自用）；`wallpaper-main.tsx:308-326`
 
 ## 2026-10-03 · 单实例保护 + 运行窗口稳定排序
 
-1. **单实例**:CreateMutexW("NexDeskSingleInstance") —— 第二实例启动时
+1. **单实例**:CreateMutexW("NextDesktopSingleInstance") —— 第二实例启动时
    激活已有主窗口(SW_RESTORE + SetForegroundWindow)并退出。
 2. **运行窗口稳定排序**:run_order_assign(首次出现分配递增序号),
    dock 图标位置不再随 Z 序/焦点变化跳到首位。
@@ -2404,9 +2404,9 @@ acrylic 重应用**的反馈死循环,拖垮系统输入。用户"启动后鼠�
 用户看到 "Tauri App" 窗口(任务视图/Alt+Tab/运行列表):三个来源与修复:
 
 1. **壁纸窗口**(title 默认 'Tauri App',全屏可见):加正式 title
-   "NexDesk Wallpaper" + WS_EX_TOOLWINDOW(从 Alt+Tab/任务视图消失)
+   "NextDesktop Wallpaper" + WS_EX_TOOLWINDOW(从 Alt+Tab/任务视图消失)
 2. **所有窗口正式命名**:ensure_window 按 label 设 title(Dock/Panel/FX…),
-   dock builder 同步 .title("NexDesk Dock")
+   dock builder 同步 .title("NextDesktop Dock")
 3. **运行列表**:窗口标题为默认 "Tauri App"/空 时改显示 exe 文件名
    (ZCode 等第三方 Tauri 应用不再显示无名条目)
 
@@ -2521,7 +2521,7 @@ explorer 对拖入文件夹的 tooltip，系统行为无法去除）。
 —— DWM 合成器把源窗口的**实时画面**零拷贝画进 dock 窗口指定矩形;公开
 API、无需注入。这就是此前所有尝试没碰到的正解。
 
-### 已移植(NexDesk dock)
+### 已移植(NextDesktop dock)
 
 - `dock.rs`:show/hide_window_previews(slots = dock 客户区物理 px)、
   `set_dock_height`(76px 条 ↔ 300px 预览托盘)
@@ -2566,7 +2566,7 @@ Rust/WebView 实现)。
   隐形)必然连图标一起消失,全部撤下。任务栏下拉只留「默认」。
 - **图标保留的真透明**只有注入路线(TranslucentTB 的 ExplorerTAP/
   ITaskbarAppearanceService 已确认是 explorer 进程内服务),UI 引导:
-  安装 TranslucentTB + NexDesk 选「默认」共存,互不冲突。
+  安装 TranslucentTB + NextDesktop 选「默认」共存,互不冲突。
 
 ---
 
@@ -2720,7 +2720,7 @@ Rust/WebView 实现)。
 ### 雨打盒子
 
 盒子是壁纸上的实体面板，雨理应打在它上面：BoxesLayer 把盒子矩形
-（含折叠胶囊）暴露到 `window.__nexdeskBoxRects`，壁纸窗口轮询时以
+（含折叠胶囊）暴露到 `window.__nextdesktopBoxRects`，壁纸窗口轮询时以
 `kind:"box"` 合并进 occluders —— 雨在盒子处挖空、顶沿飞溅、底部滴水。
 渲染器过滤放宽为 `window | box`。
 
@@ -2788,7 +2788,7 @@ EnumWindows 是唯一稳定的顶层窗口枚举 API。
 
 | 层 | 文件 | 职责 |
 |----|------|------|
-| 数据 | `desktop_boxes.rs` | BoxesFile{layerEnabled,boxes} → `%APPDATA%\com.nexdesk.app\nexdesk-boxes.json`,兼容 UTF-8 BOM;旧仓库路径一次性迁移 |
+| 数据 | `desktop_boxes.rs` | BoxesFile{layerEnabled,boxes} → `%APPDATA%\com.nextdesktop.app\nextdesktop-boxes.json`,兼容 UTF-8 BOM;旧仓库路径一次性迁移 |
 | 命中 | `platform/boxes_layer.rs` | 40ms 轮询 GetCursorPos,光标在盒子矩形内↔外切换壁纸窗口 `set_ignore_cursor_events`;前端每 120ms 防抖上报 rects;拖动时 override 强制交互 |
 | Shell | `shell_ops.rs` | ShellExecuteW 打开、SHFileOperationW 回收站删除、explorer /select、重命名/移动(跨卷回退 copy+del)、SHGetKnownFolderPath 真实桌面目录 |
 | UI | `boxes-layer.tsx` | 图标/列表布局、四种排序、↑ 导航、右键菜单、F2/右键重命名、回收站删除、盒间拖拽(同 WebView 内 window 变量传 paths)、胶囊折叠(双击标题栏)、移动/缩放 |
@@ -2814,7 +2814,7 @@ EnumWindows 是唯一稳定的顶层窗口枚举 API。
 - `tsc --noEmit` + `vite build` + `cargo build` 通过
 - 真机截图:渐变壁纸+雨铺满,三个盒子(Documents 图标/Pictures 列表/Downloads)
   标题栏、导航栏、强调色、项数正确;42fps
-- 调试日志 `%TEMP%\nexdesk-boxes-debug.log`(`blog()`)
+- 调试日志 `%TEMP%\nextdesktop-boxes-debug.log`(`blog()`)
 
 ### 已知限制
 
@@ -2847,12 +2847,12 @@ EnumWindows 是唯一稳定的顶层窗口枚举 API。
 | 配置更新 | 只 `emit` + 必要时 `show`，**绝不 SetParent** |
 | 可见性 | 控制面板内嵌 **实时 FX 预览** |
 | 启动 | 自动渐变壁纸 + 大雨演示 |
-| 构建 | `scripts/build-nexdesk.cmd`（`target2`，关 incremental/debug） |
+| 构建 | `scripts/build-nextdesktop.cmd`（`target2`，关 incremental/debug） |
 
 ### 运行
 
 ```powershell
-.\src-tauri\target2\debug\nexdesk.exe
+.\src-tauri\target2\debug\nextdesktop.exe
 ```
 
 **验证顺序：** 面板上方预览是否有雨 → 「显示壁纸窗口」→ 桌面上是否有置底渐变窗口。
@@ -2882,7 +2882,7 @@ EnumWindows 是唯一稳定的顶层窗口枚举 API。
 ```powershell
 npm run build
 $env:CARGO_TARGET_DIR="<repo>\src-tauri\target2"
-cargo build   # 或运行 target2\debug\nexdesk.exe
+cargo build   # 或运行 target2\debug\nextdesktop.exe
 ```
 
 看**桌面壁纸窗口**，不是控制面板。
@@ -2909,7 +2909,7 @@ npm install
 npm run build
 npm run tauri:dev
 # 或直接运行
-.\src-tauri\target\debug\nexdesk.exe
+.\src-tauri\target\debug\nextdesktop.exe
 ```
 
 ### Phase 0 退出标准（待真机验证）
@@ -3005,7 +3005,7 @@ npm run tauri:dev
 问题：程序没有单实例保护。多启动一次（双点图标、开机自启和手动启动撞在一起、旧进程还在
 退出时又启动）就等于又建了一整套窗口——壁纸、dock、start、每个盒子和组件各来一份。
 
-做法：`run()` 一开始就抢一个命名内核互斥量 `Local\com.nexdesk.app.instance`：
+做法：`run()` 一开始就抢一个命名内核互斥量 `Local\com.nextdesktop.app.instance`：
 
 - 抢到 → 继续启动；抢不到 → **在建任何窗口之前直接返回**。
 - 互斥量随进程退出自动释放，崩溃也不会留下"另一个副本在跑"的假标记（锁文件会）。
@@ -3162,7 +3162,7 @@ npm run tauri:dev
   出图后按「虚无缥缈」调：高空薄雾 `58→34`、竖纹幅度 `0.32→0.48`、帘体逐像素加 `fbm` 有机调制
   `a *= 0.42+0.72*nz` 把光带打散成一片一片的光，增益 `268/172→312/196`、帘厚 `0.34/0.26→0.38/0.28`。
   现在没有硬边、没有平板感，光是一团团浮在暗天里。
-- **离屏帧**：`.tmp-shot\d70`–`d82`（frost / thunder / aurora）。`NexDesk.exe` 已按此版重建。
+- **离屏帧**：`.tmp-shot\d70`–`d82`（frost / thunder / aurora）。`NextDesktop.exe` 已按此版重建。
 
 
 ### 沉浸真正生效 / 霜冻毛玻璃 / 雷电极光重画 / 任务栏实测结论（七轮）
@@ -3199,14 +3199,14 @@ npm run tauri:dev
   都是「壁纸直通、图标全无」。结论：该 build 把**底色与图标画在同一张 XAML 合成面**，进程外只能整层连图标一起去掉。
   既然「不要影响任务栏图标」是硬约束，`key`/`hidden` 不再裁剪：恢复整条任务栏、保留图标，并返回说明；
   前端选项与提示同步改成「全透明(保图标 · 本机待系统开放)」，把 48 组实测写进提示，不再假装能做到。
-- **离屏帧**：`.tmp-shot\d95`–`d99`（frost 迭代链 / thunder 分叉迭代）、`e00`（雷雨终帧）。`NexDesk.exe` 已按此版重建。
+- **离屏帧**：`.tmp-shot\d95`–`d99`（frost 迭代链 / thunder 分叉迭代）、`e00`（雷雨终帧）。`NextDesktop.exe` 已按此版重建。
 
 ### 开机启动改计划任务 / 混音器行不再假装空闲（八轮）
-- **开机启动为什么一直失败**：查注册表 `HKCU\...\Run`，`NexDesk` 这个值**根本不存在**；而代码里写的字符串是
-  `format!("\\\"{exe}\\\"")`，在 Rust 里等于 `\"C:\...\NexDesk.exe\"`（字面带反斜杠的引号），就算写进去
+- **开机启动为什么一直失败**：查注册表 `HKCU\...\Run`，`NextDesktop` 这个值**根本不存在**；而代码里写的字符串是
+  `format!("\\\"{exe}\\\"")`，在 Rust 里等于 `\"C:\...\NextDesktop.exe\"`（字面带反斜杠的引号），就算写进去
   Windows 也解析不出可执行路径。更根本的是本程序要求管理员权限，Run 键是由 explorer 以**未提权**身份启动的，
   要么静默失败、要么在登录时就弹 UAC——两者用户都只会说“没启动”。
-  所以改成**登录计划任务**：`schtasks /Create /TN NexDesk /TR "<exe>" /SC ONLOGON /RL HIGHEST /F`，
+  所以改成**登录计划任务**：`schtasks /Create /TN NextDesktop /TR "<exe>" /SC ONLOGON /RL HIGHEST /F`，
   由任务计划服务用高权限令牌拉起，不弹 UAC。关闭时 `/Delete /F`；`autostart_get` 改为 `/Query`。
   另外启动时跑一次 `autostart_refresh`：若任务存在，就用当前 exe 路径重写一次，避免重建/移动 exe 后指向旧路径。
   旧的 Run 值在每次写入前顺手清掉。
@@ -3228,7 +3228,7 @@ npm run tauri:dev
   只有一个才按整个应用屏蔽，避免单窗口程序被写成永远等不到 ⁄ 的窗口项。
 - **设置页**：屏蔽列表按条目渲染，`exe · 整个应用` / `exe · 仅隐藏窗口 <class>`，解除时把整条原样回传。
 - **顺手修复现状**：你现在的 `blocked` 里是 `<ProgramFiles>\DadaMusic\dadamusic.exe`（整应用），已备份为
-  `nexdesk-dock.json.bak-blockfix` 并清空，主图标会回来；新版本里对歌词那个图标再屏蔽一次即只藏歌词。
+  `nextdesktop-dock.json.bak-blockfix` 并清空，主图标会回来；新版本里对歌词那个图标再屏蔽一次即只藏歌词。
 
 ### 霜冻改成“玻璃上的凝结”（十轮）
 - **方向**：用户指出真实窗霜的主体是**玻璃**——阳光透过毛玻璃很好看，且凝结是缓慢形成的，不该是一堆摆上去的白色雪花。
@@ -3261,7 +3261,7 @@ npm run tauri:dev
 
 ## 第十三轮 · 沉浸为什么一片空白（真因不是 z-order）
 
-现场证据：`NexDeskWeather` 窗口存在、可见、2560×1440、未被 cloaked，但渲染线程 `z-raise` 日志里的 hwnd 与系统枚举到的窗口句柄不是同一个；被反复 `SetWindowPos`/`UpdateLayeredWindow` 的那个 hwnd `IsWindow=false`（早已销毁）。也就是说：旧的渲染线程没退出，新的窗口没有人在画。
+现场证据：`NextDesktopWeather` 窗口存在、可见、2560×1440、未被 cloaked，但渲染线程 `z-raise` 日志里的 hwnd 与系统枚举到的窗口句柄不是同一个；被反复 `SetWindowPos`/`UpdateLayeredWindow` 的那个 hwnd `IsWindow=false`（早已销毁）。也就是说：旧的渲染线程没退出，新的窗口没有人在画。
 
 - 真因：`RainOverlay::stop()` 只把共享的 `running` 置 false 后直接 detach 线程，随后 `start_overlay()` 又把同一个 `Arc<AtomicBool>` 置回 true。旧线程还没来得及看到 false 就又被"续命"，于是继续往已 `DestroyWindow` 的句柄上画帧；新窗口本身没有任何循环在刷新，自然全透明。
 - 切模式会走 `fx_set_config → fx_apply → show_surface_windows`，正好触发一次 layer 重启 —— 所以"壁纸层有雨、一按沉浸就什么都没有"。
@@ -3272,17 +3272,17 @@ npm run tauri:dev
 
 ## 第十四轮 · 启动台/设置"点了没反应"：不是窗口逻辑，是整实例没有 WebView 窗口
 
-现象：点 Dock 启动台按钮、右键 Dock 菜单、托盘"显示 NexDesk"，全部无声失败；日志统一是
+现象：点 Dock 启动台按钮、右键 Dock 菜单、托盘"显示 NextDesktop"，全部无声失败；日志统一是
 `start toggle / menu / flyout: w.hwnd() failed, aborting show`。
 
 实测（P/Invoke `EnumWindows` 按 pid 枚举）：坏实例 pid 22164 只有 Dock、DockPreview、DockTip、
-NexDeskWeather、DisplayWatch、Hotkeys、ime、tray_icon_app、`Tao Thread Event Target`，
+NextDesktopWeather、DisplayWatch、Hotkeys、ime、tray_icon_app、`Tao Thread Event Target`，
 **一个 `Tauri Window` 都没有**（连日志里刚打印 "box window: created" 的盒子和时钟窗也不在）。
 `w.hwnd()` 返回 `the underlying handle is not available` 是 tao 在"创建消息还没落地/句柄拿不到"时的文案，
 也就是说这些 WebView 窗口在管理器里存在、在桌面上不存在。
 
-对照：干净重启后的同一份二进制，窗口清单里 `NexDesk`×2、`NexDesk Start`、`NexDesk 盒子 桌面`、
-`NexDesk clock` 全都在，`health: 5 webview windows, all handles ok`。
+对照：干净重启后的同一份二进制，窗口清单里 `NextDesktop`×2、`NextDesktop Start`、`NextDesktop 盒子 桌面`、
+`NextDesktop clock` 全都在，`health: 5 webview windows, all handles ok`。
 所以这不是窗口绘制逻辑的回归，而是**启动竞态**：上一个实例（或它的 WebView2 环境）
 还没退干净，新实例拿到 mutex 后去建 WebView2，整批建窗全部"报成功但不落地"。
 
@@ -3292,7 +3292,7 @@ NexDeskWeather、DisplayWatch、Hotkeys、ime、tray_icon_app、`Tao Thread Even
    6 秒仍被占则打 `guard: another instance still holds the desktop — exiting` 后退出。
 2. 新增启动体检：+6s 遍历 `webview_windows()` 逐个 `hwnd()`，输出
    `health: N webview windows, all handles ok` 或
-   `health: ALARM ... no HWND for [...] — this instance cannot open those windows; restart NexDesk`。
+   `health: ALARM ... no HWND for [...] — this instance cannot open those windows; restart NextDesktop`。
    以后再出现这种"活着但点不开"的实例，日志第一眼就能定性。
 
 顺带（`rain_native.rs`）：沉浸抬 z-order 的 `AttachThreadInput` 在当前前台是全屏独占程序时跳过
@@ -3366,7 +3366,7 @@ NexDeskWeather、DisplayWatch、Hotkeys、ime、tray_icon_app、`Tao Thread Even
   盖住窗口就是盖住窗口，该裁；雨滴是 1–2px 的线，盖不住任何东西。
   这同时干掉了本系列里两个互相矛盾的结论（"什么都没有" / "把窗口盖住了" / "只有亮核"）。
 
-实测（`NexDesk.exe` hash `A36429F8…`，pid 5228）：
+实测（`NextDesktop.exe` hash `A36429F8…`，pid 5228）：
 - 天气层 ex = `0x80800A8`，topmost=True，`z-raise: idx=25`。
 - 两帧间隔 130ms 逐点比对：左栏 75、右栏 429、中部 726（此前全是 0），桌面空隙 151。
 - 截图里雨丝同时落在壁纸、豆包窗口、WeGame 窗口和任务栏上，窗口内容清晰可读。
@@ -3390,7 +3390,7 @@ NexDeskWeather、DisplayWatch、Hotkeys、ime、tray_icon_app、`Tao Thread Even
 插到它下面 —— 这是唯一一个"在壁纸之上、在所有应用之下"的位置。
 并加一次性日志 `z-desk: hwnd=… idx=…`，两边模式都能在日志里看到图层最终落在第几层。
 
-顺带说明：`NexDesk.exe` 需要管理员权限，工具侧（非提权 shell）无法代为启动，
+顺带说明：`NextDesktop.exe` 需要管理员权限，工具侧（非提权 shell）无法代为启动，
 所以这一版是换好二进制 + 留给你双击启动。
 
 ## 第十九轮 · 窗口是"挡雨的东西"，不是"屏幕"
@@ -3631,7 +3631,7 @@ below_top/inside 计数。真机复现按住拖动时，可据此对照是矩形
 
 **诊断改造：**
 - 看门狗与每秒遮挡计数原先走 `eprintln`，脱离终端后 stderr 被丢弃，历史上的 stalled
-  告警是假象。现统一改走 `crate::blog` 落盘到 `nexdesk-boxes-debug.log`。
+  告警是假象。现统一改走 `crate::blog` 落盘到 `nextdesktop-boxes-debug.log`。
 - 新增帧间隔快照：单帧间隔 >250ms 时（400ms 节流）写一条
   `rain stall: gap=… stage=… occ=… parts=… suspended=… rects=[…]`，记录当时遮挡矩形、
   粒子数、挂起状态与所处阶段，用于区分是矩形陈旧、锁卡顿还是误判挂起。
@@ -3657,8 +3657,8 @@ below_top/inside 计数。真机复现按住拖动时，可据此对照是矩形
 - 未改遮挡判定、回种与 z 序；既有修法（顶部水花、歌词/同进程副窗排除、开机图标重试
   与窗口重建、陈旧矩形剔除、去底部积水滴水）全部保留。
 
-**下一步（需真机复现）：** 双击 `NexDesk.exe`，按住一个窗口标题栏拖动并保持不松手，
-复现断流后把 `%TEMP%\nexdesk-boxes-debug.log` 里启动时刻之后的
+**下一步（需真机复现）：** 双击 `NextDesktop.exe`，按住一个窗口标题栏拖动并保持不松手，
+复现断流后把 `%TEMP%\nextdesktop-boxes-debug.log` 里启动时刻之后的
 `[occ-debug]` / `rain stall` 行发回。
 
 产物 hash `20505AAF1963EAB8748FA9BAD5BE34C8D0D8AE11A1BF821874C0C29D9E16A391`。
@@ -3684,7 +3684,7 @@ below_top/inside 计数。真机复现按住拖动时，可据此对照是矩形
   用于区分阻塞在 pump / 锁 / 采样 / 刷新 / 呈现哪一段。
 - 既有修法与排除规则全部保留。
 
-**下一步（需真机复现）：** 双击 `NexDesk.exe`，按住窗口标题栏拖动并保持不松手
+**下一步（需真机复现）：** 双击 `NextDesktop.exe`，按住窗口标题栏拖动并保持不松手
 复现断流/停留；回传日志里启动后的 `[watchdog]`、`rain stall`、`[occ-debug]` 及
 每条 `rect=… pid=… cls=… title=…`。重点看横带的 pid/class/标题，以及 2.6s 卡住时
 看门狗记录的 stage。
@@ -3750,7 +3750,7 @@ rect=(0,0,2560,360)
 
 # 2026-11-20 · 第三十五轮：release 打包 NSIS 安装包 .exe 与 MSI
 
-此前一直跑的是 debug 中间产物（`target/debug/nexdesk.exe`），未走正式安装目录；
+此前一直跑的是 debug 中间产物（`target/debug/nextdesktop.exe`），未走正式安装目录；
 盒子/组件开机恢复等问题部分依赖真实安装路径与注册表项，本轮出正式安装包验证。
 
 **流程：**
@@ -3758,9 +3758,9 @@ rect=(0,0,2560,360)
   fat LTO / codegen-units=1 / strip symbols，profile 见 Cargo.toml）。
 - release 编译约 9 分钟，仅既有告警，无错误。
 - 产物（`src-tauri/target/release/bundle/`，已复制到项目 `dist/`）：
-  - NSIS 安装包：`NexDesk_0.1.0_x64-setup.exe`（4.37 MB）
+  - NSIS 安装包：`NextDesktop_0.1.0_x64-setup.exe`（4.37 MB）
     SHA256 `578CD9B6BFFCE8189B0CDE1467781E9E72C4F48E10A634C1FB5D50F605BD0FA0`
-  - MSI：`NexDesk_0.1.0_x64_en-US.msi`（6.47 MB）
+  - MSI：`NextDesktop_0.1.0_x64_en-US.msi`（6.47 MB）
     SHA256 `CD85C2B0D1E52AD746167D6D19A7CFEF4C2A873F119894D6BC4081D536C570EF`
 - WebView2 安装方式为 downloadBootstrapper（缺运行时由安装器拉取）。
 - 安装包含本轮全部修复：XAML 岛宿主排除、顶部水花两侧内收、云层横向无缝、常开看门狗。
@@ -3788,7 +3788,7 @@ rect=(0,0,2560,360)
 
 **验证：** `cargo check` / `cargo build` dev 通过，仅既有告警；
 staged debug 二进制 SHA256 `6597DF5E3332065A351B153EF7385082AA8093143C269B465FAA2FAA6A62A9F1`
-（项目根 `NexDesk.exe`，与 target/debug 一致）。待真机切换各预设复核。
+（项目根 `NextDesktop.exe`，与 target/debug 一致）。待真机切换各预设复核。
 
 # 2026-11-21 · 第三十七轮：重打 release 安装包（含水花门禁修复）
 
@@ -3796,11 +3796,11 @@ staged debug 二进制 SHA256 `6597DF5E3332065A351B153EF7385082AA8093143C269B465
 108 条既有告警、无 error，candle/light 出 MSI、makensis 出 NSIS，共 2 个 bundle。
 
 **产物（`src-tauri/target/release/bundle/`，已覆盖复制到项目 `dist/`，源包与副本哈希一致）：**
-- NSIS 安装包：`NexDesk_0.1.0_x64-setup.exe`（4.37 MB）
+- NSIS 安装包：`NextDesktop_0.1.0_x64-setup.exe`（4.37 MB）
   SHA256 `7DF17DC7B272883282AE2324E9A66AE2BE5A7CE984564E7A2699D07DE936E28E`
-- MSI：`NexDesk_0.1.0_x64_en-US.msi`（6.47 MB）
+- MSI：`NextDesktop_0.1.0_x64_en-US.msi`（6.47 MB）
   SHA256 `09595400FF3A411047471508E04BC00FA1943501EF2E56D5A9B6449D7D4D97A9`
-- release 裸 exe：`target/release/nexdesk.exe`（17.3 MB，12:19:25）。
+- release 裸 exe：`target/release/nextdesktop.exe`（17.3 MB，12:19:25）。
 
 本包含本轮全部修复：XAML 岛宿主排除、顶部水花两侧内收、云层横向无缝、
 常开看门狗、非降雨预设关闭窗沿水花。
@@ -3844,9 +3844,9 @@ staged debug 二进制 SHA256 `6597DF5E3332065A351B153EF7385082AA8093143C269B465
 哈希一致。首开黑底与水花节奏需真机右键菜单、多窗落雨复核。
 
 **产物（`dist/`，与 `target/release/bundle/` 哈希一致）：**
-- NSIS：`NexDesk_0.1.0_x64-setup.exe`（4.4 MB）
+- NSIS：`NextDesktop_0.1.0_x64-setup.exe`（4.4 MB）
   SHA256 `497BA8F85EA5C49F257495CD80D4C553548922F9CABD77FC4363439683CB10BA`
-- MSI：`NexDesk_0.1.0_x64_en-US.msi`（6.5 MB）
+- MSI：`NextDesktop_0.1.0_x64_en-US.msi`（6.5 MB）
   SHA256 `1DAFE13F3D19554ADF2997E98686033993169206C577EF071D1BF405AC7C762F`
-- release 裸 exe：`target/release/nexdesk.exe`（16.5 MB）
+- release 裸 exe：`target/release/nextdesktop.exe`（16.5 MB）
   SHA256 `1B601D16B6484E998703D8E6D694645F49775AD6C059F32C611822E901B1C3B3`

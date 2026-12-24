@@ -286,9 +286,9 @@ export function parentOf(p: string): string {
 // WebView2 across webviews; a window var is enough inside one webview).
 declare global {
   interface Window {
-    __nexdeskDrag?: { paths: string[] } | null;
-    __nexdeskTabDrag?: { boxId: string; index: number; folder: string; filter: string } | null;
-    __nexdeskBoxRects?: Rect[];
+    __nextdesktopDrag?: { paths: string[] } | null;
+    __nextdesktopTabDrag?: { boxId: string; index: number; folder: string; filter: string } | null;
+    __nextdesktopBoxRects?: Rect[];
   }
 }
 

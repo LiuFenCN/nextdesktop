@@ -199,7 +199,7 @@ fn on_display_change(app: &AppHandle) {
     // Frontend surfaces (FX canvas, boxes) measure from the webview, so they
     // need an explicit nudge to re-read the new size.
     let _ = app.emit(
-        "nexdesk://display",
+        "nextdesktop://display",
         serde_json::json!({
             "summary": summary,
             "x": vx,
@@ -224,7 +224,7 @@ pub fn start(app: &AppHandle) {
     }
     std::thread::spawn(|| unsafe {
         let hinstance = GetModuleHandleW(std::ptr::null());
-        let class_name = wide("NexDeskDisplayWatch");
+        let class_name = wide("NextDesktopDisplayWatch");
         let wc = WndClass {
             style: 0,
             lpfn_wnd_proc: Some(watch_proc),

@@ -1,4 +1,4 @@
-//! NexDesk Dock — a fully self-controlled replacement strip for the Win11
+//! NextDesktop Dock — a fully self-controlled replacement strip for the Win11
 //! taskbar: user-pinned apps, extracted icons, click to launch.
 //!
 //! Transparency is free here: the dock is OUR window, its background is CSS.
@@ -84,7 +84,7 @@ pub struct DockSettings {
     pub show_media: bool,
     /// Slide the strip away while another app owns its band — a fullscreen
     /// game or a maximized window, which reaches the screen bottom because
-    /// NexDesk hides the system bar. The dock stays at the edge and comes back
+    /// NextDesktop hides the system bar. The dock stays at the edge and comes back
     /// when the pointer goes there. Default on: a strip floating over the
     /// user's maximized editor is what this setting exists to fix.
     pub auto_hide: bool,
@@ -124,7 +124,7 @@ impl Default for DockSettings {
 /// A box tile in the launchpad's grid.
 ///
 /// Folder boxes are the desktop's boxes — the same object, read from
-/// `nexdesk-boxes.json`, shown here in a grid instead of at their wallpaper
+/// `nextdesktop-boxes.json`, shown here in a grid instead of at their wallpaper
 /// x/y. Only the launchpad-exclusive kind stays in the dock config: a
 /// hand-built tile (`folder` empty, apps picked one by one) or a nested child
 /// tile, neither of which has a place on the wallpaper.
@@ -178,9 +178,9 @@ pub fn init(app: &tauri::AppHandle) {
     let dir = app
         .path()
         .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("nexdesk"));
+        .unwrap_or_else(|_| crate::paths::root());
     let _ = std::fs::create_dir_all(&dir);
-    let _ = DOCK_PATH.set(dir.join("nexdesk-dock.json"));
+    let _ = DOCK_PATH.set(dir.join("nextdesktop-dock.json"));
     // Repair a store written before the unique-name rule: two boxes titled
     // "App" existed on disk (2026-11-17), and nothing in the grid can tell them
     // apart. Done on this thread, before the bar is drawn.
@@ -271,7 +271,7 @@ fn dock_path() -> PathBuf {
     DOCK_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| PathBuf::from("nexdesk-dock.json"))
+        .unwrap_or_else(|| crate::paths::root().join("nextdesktop-dock.json"))
 }
 
 pub fn load() -> DockConfig {

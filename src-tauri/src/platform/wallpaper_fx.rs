@@ -279,7 +279,7 @@ fn paint_loop(
             }
         }
 
-        let live = dir.join(format!("nexdesk_live_{}.bmp", frame_i % 4));
+        let live = dir.join(format!("nextdesktop_live_{}.bmp", frame_i % 4));
         frame_i = frame_i.wrapping_add(1);
         if save_bmp_bgra(&live, dw, dh, &frame) {
             let _ = tx.try_send(live);

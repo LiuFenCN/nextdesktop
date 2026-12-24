@@ -1,5 +1,5 @@
 {
-  "name": "nexdesk",
+  "name": "nextdesktop",
   "private": true,
   "version": "0.1.0",
   "description": "Windows desktop engine: wallpaper + weather FX, desktop boxes, dock and zones",
@@ -9,12 +9,12 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "npm run -w @nexdesk/app-ui dev",
-    "build": "npm run -w @nexdesk/app-ui build",
+    "dev": "npm run -w @nextdesktop/app-ui dev",
+    "build": "npm run -w @nextdesktop/app-ui build",
     "tauri": "node scripts/tauri-cli.cjs",
     "tauri:dev": "node scripts/tauri-cli.cjs dev",
     "tauri:build": "node scripts/tauri-cli.cjs build",
-    "typecheck": "npm run -w @nexdesk/app-ui typecheck && npm run -w @nexdesk/shared typecheck"
+    "typecheck": "npm run -w @nextdesktop/app-ui typecheck && npm run -w @nextdesktop/shared typecheck"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.5.0",

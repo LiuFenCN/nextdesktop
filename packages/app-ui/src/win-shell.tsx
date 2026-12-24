@@ -108,7 +108,7 @@ function TitleBar({ maxed }: { maxed: boolean }) {
         </button>
       </div>
       <div className="tb-title" data-tauri-drag-region>
-        NexDesk 设置
+        NextDesktop 设置
       </div>
     </div>
   );

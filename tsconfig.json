@@ -13,8 +13,8 @@
     "jsx": "react-jsx",
     "baseUrl": ".",
     "paths": {
-      "@nexdesk/shared": ["packages/shared/src/index.ts"],
-      "@nexdesk/shared/*": ["packages/shared/src/*"]
+      "@nextdesktop/shared": ["packages/shared/src/index.ts"],
+      "@nextdesktop/shared/*": ["packages/shared/src/*"]
     }
   },
   "include": ["packages/*/src/**/*", "src-tauri/**/*"]

@@ -4,7 +4,7 @@
 //! the WebView: N IPC round-trips plus a disk walk per tick, forever, and an
 //! Explorer drop still took up to 5 s to show up. `FindFirstChangeNotificationW`
 //! delivers the same coarse signal from the kernel for free — one object per
-//! folder, wait on them all, emit `nexdesk://boxes-refresh` when one fires, so
+//! folder, wait on them all, emit `nextdesktop://boxes-refresh` when one fires, so
 //! the layer re-reads only at the moment something actually changed.
 
 use std::ffi::c_void;
@@ -119,7 +119,7 @@ fn emit_refresh(last: &mut Instant) {
     *last = Instant::now();
     if let Some(app) = crate::platform::current_app() {
         use tauri::Emitter;
-        let _ = app.emit("nexdesk://boxes-refresh", ());
+        let _ = app.emit("nextdesktop://boxes-refresh", ());
     }
 }
 
@@ -239,7 +239,7 @@ pub fn probe(dir: &std::path::Path) -> String {
     let Some(&h) = handles.first() else {
         return "FindFirstChangeNotificationW failed (bad path?)".to_string();
     };
-    let file = dir.join("nexdesk-watch-probe.txt");
+    let file = dir.join("nextdesktop-watch-probe.txt");
     let wrote = std::fs::write(&file, b"1").is_ok();
     let wait = unsafe { WaitForSingleObject(h, 2000) };
     unsafe { FindCloseChangeNotification(h) };

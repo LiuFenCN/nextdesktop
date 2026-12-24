@@ -1,4 +1,4 @@
-// NexDesk native dock — M2: pinned apps + running windows + hover preview.
+// NextDesktop native dock — M2: pinned apps + running windows + hover preview.
 //
 // Architecture:
 // - Dock strip: pure Win32 ULW window, software-rasterized (BGRA canvas).
@@ -60,8 +60,8 @@ const CS_HREDRAW: u32 = 2;
 const CS_VREDRAW: u32 = 1;
 const PM_REMOVE: u32 = 1;
 
-const CLASS_NAME: &str = "NexDeskDockNative";
-const PREVIEW_CLASS: &str = "NexDeskDockPreview";
+const CLASS_NAME: &str = "NextDesktopDockNative";
+const PREVIEW_CLASS: &str = "NextDesktopDockPreview";
 
 /// Design values at 100% scale — see [`dpix`] for the per-display DPI factor.
 const PAD: i32 = 16;
@@ -829,9 +829,9 @@ pub fn flash_probe() {
     const HWND_MESSAGE: HWND = -3;
     const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
     const SW_SHOWMINNOACTIVE: i32 = 7;
-    let log_path = std::env::temp_dir().join("nexdesk-flash-probe.log");
+    let log_path = std::env::temp_dir().join("nextdesktop-flash-probe.log");
     let hinst = get_module_handle_wptr();
-    let cls = wide("NexDeskFlashProbe");
+    let cls = wide("NextDesktopFlashProbe");
     let wc = WndClassExW {
         cb_size: std::mem::size_of::<WndClassExW>() as u32,
         style: 0,
@@ -1666,7 +1666,7 @@ fn band_in_use(win: &Rect, band: (i32, i32, i32, i32), cap_top: i32, grace: i32)
 /// rect is the same `EnumWindows` storm this thread already pays for the
 /// running list, and a *background* window that happens to reach the bottom of
 /// the screen is not what the user is looking at. Full-screen games and
-/// maximized editors both land here — the latter because NexDesk hides the
+/// maximized editors both land here — the latter because NextDesktop hides the
 /// system bar, so a maximized window's client area runs straight into the
 /// strip.
 fn foreground_owns_band(sh: &SharedDock, rest: (i32, i32, i32, i32)) -> bool {
@@ -4912,7 +4912,7 @@ unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             // (to skip re-placement mid-drag). `std::sync::Mutex` is not
             // reentrant, so that was a guaranteed self-deadlock on every
             // whole-dock drag — the app froze on the release, and Windows
-            // logged `AppHangTransient` for NexDesk.exe (measured 2026-11-19
+            // logged `AppHangTransient` for NextDesktop.exe (measured 2026-11-19
             // 00:24, right after "dock: lbtn up"). It also avoided the
             // lock-order inversion with the paint thread, which takes
             // `SHARED` first and `DOCK_MOVE` second.
@@ -6069,7 +6069,7 @@ fn dock_thread(cancelled: &AtomicBool) {
                 GetLastError()
             ));
         }
-        let title = wide("NexDesk Dock");
+        let title = wide("NextDesktop Dock");
         let hwnd = CreateWindowExW(
             (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_ACCEPTFILES) as u32,
             cls.as_ptr(),
@@ -6769,7 +6769,7 @@ pub fn native_set_enabled(on: bool) -> Result<String, String> {
     let cancelled = Arc::new(AtomicBool::new(false));
     *requested = Arc::downgrade(&cancelled);
     std::thread::Builder::new()
-        .name("nexdesk-dock-native".into())
+        .name("nextdesktop-dock-native".into())
         .spawn(move || dock_thread(&cancelled))
         .map_err(|e| e.to_string())?;
     spawn_snapshot_worker();
@@ -6945,7 +6945,7 @@ fn preview_window_create() {
             h_icon_sm: 0,
         };
         RegisterClassExW(&wc);
-        let title = wide("NexDesk Dock Preview");
+        let title = wide("NextDesktop Dock Preview");
         let frame = CreateWindowExW(
             (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as u32,
             cls.as_ptr(),
@@ -7997,7 +7997,7 @@ fn spawn_snapshot_worker() {
         return;
     }
     std::thread::Builder::new()
-        .name("nexdesk-preview-snaps".into())
+        .name("nextdesktop-preview-snaps".into())
         .spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(2));
             loop {
@@ -8017,7 +8017,7 @@ fn spawn_minimize_watch() {
         return;
     }
     std::thread::Builder::new()
-        .name("nexdesk-preview-minwatch".into())
+        .name("nextdesktop-preview-minwatch".into())
         .spawn(|| {
             extern "system" {
                 fn IsWindow(hwnd: isize) -> i32;
@@ -8345,7 +8345,7 @@ fn dock_preview_hide() {
 
 /// A pinned app that isn't running has no window to thumbnail, so hovering it
 /// shows only its name in a bubble above the dock.
-const TIP_CLASS: &str = "NexDeskDockTip";
+const TIP_CLASS: &str = "NextDesktopDockTip";
 const TIP_H: i32 = 24;
 const TIP_PAD_X: i32 = 10;
 const TIP_DWELL_MS: u64 = 350;
@@ -8368,7 +8368,7 @@ fn tip_ensure() -> isize {
     }
     let h_instance = get_module_handle_wptr();
     let cls = wide(TIP_CLASS);
-    let title = wide("NexDesk Dock Label");
+    let title = wide("NextDesktop Dock Label");
     let wc = WndClassExW {
         cb_size: std::mem::size_of::<WndClassExW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,

@@ -14,8 +14,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Legacy in-repo config from early builds — migrated once on startup.
-const LEGACY_BOXES_PATH: &str = "nexdesk-boxes.json";
+/// Filename inside the app data root.
+const BOXES_FILENAME: &str = "nextdesktop-boxes.json";
 
 static BOXES_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -24,15 +24,9 @@ pub fn init(app: &tauri::AppHandle) {
     let dir = app
         .path()
         .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("nexdesk"));
+        .unwrap_or_else(|_| crate::paths::root());
     let _ = std::fs::create_dir_all(&dir);
-    let target = dir.join("nexdesk-boxes.json");
-    // One-time migration from the legacy repo-local file.
-    if !target.exists() && Path::new(LEGACY_BOXES_PATH).exists() {
-        if let Ok(data) = std::fs::read_to_string(LEGACY_BOXES_PATH) {
-            let _ = std::fs::write(&target, data);
-        }
-    }
+    let target = dir.join(BOXES_FILENAME);
     let _ = BOXES_PATH.set(target);
 }
 
@@ -40,7 +34,7 @@ fn boxes_path() -> PathBuf {
     BOXES_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| PathBuf::from(LEGACY_BOXES_PATH))
+        .unwrap_or_else(|| crate::paths::root().join(BOXES_FILENAME))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -578,7 +572,7 @@ pub fn hide_icons_pref() -> bool {
 }
 
 /// Record the icon preference so the panel's switch agrees with the desktop.
-/// NexDesk hides the icons at every launch, so without this the checkbox would
+/// NextDesktop hides the icons at every launch, so without this the checkbox would
 /// read "off" while the icons are visibly gone.
 pub fn set_hide_icons_pref(v: bool) {
     let mut file = load_boxes();
@@ -770,7 +764,7 @@ pub fn backup_dir() -> PathBuf {
     boxes_path()
         .parent()
         .map(|p| p.join("backups"))
-        .unwrap_or_else(|| std::env::temp_dir().join("nexdesk-backups"))
+        .unwrap_or_else(|| std::env::temp_dir().join("nextdesktop-backups"))
 }
 
 const BACKUP_KEEP: usize = 7;
@@ -783,9 +777,9 @@ pub fn backup_create() -> Result<String, String> {
     let dir = backup_dir().join(format!("b_{stamp}"));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     for name in [
-        "nexdesk-boxes.json",
-        "nexdesk-config.json",
-        "nexdesk-dock.json",
+        "nextdesktop-boxes.json",
+        "nextdesktop-config.json",
+        "nextdesktop-dock.json",
     ] {
         if let Some(parent) = boxes_path().parent() {
             let src = parent.join(name);
@@ -858,9 +852,9 @@ pub fn backup_apply(id: &str) -> Result<(), String> {
         .map(|p| p.to_path_buf())
         .ok_or("配置目录未知")?;
     for name in [
-        "nexdesk-boxes.json",
-        "nexdesk-config.json",
-        "nexdesk-dock.json",
+        "nextdesktop-boxes.json",
+        "nextdesktop-config.json",
+        "nextdesktop-dock.json",
     ] {
         let src = dir.join(name);
         if src.is_file() {

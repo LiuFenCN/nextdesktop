@@ -1,6 +1,6 @@
 # 跨平台壁纸引擎开发计划
 
-> 项目代号：**NexDesk**（工作目录 `nextdesktop`）  
+> 项目代号：**NextDesktop**（工作目录 `nextdesktop`）  
 > 目标平台：Windows / Linux / Android  
 > 技术偏好：Rust + React  
 > 文档版本：v0.1 · 2026-09-18
@@ -161,7 +161,7 @@ my-wallpaper.nwp  (zip)
 设计原则：
 
 - **不依赖 Steam/WE 私有格式**（lwe 也指出 scene 逆向成本过高）。
-- `type: web` 的工程就是普通静态站点 + 可选 `nexdesk.js` Bridge（时间、天气、系统音频、用户属性）。
+- `type: web` 的工程就是普通静态站点 + 可选 `nextdesktop.js` Bridge（时间、天气、系统音频、用户属性）。
 - 后续可做 **可选的 WE 资源导入器**（视频/GIF/网页），场景格式后置。
 
 ### 3.4 天气仿真系统（差异化核心）
@@ -307,7 +307,7 @@ nextdesk/
 |------|------|
 | 本地内容服务器 | 渲染页与媒体同源，消除 CORS |
 | `type: web` 壁纸 | 加载本地 HTML/JS/WebGL |
-| Bridge SDK（`nexdesk.js`） | 时间、用户属性、日志、暂停回调 |
+| Bridge SDK（`nextdesktop.js`） | 时间、用户属性、日志、暂停回调 |
 | 时间挂件 | 可拖动、多时区、三套皮肤 |
 | 壁纸属性面板 | manifest `props` 驱动的滑杆/开关 |
 

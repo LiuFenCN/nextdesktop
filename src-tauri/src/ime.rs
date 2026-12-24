@@ -59,7 +59,7 @@ const LOCALE_SLANGUAGE: u32 = 2;
 
 /// The window the user was in when they clicked the dock key. The flyout takes
 /// focus the moment it opens, so by the time the page asks for the list the
-/// foreground window is *us* — reading the layout then would mark NexDesk's own
+/// foreground window is *us* — reading the layout then would mark NextDesktop's own
 /// input method as current and switch the wrong window. The dock records the
 /// real target before opening the panel.
 static TARGET: AtomicIsize = AtomicIsize::new(0);

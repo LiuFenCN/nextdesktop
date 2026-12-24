@@ -17,7 +17,7 @@ import {
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
-import { scaleOccludersToCss, type OccluderRect } from "@nexdesk/shared";
+import { scaleOccludersToCss, type OccluderRect } from "@nextdesktop/shared";
 
 type Props = {
   /** 经 convertFileSrc 转换后的本地 GLB 地址。 */

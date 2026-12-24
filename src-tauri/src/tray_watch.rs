@@ -505,22 +505,22 @@ $tintHash = ''
 $tintAge = 0
 $primed = $false
 $tick = 0
-# The command file is named after the NexDesk that started this helper, so a
+# The command file is named after the NextDesktop that started this helper, so a
 # helper left behind by an older instance cannot steal the refresh this one asks
 # for - it only ever reads its own, dead, file.
-$cmdFile = Join-Path $env:TEMP 'nexdesk-tray-cmd.txt'
+$cmdFile = Join-Path $env:TEMP 'nextdesktop-tray-cmd.txt'
 # Rust names the file after its own pid and hands it over in the environment;
 # an argument would be chopped at the drive colon by pwsh's -File parser.
 if ($env:NEXDESK_TRAY_CMD) { $cmdFile = $env:NEXDESK_TRAY_CMD }
 
-# A helper whose NexDesk was killed keeps running and keeps polling; several of
+# A helper whose NextDesktop was killed keeps running and keeps polling; several of
 # them on a machine is waste, so reap the ones whose own parent is gone. Helpers
 # with a live parent, including this one's siblings, are left alone, and so is
 # every process this script did not start.
 try {
   foreach ($w in (Get-CimInstance Win32_Process -Filter "Name='powershell.exe' OR Name='pwsh.exe'" -ErrorAction SilentlyContinue)) {
     if ($w.ProcessId -eq $PID) { continue }
-    if ($null -eq $w.CommandLine -or -not $w.CommandLine.Contains('nexdesk-tray-watch')) { continue }
+    if ($null -eq $w.CommandLine -or -not $w.CommandLine.Contains('nextdesktop-tray-watch')) { continue }
     $parent = Get-Process -Id $w.ParentProcessId -ErrorAction SilentlyContinue
     if ($null -eq $parent) { Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue }
   }
@@ -551,7 +551,7 @@ while ($true) {
           try { Start-Process 'ms-settings:taskbar' | Out-Null } catch {}
         }
       } elseif ($verb -eq 'ping') {
-        Say 'hit nexdesk-ping'
+        Say 'hit nextdesktop-ping'
       } elseif ($verb.StartsWith('activate|')) {
         # `activate|<exe>|<name>`. The tray itself is only pressed when the
         # overflow is already up; otherwise the program is started (a running
@@ -688,7 +688,7 @@ pub fn start() {
         refresh();
     });
     std::thread::spawn(|| {
-        let path = crate::paths::work_dir().join("nexdesk-tray-watch.ps1");
+        let path = crate::paths::work_dir().join("nextdesktop-tray-watch.ps1");
         if std::fs::write(&path, SCRIPT).is_err() {
             crate::blog("tray watch: script write failed");
             return;
@@ -920,12 +920,12 @@ fn send_cmd(verb: &str) {
     let _ = std::fs::write(&path, bytes);
 }
 
-/// This NexDesk's own command file. A helper spawned by an earlier instance is
+/// This NextDesktop's own command file. A helper spawned by an earlier instance is
 /// still polling, and one shared path would let it eat the request meant for the
 /// live one — which is exactly how the tray panel ended up reading "正在读取…"
 /// forever after a crash-and-relaunch.
 fn cmd_file() -> std::path::PathBuf {
-    crate::paths::work_dir().join(format!("nexdesk-tray-cmd-{}.txt", std::process::id()))
+    crate::paths::work_dir().join(format!("nextdesktop-tray-cmd-{}.txt", std::process::id()))
 }
 
 /// Ask the helper for the overflow list. It has to open the shell's own flyout

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(windows)]
 type HWND = isize;
 
-/// NexDesk is standing down — decoration loops must idle.
+/// NextDesktop is standing down — decoration loops must idle.
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 /// Why we are suspended: 0 none, 1 fullscreen window, 2 on battery.
 static REASON: AtomicU32 = AtomicU32::new(0);
@@ -164,7 +164,7 @@ fn foreground_fullscreen() -> bool {
     let mut buffer = [0u16; 64];
     let written = unsafe { GetClassNameW(fg, buffer.as_mut_ptr(), 63) };
     let class = String::from_utf16_lossy(&buffer[..written.max(0) as usize]);
-    if class.starts_with("NexDesk") || SHELL_CLASS.contains(&class.as_str()) {
+    if class.starts_with("NextDesktop") || SHELL_CLASS.contains(&class.as_str()) {
         return false;
     }
 

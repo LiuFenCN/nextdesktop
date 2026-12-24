@@ -1,4 +1,4 @@
-// Request highestAvailable execution: NexDesk must be able to control
+// Request highestAvailable execution: NextDesktop must be able to control
 // elevated windows (SetForegroundWindow/PrintWindow are silently rejected
 // by UIPI otherwise — Watt Toolkit etc. run elevated).
 //

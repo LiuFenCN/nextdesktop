@@ -343,7 +343,7 @@ fn is_wallpaper_window(hwnd: HWND) -> bool {
     if root == 0 || !is_own_process(root) {
         return false;
     }
-    title_of(root).starts_with("NexDesk Wallpaper")
+    title_of(root).starts_with("NextDesktop Wallpaper")
 }
 
 fn covers_point(hwnd: HWND, pt: Point) -> bool {
@@ -632,7 +632,7 @@ pub fn spawn_icon_hide_retry() {
     });
 }
 
-/// Companion process that outlives the app: `NexDesk.exe --restore-guard <pid>`.
+/// Companion process that outlives the app: `NextDesktop.exe --restore-guard <pid>`.
 ///
 /// Nothing of ours runs when the process is killed, and that is exactly the
 /// case that left the desktop icon-less ("软件自己死了，怎么不显示我原本的桌面").
@@ -682,7 +682,7 @@ pub fn restore_guard(parent: u32) {
             reg_clear_hideicons();
         } else {
             // A death, not a quit: put the desktop back the way it was before
-            // NexDesk touched it — original wallpaper, icons, stock taskbar.
+            // NextDesktop touched it — original wallpaper, icons, stock taskbar.
             crate::restore_system_state("restore guard");
         }
         crate::blog("restore guard: desktop handed back");
@@ -1373,8 +1373,8 @@ fn primary_screen_size() -> (i32, i32) {
     unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) }
 }
 
-/// `NexDesk.exe --iconprobe [x,y ...]`: ask Explorer which desktop icon covers
-/// each point and write the answer to `%TEMP%\nexdesk-iconprobe.log`. A
+/// `NextDesktop.exe --iconprobe [x,y ...]`: ask Explorer which desktop icon covers
+/// each point and write the answer to `%TEMP%\nextdesktop-iconprobe.log`. A
 /// GUI-subsystem exe has no console to talk to, so the file is the transcript
 /// (the `icon_probe` example is a console build of the same code).
 ///
@@ -1393,7 +1393,7 @@ pub fn icon_probe_cli() {
             .and_then(|e| e.parent().map(|p| p.to_path_buf()))
             .unwrap_or(dir);
     }
-    let path = dir.join("nexdesk-iconprobe.log");
+    let path = dir.join("nextdesktop-iconprobe.log");
     let _ = std::fs::write(&path, "iconprobe start\n");
     {
         // A panic here would otherwise vanish: the release exe has no console,
@@ -1710,7 +1710,7 @@ pub fn install_desktop_dblclick_hook() {
     }
     // Worker consumes pending flags — keeps hook free.
     std::thread::Builder::new()
-        .name("nexdesk-shell-worker".into())
+        .name("nextdesktop-shell-worker".into())
         .spawn(move || shell_worker(rx))
         .ok();
 }
@@ -1879,7 +1879,7 @@ fn shell_worker(rx: Receiver<()>) {
                     fn FindWindowW(cls: *const u16, title: *const u16) -> isize;
                     fn PostMessageW(h: isize, msg: u32, wp: usize, lp: isize) -> i32;
                 }
-                let cls = wide("NexDeskHotkeys");
+                let cls = wide("NextDesktopHotkeys");
                 let hwnd = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
                 if hwnd != 0 {
                     unsafe {
@@ -2033,7 +2033,7 @@ pub fn spawn_hotkey_thread() {
             pt: Point,
         }
         unsafe {
-            let class = wide("NexDeskHotkeys");
+            let class = wide("NextDesktopHotkeys");
             let wc = WndClass {
                 style: 0,
                 lpfn_wnd_proc: Some(hotkey_proc),

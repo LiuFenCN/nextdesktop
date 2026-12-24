@@ -1,4 +1,4 @@
-// NexDesk Launchpad — the dock's start button opens this full app grid:
+// NextDesktop Launchpad — the dock's start button opens this full app grid:
 // search, add, pages, drag-to-reorder, plus the box/mapping entries that used
 // to live on the old start page. Rendered in the prewarmed transparent window
 // (`start`) with its own liquid-glass panel.
@@ -9,7 +9,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open } from "@tauri-apps/plugin-dialog";
-import { toneOfLuma } from "@nexdesk/shared";
+import { toneOfLuma } from "@nextdesktop/shared";
 import { createRoot } from "react-dom/client";
 import "./glass.css";
 import { bootTheme } from "./theme-boot";
@@ -329,7 +329,7 @@ function glassRadius(): number {
 
 // Remember the last folder tab the user picked per box, so reopening the
 // launchpad lands on it instead of the creation-time default (always "Game").
-const activeTabKey = (boxId: string) => `nexdesk.launchpad.activeTab.${boxId}`;
+const activeTabKey = (boxId: string) => `nextdesktop.launchpad.activeTab.${boxId}`;
 
 function rememberTab(boxId: string | undefined, folder: string) {
   if (!boxId || !folder) return;
@@ -608,7 +608,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
 
   // The dock's start button asks for a fresh view every time it shows us.
   useEffect(() => {
-    const un = getCurrentWebviewWindow().listen("nexdesk://start-refresh", () => {
+    const un = getCurrentWebviewWindow().listen("nextdesktop://start-refresh", () => {
       playEnter();
       setQuery("");
       setPage(0);
@@ -771,7 +771,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
 
   // Clicking empty glass inside the panel deliberately does NOT close the
   // launchpad — the user's semantics are "close = click OUTSIDE it", and the
-  // desktop outside is NexDesk's own non-activating wallpaper window, so the
+  // desktop outside is NextDesktop's own non-activating wallpaper window, so the
   // Rust focus guard watches for button-downs outside the window rect
   // (foreground alone never changes there).
   const openItem = useCallback((it: LauncherItem) => {
@@ -914,13 +914,13 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
   useEffect(() => {
     if (boxes.length === 0) {
       if (openBox) setOpenBox(null);
-      window.localStorage.removeItem("nexdesk.launchpad.activeBox");
+      window.localStorage.removeItem("nextdesktop.launchpad.activeBox");
       return;
     }
     if (openBox && boxes.some((b) => b.id === openBox.id)) return;
     let remembered = "";
     try {
-      remembered = window.localStorage.getItem("nexdesk.launchpad.activeBox") || "";
+      remembered = window.localStorage.getItem("nextdesktop.launchpad.activeBox") || "";
     } catch {
       remembered = "";
     }
@@ -934,7 +934,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
   useEffect(() => {
     if (!openBox) return;
     try {
-      window.localStorage.setItem("nexdesk.launchpad.activeBox", openBox.id);
+      window.localStorage.setItem("nextdesktop.launchpad.activeBox", openBox.id);
     } catch {
       // localStorage can be disabled; the first box is still a sane fallback.
     }

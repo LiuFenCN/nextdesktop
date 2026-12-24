@@ -1,5 +1,5 @@
 /* ------------------------------------------------------------------ */
-/* Window-agnostic base layer. Every NexDesk WebView window imports    */
+/* Window-agnostic base layer. Every NextDesktop WebView window imports    */
 /* this: main, wallpaper (boxes + FX), panel and start.                 */
 /*                                                                      */
 /* It deliberately sets NO background — the wallpaper/panel/start windows */

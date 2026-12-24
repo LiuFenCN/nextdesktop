@@ -201,7 +201,7 @@ pub fn cleanup_temp_wallpapers() {
         if let Ok(rd) = std::fs::read_dir(&t) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("nexdesk_") {
+                if name.starts_with("nextdesktop_") {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -371,9 +371,9 @@ pub fn ensure_window(
         return Ok(());
     }
     let title = match label {
-        "wallpaper" => "NexDesk Wallpaper",
-        "start" => "NexDesk Start",
-        _ => "NexDesk",
+        "wallpaper" => "NextDesktop Wallpaper",
+        "start" => "NextDesktop Start",
+        _ => "NextDesktop",
     };
     // Launchpad corner strategy: the window is per-pixel transparent and CSS
     // owns the rounded glass. The old recipe — an
@@ -682,7 +682,7 @@ fn find_own_start_hwnd() -> isize {
         }
         let mut buf = [0u16; 64];
         let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) as usize;
-        let want: Vec<u16> = "NexDesk Start".encode_utf16().collect();
+        let want: Vec<u16> = "NextDesktop Start".encode_utf16().collect();
         if n == want.len() && buf[..n] == want[..] {
             d.found = h;
             return 0;
@@ -719,7 +719,7 @@ fn start_focus_guard() {
     }
     /// The foreground window is one of *ours* (dock, a desktop box layer, the
     /// settings panel, a preview). Switching boxes or clicking a dock tile
-    /// hands the foreground to another NexDesk window; that is still "inside
+    /// hands the foreground to another NextDesktop window; that is still "inside
     /// the app" and must not count as focus lost, or the launchpad vanishes
     /// the moment the user reaches for something in it.
     let own_window = |h: isize| -> bool {
@@ -730,7 +730,7 @@ fn start_focus_guard() {
         unsafe { GetWindowThreadProcessId(h, &mut pid) };
         pid != 0 && pid == unsafe { GetCurrentProcessId() }
     };
-    // The desktop under the launchpad is NexDesk's OWN non-activating
+    // The desktop under the launchpad is NextDesktop's OWN non-activating
     // wallpaper/boxes windows — clicking it never changes the foreground, so
     // focus-loss alone cannot detect a click-away. Poll the mouse instead:
     // button down with the cursor outside our rect is a click-away even when
@@ -776,7 +776,7 @@ fn start_focus_guard() {
         return;
     }
     let _ = std::thread::Builder::new()
-        .name("nexdesk-start-guard".into())
+        .name("nextdesktop-start-guard".into())
         .spawn(move || {
             loop {
                 // The pid-scoped scan walks top-level windows, so only do it
@@ -867,7 +867,7 @@ fn start_focus_guard() {
 
 pub fn toggle_start_menu() {
     // Window/webview creation must happen on the main thread; doing it on
-    // the dock thread deadlocked the whole app (NexDesk 未响应).
+    // the dock thread deadlocked the whole app (NextDesktop 未响应).
     if let Some(app) = current_app() {
         let app2 = app.clone();
         let _ = app.run_on_main_thread(move || toggle_start_menu_on_main(&app2));
@@ -938,7 +938,7 @@ pub fn capture_launchpad_corners(app: &tauri::AppHandle, fresh_behind: bool) -> 
         // which means no tiles.
         let start_hwnd = find_own_start_hwnd();
         if start_hwnd == 0 {
-            crate::blog("corners: no own NexDesk Start window");
+            crate::blog("corners: no own NextDesktop Start window");
             return None;
         }
         let scale = app
@@ -960,7 +960,7 @@ pub fn capture_launchpad_corners(app: &tauri::AppHandle, fresh_behind: bool) -> 
         // `NEXDESK_DUMP_CORNERS=1` writes each captured tile next to the log so
         // a harness can see *what* was grabbed when a corner comes out wrong.
         if std::env::var("NEXDESK_DUMP_CORNERS").is_ok() {
-            let dir = std::env::temp_dir().join("nexdesk-corners");
+            let dir = std::env::temp_dir().join("nextdesktop-corners");
             let _ = std::fs::create_dir_all(&dir);
             for t in &tiles {
                 if let Some(img) =
@@ -1007,7 +1007,7 @@ pub fn capture_launchpad_corners(app: &tauri::AppHandle, fresh_behind: bool) -> 
                         jpg.len() / 1024
                     ));
                     if std::env::var("NEXDESK_DUMP_CORNERS").is_ok() {
-                        let dir = std::env::temp_dir().join("nexdesk-corners");
+                        let dir = std::env::temp_dir().join("nextdesktop-corners");
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::fs::write(dir.join("behind.jpg"), &jpg);
                     }
@@ -1158,7 +1158,7 @@ fn toggle_start_menu_on_main(app: &tauri::AppHandle) {
         // invalidate the whole surface before the first interaction.
         windows::repair_transparent_surface(&w);
     }
-    let _ = app.emit_to("start", "nexdesk://start-refresh", ());
+    let _ = app.emit_to("start", "nextdesktop://start-refresh", ());
 }
 
 /// Center a popup horizontally over the dock, bottom edge 8px above the
@@ -1185,7 +1185,7 @@ fn position_above_dock_raw(start_hwnd: isize) {
             flags: u32,
         ) -> i32;
     }
-    let cls: Vec<u16> = "NexDeskDockNative"
+    let cls: Vec<u16> = "NextDesktopDockNative"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -1514,7 +1514,7 @@ fn open_flyout_on_main(app: &AppHandle, kind: &str, ax: i32, ay: i32) {
         // measured here as style `0x04cf0000` (WS_CAPTION|WS_THICKFRAME|…) set
         // while still hidden, the window going visible WITH that caption at
         // +31ms, and `repair_transparent_surface` only stripping it at +61ms.
-        // Two composited frames of a live "NexDesk" title bar is exactly what the
+        // Two composited frames of a live "NextDesktop" title bar is exactly what the
         // user kept seeing. Strip on both sides of the show so DWM never gets a
         // frame where the style still carries the caption.
         windows::keep_frameless(h);
@@ -1929,7 +1929,7 @@ fn fit_flyout_on_main(height_css: f64, kind: Option<String>) {
                 // …and the same size change is when Windows re-runs the
                 // non-client calculation, which DWM answers with the caption it
                 // still has cached. Re-assert on every step, not just at the
-                // end: one step is enough to flash a "NexDesk" strip.
+                // end: one step is enough to flash a "NextDesktop" strip.
                 windows::keep_frameless(h);
                 // The backdrop is a fixed bitmap and is positioned relative to
                 // the client origin — which is the edge that just moved. Re-emit
@@ -1953,7 +1953,7 @@ fn fit_flyout_on_main(height_css: f64, kind: Option<String>) {
             }
             // Windows re-runs the non-client calculation on every size change,
             // and DWM answers it with the caption it still has cached — the
-            // "NexDesk" strip that used to flash along the top edge exactly at
+            // "NextDesktop" strip that used to flash along the top edge exactly at
             // the moment the panel shrank.
             windows::keep_frameless(h);
             if let Ok(r) = unsafe {
@@ -2276,7 +2276,7 @@ fn spawn_flyout_guard() {
         !crate::dock_native::tray_key_at_screen(p.x, p.y)
     }
     let _ = std::thread::Builder::new()
-        .name("nexdesk-flyout-guard".into())
+        .name("nextdesktop-flyout-guard".into())
         .spawn(move || {
             loop {
                 // Read the flag while holding the lock `mark_flyout_shown` takes
@@ -2339,7 +2339,7 @@ fn spawn_flyout_guard() {
 fn spawn_flyout_guard() {}
 
 /// The ~1.4 s WebView2 build is unavoidable; what is avoidable is paying it
-/// *inside a tray-menu click*, which is why the first "显示 NexDesk" froze the
+/// *inside a tray-menu click*, which is why the first "显示 NextDesktop" froze the
 /// whole UI. The main thread is idle a few seconds after `Ready` — warm the
 /// window there instead, hidden (the builder is `visible(false)`), so the
 /// first real open is just a show.
@@ -2389,7 +2389,7 @@ pub fn ensure_settings(app: &AppHandle) -> Result<(), String> {
         "main",
         tauri::WebviewUrl::App("index.html".into()),
     )
-    .title("NexDesk 设置")
+    .title("NextDesktop 设置")
     .inner_size(980.0, 720.0)
     .min_inner_size(720.0, 520.0)
     .resizable(true)
@@ -2405,7 +2405,7 @@ pub fn ensure_settings(app: &AppHandle) -> Result<(), String> {
     // it calls `ITaskbarList::DeleteTab`, which removes the window from BOTH
     // lists — the "设置界面在任务栏没图标、Alt+Tab 也找不到" report. The
     // process now carries its own AppUserModelID, so the button groups under
-    // NexDesk with the app icon instead of showing a stray "Tauri App".
+    // NextDesktop with the app icon instead of showing a stray "Tauri App".
     // The page paints a dark shell; without this the WebView's default white
     // surface is visible for the first frame (reported as a white flash when
     // settings is opened).

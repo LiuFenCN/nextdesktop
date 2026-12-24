@@ -20,7 +20,7 @@ fn label_for(id: &str) -> String {
     format!("widget-{id}")
 }
 
-/// Bring every per-widget window in line with `nexdesk-widgets.json`.
+/// Bring every per-widget window in line with `nextdesktop-widgets.json`.
 ///
 /// Idempotent: existing windows are repositioned/resized, missing ones created,
 /// and windows whose widget was deleted or hidden are destroyed. Safe to call on
@@ -80,7 +80,7 @@ fn create(app: &AppHandle, widget: &WidgetDto) {
         label.clone(),
         tauri::WebviewUrl::App(url.into()),
     )
-    .title(format!("NexDesk {}", widget.kind))
+    .title(format!("NextDesktop {}", widget.kind))
     .inner_size(widget.w.max(80.0), widget.h.max(60.0))
     .decorations(false)
     // Transparent + zero background: the page paints only the glass panel, the

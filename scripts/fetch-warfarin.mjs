@@ -1,7 +1,7 @@
 // Warfarin Studio model fetcher — local program-wallpaper asset mirror.
 //
 // Pulls selected GLB models (plus shared buffers/textures and optional clip
-// animation bins) from the fan viewer into a local folder that NexDesk's
+// animation bins) from the fan viewer into a local folder that NextDesktop's
 // Three.js wallpaper can render offline.
 //
 // Layout mirrored from the site:
@@ -20,7 +20,7 @@
 //
 // Legal note: these are extracted game assets hosted by a non-official fan
 // site. Keep the mirror local for personal use; do NOT bundle fetched models
-// into the NexDesk installer or redistribute them.
+// into the NextDesktop installer or redistribute them.
 
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -33,7 +33,7 @@ const ASSET_BASE =
 const CATALOG_URL = `${ASSET_BASE}/data/catalog-v8.json`;
 const HEADERS = {
   "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NexDesk/0.1 (local mirror)",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) NextDesktop/0.1 (local mirror)",
   Referer: "https://studio.warfarin.wiki/",
   Origin: "https://studio.warfarin.wiki",
 };

@@ -4,7 +4,7 @@ import {
   isSpecialFx,
   type FxPreset,
   type WeatherSnapshot,
-} from "@nexdesk/shared";
+} from "@nextdesktop/shared";
 import type { AppConfig } from "./types";
 
 export type CityHit = {

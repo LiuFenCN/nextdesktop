@@ -13,15 +13,15 @@ call :try_root "D:\Program Files"
 call :try_root "E:\Program Files"
 
 if defined VCVARS goto :load
-echo [nexdesk] ERROR: vcvars64.bat not found.
-echo [nexdesk]        Install Visual Studio Build Tools with the "Desktop C++"
-echo [nexdesk]        workload, or run this from a Developer Command Prompt.
+echo [nextdesktop] ERROR: vcvars64.bat not found.
+echo [nextdesktop]        Install Visual Studio Build Tools with the "Desktop C++"
+echo [nextdesktop]        workload, or run this from a Developer Command Prompt.
 exit /b 1
 
 :load
 call "%VCVARS%" >nul 2>&1
 if errorlevel 1 (
-  echo [nexdesk] ERROR: loading "%VCVARS%" failed.
+  echo [nextdesktop] ERROR: loading "%VCVARS%" failed.
   exit /b 1
 )
 exit /b 0

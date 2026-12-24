@@ -24,16 +24,16 @@ pub fn init(app: &tauri::AppHandle) {
     let dir = app
         .path()
         .app_config_dir()
-        .unwrap_or_else(|_| std::env::temp_dir().join("nexdesk"));
+        .unwrap_or_else(|_| crate::paths::root());
     let _ = std::fs::create_dir_all(&dir);
-    let _ = WIDGETS_PATH.set(dir.join("nexdesk-widgets.json"));
+    let _ = WIDGETS_PATH.set(dir.join("nextdesktop-widgets.json"));
 }
 
 fn widgets_path() -> PathBuf {
     WIDGETS_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| PathBuf::from("nexdesk-widgets.json"))
+        .unwrap_or_else(|| crate::paths::root().join("nextdesktop-widgets.json"))
 }
 
 /// Widget-layer theme. Mirrors `BoxThemeSettings` so the panel can offer the

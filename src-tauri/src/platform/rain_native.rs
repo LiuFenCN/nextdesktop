@@ -443,7 +443,7 @@ impl RainOverlay {
         let (tx, rx) = std::sync::mpsc::channel::<Result<(HWND, String), String>>();
         self.handle = Some(std::thread::spawn(move || {
             let class = wide("STATIC");
-            let title = wide("NexDeskWeather");
+            let title = wide("NextDesktopWeather");
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -959,7 +959,7 @@ fn rain_loop(
     // 1.5 s *forever*, which is both log growth and disk churn on an idle
     // desktop. Set `NEXDESK_OCC_DEBUG=1` when chasing a drop/occluder problem.
     // The weather layer's own drop summary rides the dock's switch
-    // (`%TEMP%\nexdesk-perf.on`), so idle accounting can be turned on at
+    // (`%TEMP%\nextdesktop-perf.on`), so idle accounting can be turned on at
     // runtime instead of with an environment variable that self-elevation
     // would lose.
     let occ_debug = std::env::var("NEXDESK_OCC_DEBUG").is_ok() || crate::perf_flag();
@@ -3327,7 +3327,7 @@ mod aurora_tests {
     use super::{aurora_profile, blur_rgb};
 
     /// Frame-cost benchmark for the two loops that dominate the layer.
-    /// `cargo test --release -p nexdesk --lib bench_frame_loops -- --ignored --nocapture`
+    /// `cargo test --release -p nextdesktop --lib bench_frame_loops -- --ignored --nocapture`
     ///
     /// The old forms are reproduced side by side so the numbers are a real
     /// before/after on this machine, not a guess: the per-pixel `x*sw/dw` +

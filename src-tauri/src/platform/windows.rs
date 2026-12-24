@@ -720,7 +720,7 @@ pub fn apply_round_region(hwnd: isize, radius_css: f64) {
 /// `strip_window_frame` runs once at creation and again on every show, but a
 /// `SetWindowPos` that changes the *size* makes Windows re-run the non-client
 /// calculation, and DWM answers that with the caption it still has cached —
-/// measured as a "NexDesk" title strip plus a close button flashing along the
+/// measured as a "NextDesktop" title strip plus a close button flashing along the
 /// top edge of the flyout every time the panel shrank to its content height.
 /// Cheap enough to redo on each animation step: three style bits and one
 /// attribute.
@@ -1325,7 +1325,7 @@ fn taskbar_delete_tab(hwnd: HWND) {
 /// it with `ITaskbarList::DeleteTab`, which is a no-op for a window that has not
 /// been shown yet. The launchpad is deliberately prewarmed with
 /// `visible(false)`, so its button appeared the first time the menu opened —
-/// that is the stray "NexDesk" entry in the taskbar. `WS_EX_TOOLWINDOW` is the
+/// that is the stray "NextDesktop" entry in the taskbar. `WS_EX_TOOLWINDOW` is the
 /// persistent form: the shell never creates the button at all, and clearing
 /// `WS_EX_APPWINDOW` stops a window that owns the foreground from being
 /// promoted into the bar.
@@ -1333,7 +1333,7 @@ fn taskbar_delete_tab(hwnd: HWND) {
 ///
 /// Tao re-adds `WS_CAPTION | WS_THICKFRAME` when a window is made resizable,
 /// and DWM then paints a *live* title bar over the top ~32px of the client
-/// area — the launchpad showed "NexDesk Start" + a close button floating on
+/// area — the launchpad showed "NextDesktop Start" + a close button floating on
 /// its glass (worst at the moment of closing, when `SWP_FRAMECHANGED` makes
 /// DWM redraw the non-client area). The client rect already equals the window
 /// rect, so removing the styles costs nothing but that overlay.
@@ -1913,7 +1913,7 @@ fn taskbar_tray() -> Option<HWND> {
 fn start_taskbar_thread() {
     TASKBAR_THREAD.call_once(|| {
         std::thread::Builder::new()
-            .name("nexdesk-taskbar".into())
+            .name("nextdesktop-taskbar".into())
             .spawn(taskbar_reapply_loop)
             .ok();
     });
@@ -2596,7 +2596,7 @@ pub fn weather_layer_start(
     let mut rain = state.rain.lock().unwrap();
     rain.set_params(params);
     // Native layered window: transparent + click-through, stretched to screen
-    let msg = rain.start_overlay((vx, vy, vw, vh), (rw, rh), "NexDesk Weather")?;
+    let msg = rain.start_overlay((vx, vy, vw, vh), (rw, rh), "NextDesktop Weather")?;
     // The rain layer is topmost and created after the taskbar — re-assert.
     raise_taskbar();
 
@@ -2662,7 +2662,7 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
                 // "the rain stopped" the moment a window was dragged.
                 | "XamlExplorerHostIslandWindow"
                 | "CEF-OSC-WIDGET"
-        ) || cls.starts_with("NexDesk")
+        ) || cls.starts_with("NextDesktop")
     }
 
     fn read_rect(hwnd: HWND) -> Option<Rc> {
@@ -3066,7 +3066,7 @@ fn cleanup_temp_wallpapers_quick() {
         };
         for e in rd.flatten().take(64) {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with("nexdesk_wallpaper") || name.starts_with("nexdesk_live_") {
+            if name.starts_with("nextdesktop_wallpaper") || name.starts_with("nextdesktop_live_") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -3159,17 +3159,17 @@ pub fn set_system_wallpaper(path: &str) -> Result<String, String> {
 /// detached SPI worker: on `RunEvent::Exit` the closure returns and the process
 /// dies almost immediately, so a fire-and-forget `try_send` either never gets
 /// drained or is dropped on a full queue — which is exactly why the wallpaper
-/// was left as NexDesk's image after a clean quit. Restore runs once, at the
+/// was left as NextDesktop's image after a clean quit. Restore runs once, at the
 /// very end, so it blocks the caller until the OS has actually taken it.
 pub fn set_system_wallpaper_blocking(path: &str) -> Result<String, String> {
     spi_set_blocking(path)
 }
 
-/// The stock Windows wallpaper, used as the restore target when NexDesk never
+/// The stock Windows wallpaper, used as the restore target when NextDesktop never
 /// captured a real original (the registry was already one of our own images by
 /// the time we first looked). Returns the first candidate that exists so exit
 /// still puts the desktop back to a clean OS state instead of leaving a random
-/// NexDesk picture up.
+/// NextDesktop picture up.
 pub fn windows_default_wallpaper() -> Option<String> {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     [

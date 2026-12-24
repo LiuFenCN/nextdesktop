@@ -1,4 +1,4 @@
-/** WMO weather interpretation codes → NexDesk FX presets */
+/** WMO weather interpretation codes → NextDesktop FX presets */
 export type FxPreset =
   | "clear"
   | "cloudy"
@@ -216,7 +216,7 @@ export type SpikeStatus = {
   fxHwnd: string | null;
 };
 
-export const APP_NAME = "NexDesk";
+export const APP_NAME = "NextDesktop";
 
 /**
  * Day/night threshold on the 0..255 mean-luma scale that `theme_luma` answers

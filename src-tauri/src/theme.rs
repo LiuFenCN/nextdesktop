@@ -268,7 +268,7 @@ pub enum Radius {
     Round,
 }
 
-/// The whole appearance choice, persisted in `nexdesk-config.json`.
+/// The whole appearance choice, persisted in `nextdesktop-config.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prefs {
@@ -594,7 +594,7 @@ impl Default for ThemeRadius {
 }
 
 /// One theme document. Serialised camelCase so a user sees the same spelling in
-/// the JSON as in `nexdesk-config.json` (`accentSoft`, `coolB`, …).
+/// the JSON as in `nextdesktop-config.json` (`accentSoft`, `coolB`, …).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ThemeDoc {
@@ -741,7 +741,7 @@ impl ThemeDoc {
 
 fn note(msg: &str) {
     use std::io::Write as _;
-    let path = crate::paths::work_dir().join("nexdesk-boxes-debug.log");
+    let path = crate::paths::work_dir().join("nextdesktop-boxes-debug.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
         let _ = writeln!(f, "[{}] {msg}", chrono::Local::now().format("%H:%M:%S%.3f"));
     }

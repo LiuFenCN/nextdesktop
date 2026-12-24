@@ -214,7 +214,7 @@ mod win {
         let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         let _ = NOTIFY.set(tx);
         std::thread::Builder::new()
-            .name("nexdesk-boxes-hit".into())
+            .name("nextdesktop-boxes-hit".into())
             .spawn(move || eval_loop(rx))
             .ok();
     }

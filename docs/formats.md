@@ -1,4 +1,4 @@
-# NexDesk 媒体格式选型（封面 / 壁纸）
+# NextDesktop 媒体格式选型（封面 / 壁纸）
 
 ## 列表封面（缩略图）
 
@@ -10,7 +10,7 @@
 | 比例 | **16:9 居中裁切** | 与桌面壁纸一致 |
 | 备选 | WebP q≈75 | 体积再小 20–40%，但 Windows/WebView 组合偶发异常，列表仍用 JPEG 更稳 |
 
-**缓存**：`nexdesk-thumbs/<hash>.jpg`，源文件更新后自动重建。
+**缓存**：`nextdesktop-thumbs/<hash>.jpg`，源文件更新后自动重建。
 
 ## 壁纸图库（源文件）
 

@@ -209,7 +209,7 @@ pub fn spawn_double_alt() {
         return;
     }
     let _ = std::thread::Builder::new()
-        .name("nexdesk-hotkey".into())
+        .name("nextdesktop-hotkey".into())
         .spawn(|| unsafe {
             let hmod = GetModuleHandleW(std::ptr::null());
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, hook_proc, hmod, 0);

@@ -193,7 +193,7 @@ const POLICY_STORE: &str =
 /// Processes that own audio on behalf of something else - console and WebView
 /// hosts, scripting engines, the shell - rather than being an app the user
 /// manages. Windows remembers them in the policy store, but an idle "conhost"
-/// or "msedgewebview2" row (the latter is NexDesk's own renderer) is noise.
+/// or "msedgewebview2" row (the latter is NextDesktop's own renderer) is noise.
 const AUDIO_HOSTS: &[&str] = &[
     "conhost.exe",
     "msedgewebview2.exe",
@@ -990,7 +990,7 @@ fn exe_base(path: &str) -> String {
 static APP_VOL: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (u8, bool)>>,
 > = std::sync::LazyLock::new(|| {
-    let path = crate::paths::root().join("nexdesk-mixer-apps.json");
+    let path = crate::paths::root().join("nextdesktop-mixer-apps.json");
     let map = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -1002,7 +1002,7 @@ fn save_app_vol(map: &std::collections::HashMap<String, (u8, bool)>) {
     let root = crate::paths::root();
     let _ = std::fs::create_dir_all(&root);
     if let Ok(s) = serde_json::to_string(map) {
-        let _ = std::fs::write(root.join("nexdesk-mixer-apps.json"), s);
+        let _ = std::fs::write(root.join("nextdesktop-mixer-apps.json"), s);
     }
 }
 

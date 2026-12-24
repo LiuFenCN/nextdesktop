@@ -128,7 +128,7 @@ export function WidgetsLayer({ enabled, light }: { enabled: boolean; light?: boo
     const unState = listen<{ layerEnabled?: boolean }>("widgets://state", (e) => {
       if (e.payload?.layerEnabled === true) void load();
     });
-    const unDisplay = listen("nexdesk://display", () => void load());
+    const unDisplay = listen("nextdesktop://display", () => void load());
     return () => {
       void un.then((f) => f());
       void unState.then((f) => f());
@@ -146,14 +146,14 @@ export function WidgetsLayer({ enabled, light }: { enabled: boolean; light?: boo
             .filter((w) => w.visible !== false && !w.clickThrough)
             .map((w) => ({ x: w.x, y: w.y, w: w.w, h: w.h }))
         : [];
-      window.__nexdeskWidgetRects = rects;
+      window.__nextdesktopWidgetRects = rects;
       void invoke("widgets_report_rects", { rects }).catch(() => undefined);
     }, RECTS_DEBOUNCE);
   }, [widgets, enabled]);
 
   useEffect(
     () => () => {
-      window.__nexdeskWidgetRects = [];
+      window.__nextdesktopWidgetRects = [];
       void invoke("widgets_report_rects", { rects: [] }).catch(() => undefined);
       void invoke("boxes_set_interactive_override", { on: false }).catch(() => undefined);
     },

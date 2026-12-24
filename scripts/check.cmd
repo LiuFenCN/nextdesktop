@@ -11,8 +11,8 @@ REM catches one side referencing a name the other side never defines.
 set "RUST_CMD=check"
 if /i "%~1"=="--clippy" set "RUST_CMD=clippy"
 if /i "%~1"=="--test" set "RUST_CMD=test"
-if /i "%~1"=="--test" set "RUST_ARGS=test -p nexdesk --lib -- --test-threads=1"
-if not defined RUST_ARGS set "RUST_ARGS=%RUST_CMD% -p nexdesk --message-format short"
+if /i "%~1"=="--test" set "RUST_ARGS=test -p nextdesktop --lib -- --test-threads=1"
+if not defined RUST_ARGS set "RUST_ARGS=%RUST_CMD% -p nextdesktop --message-format short"
 
 pushd "%~dp0.."
 set "ROOT=%CD%"
@@ -20,7 +20,7 @@ set "ROOT=%CD%"
 where cargo >nul 2>&1 && set "CARGO_CMD=cargo"
 if not defined CARGO_CMD if exist "%USERPROFILE%\.cargo\bin\cargo.exe" set "CARGO_CMD=%USERPROFILE%\.cargo\bin\cargo.exe"
 if not defined CARGO_CMD (
-  echo [nexdesk] ERROR: cargo not found on PATH.
+  echo [nextdesktop] ERROR: cargo not found on PATH.
   popd & exit /b 127
 )
 if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=%ROOT%\src-tauri\target"
@@ -37,7 +37,7 @@ if not defined FAIL if defined NODE_CMD (
   call %NODE_CMD% "%~dp0audit-ipc.mjs" || set "FAIL=ipc audit"
 )
 if defined FAIL goto :done
-if not defined NODE_CMD echo [nexdesk] NOTE: node not on PATH, ipc audit skipped
+if not defined NODE_CMD echo [nextdesktop] NOTE: node not on PATH, ipc audit skipped
 
 if not defined FAIL if not defined SKIP_FE (
   echo ==== typecheck ====

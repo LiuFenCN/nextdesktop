@@ -1,13 +1,13 @@
 [package]
-name = "nexdesk"
+name = "nextdesktop"
 version = "0.1.0"
-description = "NexDesk wallpaper engine — Phase 0 spike"
-authors = ["NexDesk"]
+description = "NextDesktop wallpaper engine — Phase 0 spike"
+authors = ["NextDesktop"]
 edition = "2021"
 license = "AGPL-3.0-only"
 
 [lib]
-name = "nexdesk_lib"
+name = "nextdesktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

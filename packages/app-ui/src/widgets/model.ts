@@ -373,6 +373,6 @@ export function formatUptime(sec: number): string {
 // Rects are exposed for the rain renderer, same as the boxes layer.
 declare global {
   interface Window {
-    __nexdeskWidgetRects?: Rect[];
+    __nextdesktopWidgetRects?: Rect[];
   }
 }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import type { SequenceLike } from "@nexdesk/shared";
+import type { SequenceLike } from "@nextdesktop/shared";
 import { renderProgramPreview } from "../program-preview";
 import { INTERVALS, type AppConfig } from "./types";
 

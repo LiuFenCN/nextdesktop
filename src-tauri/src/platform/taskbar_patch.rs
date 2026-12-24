@@ -477,7 +477,7 @@ fn blit(hwnd: HWND, rect: R, buf: &[u8]) -> bool {
 
 fn create_patch() -> HWND {
     let cls = wide("STATIC");
-    let title = wide("NexDeskTaskbarPatch");
+    let title = wide("NextDesktopTaskbarPatch");
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,

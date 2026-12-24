@@ -1,7 +1,7 @@
 # 程序壁纸 Shader 反推记录
 
 > 目标：搞清 fan 站 `studio.warfarin.wiki` 查看器到底用什么 shader 渲染抓取下来的 Endfield 角色 GLB，
-> 作为本地 NexDesk 程序壁纸对齐参考观感的依据。本文档是离线反推结论，源码片段已存于 `./glsl/`。
+> 作为本地 NextDesktop 程序壁纸对齐参考观感的依据。本文档是离线反推结论，源码片段已存于 `./glsl/`。
 
 ## 1. 总体结论
 
@@ -228,13 +228,13 @@ chunk 内：`const Ts = atob("<base64>")`；
 - 压低 IBL/环境抬光后 `cdp-shot13`：家族 env 下调（skin 0.45 / hair 0.35 / cloth 0.3 / eye 0.8），hemi 0.35、key 1.15、fill 0.18、rim 0.32、曝光 1.0；观感仅略深，头发仍偏银、围裙仍偏白，确认不是灯光/曝光能闭合的差距。
 - 抓帧注意：贴图/待机段是异步绑定，冷启动需等约 25s 再抓；过早抓帧会全白且 `clip=rest`。脚本 `cdp-reload-shot.mjs`（先 reload 再等 `__model`）。
 - 嵌入式 WebView2 无远程调试；当前前台游戏窗口遮挡，无法拍干净画面验收。
-- 部署锁：运行中的 NexDesk 是提权/受保护实例，持有 `target/debug/nexdesk.exe` 锁；普通 `taskkill` 与 `WM_CLOSE` 均被拒（access denied）。改前端后必须先从托盘退出该实例（或在提权 UAC 上同意结束进程），才能 `cargo build` 重新链接并把前端嵌进 exe。
+- 部署锁：运行中的 NextDesktop 是提权/受保护实例，持有 `target/debug/nextdesktop.exe` 锁；普通 `taskkill` 与 `WM_CLOSE` 均被拒（access denied）。改前端后必须先从托盘退出该实例（或在提权 UAC 上同意结束进程），才能 `cargo build` 重新链接并把前端嵌进 exe。
 
 ### NPR 链路移植进嵌入应用（2026-12-17）
 - `packages/app-ui/src/program-wallpaper-shader/viewer-main.{vert,frag}`：装配好的真实查看器 shader 源码副本。
 - `packages/app-ui/src/program-wallpaper-npr.ts`：运行时 patch（去 `Q118` 块、`Qrog` 无条件声明）、`NPR_VERTEX_SHADER/NPR_FRAGMENT_SHADER`、`createNprMaterial(input, fetchers)`（defines/uniform 装配 + 异步贴图绑定；LUT 绑定时设 NearestFilter+关 mipmap+needsUpdate）。
 - `packages/app-ui/src/program-wallpaper.tsx`：`applyNprMaterials(model, map)` 按材质名匹配 extras，有 `extras.shader` 且族已知则替换为 NPR ShaderMaterial（未知保留 GLTF 默认材质）；`resolveImage(idx, srgb)` 与查看器同规则（albedo/srgb 名单 sRGB，其余 NoColorSpace）；`resolveNormalTexture` 保留 canvas 重建 z。
-- 嵌入验证（2026-12-17 02:32）：debug `nexdesk.exe` 日志 `npr materials replaced=12`（12 个材质 defines 与 harness 一致），`frame=60 calls=12 tris=91161 centerAlpha=4096/4096 glErr=0`，无 shader 编译错误；提权置顶壁纸窗口截屏 `app-npr-live.png` 可见完整 Chen（透明背景叠在 OS 桌面上），观感与 harness `npr-final.png` 一致。
+- 嵌入验证（2026-12-17 02:32）：debug `nextdesktop.exe` 日志 `npr materials replaced=12`（12 个材质 defines 与 harness 一致），`frame=60 calls=12 tris=91161 centerAlpha=4096/4096 glErr=0`，无 shader 编译错误；提权置顶壁纸窗口截屏 `app-npr-live.png` 可见完整 Chen（透明背景叠在 OS 桌面上），观感与 harness `npr-final.png` 一致。
 - 嵌入验证注意：壁纸窗口属于提权进程，非提权 shell 的 SetWindowPos/HWND_TOPMOST 会被 UIPI 静默拒绝——用 `.tmp-shot\capture-wallpaper.ps1`（Start-Process pwsh -Verb RunAs）提权置顶→整屏 CopyFromScreen→恢复 `HWND_NOTOPMOST`。`NEXDESK_DEBUG_WEBVIEW=1` 需在提权进程里设置（`restart-elevated.ps1`），否则自提权重启会丢环境变量。
 - 仍可继续优化：头发青色内挑染高光（RS/各向异性）、脸部 emotion/SDF 未全接、`Qx57/Qbrb` 灯光偏置；嵌入应用的取景（targetH 1.35、相机 0,0.2,3.1）与 harness 不同。
 
@@ -266,7 +266,7 @@ prUpdaters\）：主光跟随相机（\Yr(cameraForward, 10, 32)\，intensity .9
 
 - 观感微调 2（2026-12-17）：描边宽度倍率 1.5→1.9、grade 饱和度 1.22→1.28、中间调 gamma 1.08→1.12；蓝夹克更深青、轮廓在壁纸整幅尺寸下更清晰，肤色仍保持暖调。
 
-- 发布同步（2026-12-17 16:00）：重新 `cargo build -p nexdesk --release`（含最新前端/NPR 代码），已覆盖根目录 `NexDesk.exe` 与 `dist\\NexDesk.exe`，避免从根目录启动仍看到 12/12 的旧构建。
+- 发布同步（2026-12-17 16:00）：重新 `cargo build -p nextdesktop --release`（含最新前端/NPR 代码），已覆盖根目录 `NextDesktop.exe` 与 `dist\\NextDesktop.exe`，避免从根目录启动仍看到 12/12 的旧构建。
 
 - 皮肤校色修正（2026-12-17）：全局 grade（sat 1.28 / gamma 1.12）把皮肤染橙且 R 溢出到 250+；改为在片元末尾按 `#ifdef Qkjp` 区分皮肤族——皮肤不套全局 grade，只做线性 `r*=0.84, b*=1.02`。实拍脸颊从约 (250,205,185) 降到 (228,211,199)，与参考 (230,209,197) 基本一致。
 
@@ -281,7 +281,7 @@ prUpdaters\）：主光跟随相机（\Yr(cameraForward, 10, 32)\，intensity .9
 - 预览验证（非实机）：`.tmp-shot/preview-ui/` 独立 harness（esbuild IIFE + headless Edge `shot.cjs`）逐页截图，壁纸三分类、常规、外观、天气、Dock、桌面盒子、小组件、备份、关于与程序 HUD 在亮色壁纸底上均不透明可读。
 
 ### 任务栏 / 删除 / 预览 / 加载速度 / 悬浮 HUD 窗口（2026-12-18 晚）
-- **设置窗口回到任务栏与 Alt+Tab**：`ensure_settings` 去掉 `.skip_taskbar(true)`（tao 用它调 `ITaskbarList::DeleteTab`，会同时把窗口从 Alt+Tab 与任务视图摘掉——这就是“任务栏没图标、Alt+Tab 也找不到”的根因），并给窗口设置应用图标；进程启动时 `SetCurrentProcessExplicitAppUserModelID("com.nexdesk.app")`，任务栏按 NexDesk 分组而不是落到默认 bucket。
+- **设置窗口回到任务栏与 Alt+Tab**：`ensure_settings` 去掉 `.skip_taskbar(true)`（tao 用它调 `ITaskbarList::DeleteTab`，会同时把窗口从 Alt+Tab 与任务视图摘掉——这就是“任务栏没图标、Alt+Tab 也找不到”的根因），并给窗口设置应用图标；进程启动时 `SetCurrentProcessExplicitAppUserModelID("com.nextdesktop.app")`，任务栏按 NextDesktop 分组而不是落到默认 bucket。
 - **移除壁纸不再卡住**：`config::delete_to_recycle` 从 `powershell + Shell.Application.MoveHere` 改为 `SHFileOperationW(FOF_ALLOWUNDO)`（毫秒级，不再起 PowerShell）；程序壁纸按 `<package>/models/*.glb` 定位整个包目录一起回收；命令 `wallpaper_delete` 改为 `async` + `spawn_blocking`，删的是当前壁纸时自动应用下一项。前端去掉阻塞的 `window.confirm`，改为卡片内两步确认（× → 红色“确认”）+ 单项转圈，删除按钮常显（旧样式只在悬停时浮现）。
 - **程序壁纸预览图**：GLB 没有系统缩略图提供者，新增两条来源——设置页 `program-preview.ts` 用 three.js 离屏渲一帧（384×512、透明底、与壁纸同取景），壁纸页在待机动作跑满 90 帧后抓自己的 NPR 画面；都经 `program_preview_save` 存成 `<hash>.png` 并写回 `sequence[].thumb`（`existing_thumb` 同时认 jpg/png）。卡片改为 3:4 竖版槽 + `object-fit: contain`，无图时显示“3D / 预览生成中…”。
 - **程序壁纸加载加速**：动作列表改读 `<package>/clips/index.json`（新命令 `program_clips_list`），只解析当前要播的那一个 GLB（`playEntry` 带缓存），不再并发解析 703 个兄弟 GLB——启动从数十秒降到一次 JSON + 一次加载。
@@ -291,7 +291,7 @@ prUpdaters\）：主光跟随相机（\Yr(cameraForward, 10, 32)\，intensity .9
 ### 模型位置 / 旋转 / 缩放（2026-12-19 凌晨）
 - **HUD「模型」面板**：程序壁纸胶囊条新增「模型」按钮，展开面板提供水平位置、垂直位置、旋转（-180°..180°）、缩放（0.4×..2.4×）四个滑块和「恢复默认」。拖动实时生效，松手/失焦时持久化。
 - **渲染层**：`program-wallpaper.tsx` 在 `scene` 下增加 `modelStage` 作为用户摆放层，模型先按原逻辑居中后挂到 `modelStage`，位置/旋转/缩放只作用在该层，不破坏动画绑定和 NPR 动态量；每次 `wallpaper://program` 更新立即重算世界矩阵。
-- **持久化**：`ProgramCtrl` 增加 `posX/posY/rotY/scale`；`AppConfig.programTransforms`（按 GLB 路径索引）写入 `nexdesk-config.json`；`wallpaper_program_set` 新增对应参数与 `persist` 开关；切换壁纸和退出时都会把当前摆放落盘，切回/重启自动恢复。
+- **持久化**：`ProgramCtrl` 增加 `posX/posY/rotY/scale`；`AppConfig.programTransforms`（按 GLB 路径索引）写入 `nextdesktop-config.json`；`wallpaper_program_set` 新增对应参数与 `persist` 开关；切换壁纸和退出时都会把当前摆放落盘，切回/重启自动恢复。
 - 预览验证：`.tmp-shot/preview-ui/hud-model.png`（HUD 模型面板展开态）。
 
 ### 加载速度与运行性能优化（2026-12-19 早）

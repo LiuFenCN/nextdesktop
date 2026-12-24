@@ -1,5 +1,5 @@
 // Quick note — QuickNote / Big Sur notes idea. Text lives in the widget's
-// `options.text` in nexdesk-widgets.json, so a restart keeps it.
+// `options.text` in nextdesktop-widgets.json, so a restart keeps it.
 import { useEffect, useRef, useState } from "react";
 import type { BodyProps } from "./Panel";
 

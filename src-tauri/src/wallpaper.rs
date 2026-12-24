@@ -51,7 +51,7 @@ impl Default for VideoCtrl {
 /// 程序 3D 壁纸（GLB）的动画/镜头控制意图，与视频控制一样由 Rust 保存并广播，
 /// 设置面板与常驻壁纸 WebView 共用同一份状态。
 /// 单个程序壁纸（按 GLB 路径索引）的模型摆放：由桌面 HUD 的「模型」面板调整，
-/// 存进 nexdesk-config.json，切换壁纸/重启后仍保持。
+/// 存进 nextdesktop-config.json，切换壁纸/重启后仍保持。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProgramTransform {
@@ -492,7 +492,7 @@ fn sync_hud(app: &tauri::AppHandle) {
     let _ = app.run_on_main_thread(move || crate::hud_window::sync(&app2));
 }
 
-/// Is `candidate` one of the images NexDesk itself applies (i.e. under the
+/// Is `candidate` one of the images NextDesktop itself applies (i.e. under the
 /// configured wallpaper directory)? Used to reject self-polluted "originals".
 /// Comparison is case-insensitive and separator-insensitive on the directory
 /// prefix, because the registry stores the path however it was last set.
@@ -524,10 +524,10 @@ pub fn ensure_default_wallpaper(app: &tauri::AppHandle) {
     let mut cfg = crate::config::load();
     // Remember the user's OS wallpaper once, so exit can restore it. Two
     // traps this has to dodge: (1) if we never capture it, exit restores
-    // nothing and the random NexDesk image stays put; (2) if we capture a path
+    // nothing and the random NextDesktop image stays put; (2) if we capture a path
     // that is one of OUR OWN images (a previous launch already overwrote the
     // registry with a picture from image_dir), we would "restore" straight
-    // back to another NexDesk image — the exact symptom. So only accept a
+    // back to another NextDesktop image — the exact symptom. So only accept a
     // candidate that lives outside our wallpaper directory.
     if cfg.original_wallpaper.is_empty() {
         if let Some(orig) = crate::platform::current_wallpaper_path() {
@@ -664,7 +664,7 @@ mod tests {
 
     #[test]
     fn an_image_from_our_directory_is_rejected_as_original() {
-        // The exact broken state: registry points at a NexDesk picture, so it
+        // The exact broken state: registry points at a NextDesktop picture, so it
         // must not be mistaken for the wallpaper to restore back to.
         assert!(is_our_wallpaper(
             r"C:\Users\Public\Pictures\Wallpapers\横版壁纸\a.png",

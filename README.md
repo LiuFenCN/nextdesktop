@@ -1,4 +1,4 @@
-# NexDesk
+# NextDesktop
 
 桌面美化引擎：壁纸 + 天气特效 + **程序壁纸（3D 角色）** + **桌面盒子(DeskBox 式)** + **桌面小组件(Rainmeter 式)** + Dock。
 当前实现面向 Windows（raw Win32/Shell FFI）；Linux/macOS 仅有窗口层回退，尚未实现。
@@ -19,9 +19,9 @@ npm install
 npm run build          # 只构建前端 dist
 npm run tauri:dev      # 开发运行（Vite + Tauri）
 
-.\scripts\build.cmd            # 前端 + Rust，产物拷到仓库根 NexDesk.exe
+.\scripts\build.cmd            # 前端 + Rust，产物拷到仓库根 NextDesktop.exe
 .\scripts\build.cmd --release  # release 版本
-.\NexDesk.exe                  # 或 .\scripts\restart.cmd 重启
+.\NextDesktop.exe                  # 或 .\scripts\restart.cmd 重启
 .\scripts\check.cmd            # 提交前校验：typecheck + 前端构建 + cargo check
 .\scripts\check.cmd --clippy   # 用 clippy 代替 check
 .\scripts\check.cmd --test     # 再加 cargo test
@@ -32,7 +32,7 @@ npm run tauri:dev      # 开发运行（Vite + Tauri）
 程序是 GUI 子系统，`println!` 看不到；一切排障走日志和只读自检：
 
 ```powershell
-.\NexDesk.exe --selftest        # 只读体检，结果写 %TEMP%\nexdesk-selftest.log
+.\NextDesktop.exe --selftest        # 只读体检，结果写 %TEMP%\nextdesktop-selftest.log
 ```
 
 报告包含：版本号与 debug/release、数据根目录、每个显示器的
@@ -41,7 +41,7 @@ bounds/work/dpi/scale、虚拟桌面并集、按当前 dock 设置预测的每�
 遮挡物采样与其 Z 序明细、配置 serde 往返与脏退出标记。
 它不写注册表、不换壁纸、不起窗口，所以可以随时跑；多显示器/DPI 出问题时在
 真实桌面开着最大化窗口跑一次即可闭环。运行期日志追加在
-`%TEMP%\nexdesk-boxes-debug.log`（超限轮转为 `.1`）。
+`%TEMP%\nextdesktop-boxes-debug.log`（超限轮转为 `.1`）。
 
 Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位 `vcvars64.bat`；
 若已在 Developer Command Prompt 中则跳过。另一个 cargo 项目占用包缓存时，
@@ -56,13 +56,13 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
 - 窗口带 `WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`：点盒子不抢焦点、不进 Alt+Tab、
   不会盖到正在用的程序前面
 - 标题栏拖动 = 拖窗口（`startDragging`），右下角把手 = 直接用 `screenX/Y` 增量拉窗口，
-  落地后写回 `nexdesk-boxes.json`（`box_move` / `box_resize`）
+  落地后写回 `nextdesktop-boxes.json`（`box_move` / `box_resize`）
 - 图标/列表两种布局、按名称/类型/大小/时间排序、导航栏可进入子文件夹/返回上级
 - 右键菜单:打开、资源管理器定位、重命名、删除、新建文件夹、切换布局/排序、换强调色
 - 盒子间拖拽移动文件(Shell移动,同名自动加 `_1` 后缀),从资源管理器拖入自动刷新
 - 双击标题栏折叠为**胶囊模式**(DeskBox capsule)，胶囊也是一个小窗，高度 36
 - 主窗口「桌面盒子」卡:开启/关闭层、添加/重命名/删除盒子、**整理桌面**(按类型分桶,先预览后执行)
-- 配置存于 `%APPDATA%\com.nexdesk.app\nexdesk-boxes.json`(兼容 UTF-8 BOM),重启自动恢复
+- 配置存于 `%APPDATA%\com.nextdesktop.app\nextdesktop-boxes.json`(兼容 UTF-8 BOM),重启自动恢复
 - 双击桌面空白只切 Explorer 的图标层，盒子/组件/天气层都不受影响
 
 ### 桌面小组件（对标 Rainmeter，一项一窗）
@@ -81,7 +81,7 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
 - 控制面板「小组件」页：总开关、组件库、逐组件显示/固定/穿透/不透明度、
   便签内容、主题不透明度与模糊、投影/吸附/类型小字
 - 首次开启自动放置时钟、天气、系统监控三个默认组件（Rainmeter 套件的信息列布局）
-- 配置存于 `%APPDATA%\com.nexdesk.app\nexdesk-widgets.json`，重启自动恢复；
+- 配置存于 `%APPDATA%\com.nextdesktop.app\nextdesktop-widgets.json`，重启自动恢复；
   分辨率变化时越界组件会被钳回屏内
 - 双击桌面空白 → 只切 Explorer 的图标层，组件与天气层不受影响
 
@@ -115,9 +115,9 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
   条件解除自动恢复（面板状态条显示原因）
 - **单实例**：`CreateMutexW` 保护，第二次启动只是唤起已有窗口
 - **开机自启**：注册表 `HKCU\...\Run` 指向当前 exe 路径，面板可开关
-- **脏退出还原**：启动写 `nexdesk-run.json` 标记、正常退出删除；崩溃后下次启动
+- **脏退出还原**：启动写 `nextdesktop-run.json` 标记、正常退出删除；崩溃后下次启动
   据残留标记自动还原桌面（图标显示、任务栏自动隐藏、系统壁纸）
-- 所有偏好与盒子/Dock 配置统一存 `%APPDATA%\com.nexdesk.app\`，
+- 所有偏好与盒子/Dock 配置统一存 `%APPDATA%\com.nextdesktop.app\`，
   不再依赖启动目录
 
 ## 仓库结构

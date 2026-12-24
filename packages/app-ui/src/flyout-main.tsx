@@ -2,7 +2,7 @@ import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { toneOfLuma } from "@nexdesk/shared";
+import { toneOfLuma } from "@nextdesktop/shared";
 import "./glass.css";
 import { bootTheme } from "./theme-boot";
 import "./flyout.css";
@@ -37,7 +37,7 @@ type Panel = {
     adapter: string;
     networks: WifiNetwork[];
     connectedSsid: string | null;
-    /** Win32 error from the list query; 5 means NexDesk is not elevated. */
+    /** Win32 error from the list query; 5 means NextDesktop is not elevated. */
     error: number;
   };
 };
@@ -150,7 +150,7 @@ function NetPanel() {
   const radioOff = !!data && data.wifi.radioPresent && data.wifi.state === 0;
   const noRadio = !!data && !data.wifi.radioPresent;
   const rest = (data?.wifi.networks || []).filter((n) => !n.connected);
-  // An empty list is not always "nothing in range": a non-elevated NexDesk gets
+  // An empty list is not always "nothing in range": a non-elevated NextDesktop gets
   // ERROR_ACCESS_DENIED out of wlanapi, and waiting for a scan that can never
   // answer is how this panel would end up reading as broken.
   const code = data?.wifi.error ?? 0;
@@ -158,7 +158,7 @@ function NetPanel() {
     noRadio || radioOff
       ? ""
       : code === 5
-        ? "NexDesk 需要以管理员身份运行才能读取无线列表"
+        ? "NextDesktop 需要以管理员身份运行才能读取无线列表"
         : code !== 0
           ? `无线列表读取失败 (0x${code.toString(16)})`
           : "搜索中… 没有发现其他网络";

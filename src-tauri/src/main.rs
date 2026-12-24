@@ -3,5 +3,5 @@
 #![windows_subsystem = "windows"]
 
 fn main() {
-    nexdesk_lib::run()
+    nextdesktop_lib::run()
 }

@@ -9,7 +9,7 @@ import {
   toneOfLuma,
   type FxConfig,
   type OccluderRect,
-} from "@nexdesk/shared";
+} from "@nextdesktop/shared";
 import { BoxesLayer } from "./boxes-layer";
 import { WidgetsLayer } from "./widgets/widget-layer";
 import { ProgramWallpaper } from "./program-wallpaper";
@@ -269,7 +269,7 @@ function WallpaperView() {
         );
         // Desktop boxes are solid panels on the wallpaper — rain digs them
         // out too and splashes on their top edges.
-        const boxOccluders = (window.__nexdeskBoxRects || []).map((b) => ({
+        const boxOccluders = (window.__nextdesktopBoxRects || []).map((b) => ({
           x: b.x,
           y: b.y,
           w: b.w,
@@ -279,7 +279,7 @@ function WallpaperView() {
           bottomEdges: [{ x1: b.x, x2: b.x + b.w }],
         }));
         // Widgets are the same kind of solid panel, one layer down.
-        const widgetOccluders = (window.__nexdeskWidgetRects || []).map((b) => ({
+        const widgetOccluders = (window.__nextdesktopWidgetRects || []).map((b) => ({
           x: b.x,
           y: b.y,
           w: b.w,
@@ -406,7 +406,7 @@ function WallpaperView() {
       <BoxesLayer enabled={false} light={light} />
 
       {/* 左上角常驻调试条换成「只在失败时出现」的错误条：fps/preset/遮挡物这些
-          数字现在由 `--selftest` 和 %TEMP%\nexdesk-boxes-debug.log 提供，桌面上
+          数字现在由 `--selftest` 和 %TEMP%\nextdesktop-boxes-debug.log 提供，桌面上
           不该长期挂着开发读数；但壁纸加载失败必须让用户看见。 */}
       {imgError ? (
         <div

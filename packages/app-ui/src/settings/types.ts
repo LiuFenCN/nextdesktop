@@ -1,5 +1,5 @@
 import type React from "react";
-import type { SequenceLike } from "@nexdesk/shared";
+import type { SequenceLike } from "@nextdesktop/shared";
 
 export type WeatherCfg = {
   enabled: boolean;

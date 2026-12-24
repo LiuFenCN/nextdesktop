@@ -52,7 +52,7 @@ fn create(app: &AppHandle) -> Result<(), String> {
         LABEL,
         tauri::WebviewUrl::App("hud.html".into()),
     )
-    .title("NexDesk HUD")
+    .title("NextDesktop HUD")
     .inner_size(560.0, 88.0)
     .decorations(false)
     .transparent(true)
