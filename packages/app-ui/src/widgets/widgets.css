@@ -1,0 +1,1492 @@
+/* Desktop widget layer -----------------------------------------------------
+   One glass panel per widget, tone-aware via [data-light]. Everything paints
+   inside the engine wallpaper window, so the layer root must stay
+   pointer-events:none; the Rust hit test decides which pixels get the mouse. */
+
+.nw-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", system-ui, sans-serif;
+  color-scheme: dark light;
+  z-index: 1;
+}
+
+.nw-panel {
+  position: absolute;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  /* Presets set --nw-radius: a px value, or "50%" for the dial. */
+  border-radius: var(--nw-radius, 18px);
+  overflow: hidden;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 180ms ease, opacity 160ms ease;
+  --sub: rgba(234, 241, 251, 0.66);
+  --sub2: rgba(234, 241, 251, 0.42);
+  --chip: rgba(255, 255, 255, 0.08);
+  --chip-hover: rgba(255, 255, 255, 0.16);
+  --track: rgba(255, 255, 255, 0.14);
+  --hover: rgba(255, 255, 255, 0.07);
+}
+.nw-panel[data-light="1"] {
+  --sub: rgba(22, 36, 58, 0.62);
+  --sub2: rgba(22, 36, 58, 0.4);
+  --chip: rgba(22, 36, 58, 0.08);
+  --chip-hover: rgba(22, 36, 58, 0.16);
+  --track: rgba(22, 36, 58, 0.16);
+  --hover: rgba(22, 36, 58, 0.06);
+}
+.nw-panel:hover:not(.locked) {
+  transform: translateY(-2px);
+}
+.nw-panel.live {
+  transition: none;
+  cursor: grabbing;
+}
+.nw-panel.locked {
+  cursor: default;
+}
+
+.nw-accent {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--accent), rgba(255, 255, 255, 0) 72%);
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.nw-body {
+  position: absolute;
+  inset: 0;
+  padding: 13px 15px 12px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  gap: 4px;
+}
+
+.nw-kind {
+  position: absolute;
+  top: 7px;
+  right: 11px;
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  color: var(--sub2);
+  opacity: 0;
+  transition: opacity 160ms ease;
+  pointer-events: none;
+  text-transform: uppercase;
+}
+.nw-panel:hover .nw-kind {
+  opacity: 1;
+}
+
+.nw-resize {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 16px;
+  height: 16px;
+  /* The body is `inset: 0` and carries `z-index: 2`, so without a higher
+     stacking order the handle is painted *under* the content: every press on
+     it landed on the body and started a window drag instead of a resize. */
+  z-index: 6;
+  touch-action: none;
+  cursor: nwse-resize;
+  opacity: 0.45;
+  background:
+    linear-gradient(135deg, transparent 46%, currentColor 47%, currentColor 51%, transparent 52%),
+    linear-gradient(135deg, transparent 66%, currentColor 67%, currentColor 71%, transparent 72%);
+}
+.nw-panel:hover .nw-resize {
+  opacity: 0.8;
+}
+
+/* Shared little controls ------------------------------------------------ */
+.nw-chip {
+  appearance: none;
+  border: 1px solid transparent;
+  background: var(--chip);
+  color: inherit;
+  font: inherit;
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  opacity: 0.88;
+  transition: background 140ms ease, opacity 140ms ease;
+}
+.nw-chip:hover {
+  background: var(--chip-hover);
+  opacity: 1;
+}
+.nw-chip.on {
+  background: color-mix(in srgb, var(--accent) 34%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+}
+
+.nw-ghost-corner {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--sub);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+.nw-ghost-corner:hover {
+  background: var(--chip);
+  color: inherit;
+}
+
+.nw-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--chip);
+  border: 1px solid var(--track);
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 4px 7px;
+}
+.nw-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.nw-empty {
+  position: relative;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--sub);
+}
+.nw-empty-glyph {
+  font-size: 24px;
+  opacity: 0.75;
+}
+.nw-empty-title {
+  font-size: 12.5px;
+  color: inherit;
+  opacity: 0.9;
+}
+.nw-empty-hint {
+  font-size: 10.5px;
+  color: var(--sub2);
+  margin-top: 2px;
+}
+.nw-error {
+  font-size: 10px;
+  color: #ff9a9a;
+}
+
+/* Clock ----------------------------------------------------------------- */
+.nw-clock {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 0;
+}
+.nw-time {
+  font-weight: 300;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  align-items: baseline;
+}
+.nw-sec {
+  font-size: 0.42em;
+  font-weight: 400;
+  color: var(--sub);
+  margin-left: 2px;
+  letter-spacing: 0.02em;
+}
+.nw-date {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--sub);
+  letter-spacing: 0.02em;
+}
+.nw-date-sep {
+  margin: 0 6px;
+  opacity: 0.5;
+}
+.nw-clock-meta {
+  display: flex;
+  gap: 6px;
+  margin-top: 9px;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.nw-panel:hover .nw-clock-meta {
+  opacity: 1;
+}
+.nw-clock-dial {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+.nw-dial {
+  width: min(64%, 120px);
+  aspect-ratio: 1;
+  flex: none;
+}
+.nw-dial-sec {
+  stroke-dasharray: 4 6;
+}
+.nw-dial-side {
+  min-width: 0;
+}
+.nw-time-sm {
+  font-size: 20px;
+  font-weight: 300;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Weather --------------------------------------------------------------- */
+.nw-weather {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.nw-weather-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+.nw-weather-glyph {
+  font-size: clamp(24px, 34cqh, 40px);
+  font-size: 30px;
+  line-height: 1;
+  filter: saturate(1.1);
+}
+.nw-weather-temp {
+  font-size: 40px;
+  font-weight: 300;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.nw-weather-temp span {
+  font-size: 0.55em;
+  color: var(--sub);
+  margin-left: 1px;
+}
+.nw-weather-cond {
+  font-size: 13px;
+  margin-top: 2px;
+}
+.nw-weather-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--sub);
+}
+.nw-weather-src {
+  margin-top: auto;
+  font-size: 9.5px;
+  color: var(--sub2);
+  text-align: right;
+}
+.nw-weather .nw-ghost-corner {
+  top: 0;
+  right: 0;
+}
+
+/* System monitor -------------------------------------------------------- */
+.nw-sys {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+.nw-sys-rings {
+  display: flex;
+  gap: 10px;
+  justify-content: space-around;
+}
+.nw-ring {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.nw-ring svg {
+  display: block;
+}
+.nw-ring-num {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  right: 0;
+  transform: translateY(-58%);
+  text-align: center;
+  font-size: 15px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.nw-ring-num span {
+  font-size: 9px;
+  opacity: 0.6;
+  margin-left: 1px;
+}
+.nw-ring-cap {
+  position: absolute;
+  top: calc(50% + 12px);
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-size: 8.5px;
+  color: var(--sub2);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.nw-spark {
+  position: relative;
+  height: 18px;
+  border-radius: 6px;
+  background: var(--chip);
+  overflow: hidden;
+}
+.nw-spark svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0.9;
+}
+.nw-spark-label {
+  position: absolute;
+  left: 6px;
+  top: 3px;
+  font-size: 8px;
+  color: var(--sub2);
+  letter-spacing: 0.05em;
+  z-index: 1;
+}
+.nw-bar {
+  font-size: 10.5px;
+}
+.nw-bar-head {
+  display: flex;
+  justify-content: space-between;
+  color: var(--sub);
+  margin-bottom: 3px;
+}
+.nw-bar-val {
+  color: inherit;
+  opacity: 0.85;
+  font-variant-numeric: tabular-nums;
+}
+.nw-bar-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+.nw-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 55%, #ffffff));
+  transition: width 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.nw-sys-foot {
+  margin-top: auto;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 9.5px;
+  color: var(--sub2);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Calendar -------------------------------------------------------------- */
+.nw-cal {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.nw-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+.nw-cal-title {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  padding: 2px 0;
+}
+.nw-nav {
+  border: 0;
+  background: var(--chip);
+  color: inherit;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+}
+.nw-nav:hover {
+  background: var(--chip-hover);
+}
+.nw-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 1px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.nw-cal-wd {
+  color: var(--sub2);
+  font-size: 9px;
+  margin-bottom: 2px;
+}
+.nw-cal-wd .we {
+  opacity: 0.9;
+}
+.nw-cal-cell {
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1.18;
+  border-radius: 7px;
+  color: var(--sub);
+}
+.nw-cal-cell.we {
+  color: var(--sub2);
+}
+.nw-cal-cell.on {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: inherit;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.nw-cal-foot {
+  margin-top: auto;
+  font-size: 9.5px;
+  color: var(--sub2);
+  text-align: right;
+}
+
+/* Note ------------------------------------------------------------------ */
+.nw-note {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.nw-note-title {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  letter-spacing: 0.03em;
+  cursor: text;
+  padding: 0;
+  margin-bottom: 4px;
+}
+.nw-note-title-input {
+  border: 0;
+  border-bottom: 1px solid var(--track);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+  margin-bottom: 4px;
+}
+.nw-note-body {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.55;
+  opacity: 0.92;
+}
+.nw-note-body::placeholder {
+  color: var(--sub2);
+}
+.nw-note-body::-webkit-scrollbar {
+  width: 6px;
+}
+.nw-note-body::-webkit-scrollbar-thumb {
+  background: var(--track);
+  border-radius: 999px;
+}
+.nw-note-foot {
+  font-size: 8.5px;
+  color: var(--sub2);
+  text-align: right;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.nw-panel:hover .nw-note-foot {
+  opacity: 1;
+}
+
+/* Media ----------------------------------------------------------------- */
+.nw-media {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 0;
+  gap: 6px;
+}
+.nw-media-now {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  min-width: 0;
+}
+.nw-media-glyph {
+  font-size: 22px;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: var(--chip);
+  color: var(--accent);
+}
+.nw-media-text {
+  min-width: 0;
+}
+.nw-media-title {
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nw-media-sub {
+  font-size: 9.5px;
+  color: var(--sub2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+.nw-media-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.nw-tbtn {
+  border: 0;
+  background: transparent;
+  color: var(--sub);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  font-size: 12px;
+  flex: none;
+  transition: background 130ms ease, color 130ms ease;
+}
+.nw-tbtn:hover {
+  background: var(--chip);
+  color: inherit;
+}
+.nw-vol {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.nw-vol input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--accent);
+  height: 14px;
+}
+.nw-vol-num {
+  font-size: 9px;
+  color: var(--sub2);
+  font-variant-numeric: tabular-nums;
+  width: 18px;
+  text-align: right;
+}
+
+/* Countdown ------------------------------------------------------------- */
+.nw-count {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.nw-count-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--sub);
+}
+.nw-count-num {
+  font-size: clamp(30px, 46cqh, 52px);
+  font-size: 46px;
+  font-weight: 300;
+  line-height: 1;
+  margin-top: auto;
+  font-variant-numeric: tabular-nums;
+}
+.nw-count-num .nw-count-unit {
+  font-size: 0.32em;
+  margin-left: 4px;
+  color: var(--sub);
+}
+.nw-count-sub {
+  font-size: 11px;
+  color: var(--sub);
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.nw-count-foot {
+  font-size: 9px;
+  color: var(--sub2);
+  margin-top: auto;
+  text-align: right;
+}
+.nw-count-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nw-count-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+/* Launcher -------------------------------------------------------------- */
+.nw-launch {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.nw-launch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(62px, 1fr));
+  gap: 7px;
+  overflow: auto;
+  padding-right: 2px;
+}
+.nw-launch-grid::-webkit-scrollbar {
+  width: 5px;
+}
+.nw-launch-grid::-webkit-scrollbar-thumb {
+  background: var(--track);
+  border-radius: 999px;
+}
+.nw-tile-wrap {
+  position: relative;
+}
+.nw-tile {
+  width: 100%;
+  aspect-ratio: 1;
+  max-height: 74px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: var(--chip);
+  color: inherit;
+  cursor: pointer;
+  transition: background 140ms ease, transform 140ms ease, border-color 140ms ease;
+  padding: 4px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.nw-tile:hover {
+  background: var(--chip-hover);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  transform: translateY(-1px);
+}
+.nw-tile-glyph {
+  font-size: 19px;
+  line-height: 1;
+}
+.nw-tile-label {
+  font-size: 8.5px;
+  color: var(--sub);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nw-tile-add {
+  background: transparent;
+  border: 1px dashed var(--track);
+  color: var(--sub);
+}
+.nw-tile-remove {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 0;
+  background: rgba(20, 24, 34, 0.82);
+  color: #fff;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 130ms ease;
+}
+.nw-tile-wrap:hover .nw-tile-remove {
+  opacity: 1;
+}
+.nw-launch-hint {
+  margin-top: 6px;
+  font-size: 9.5px;
+  color: var(--sub2);
+}
+
+/* Context menu ----------------------------------------------------------- */
+.nw-menu-catcher {
+  position: fixed;
+  inset: 0;
+  pointer-events: auto;
+  z-index: 30;
+}
+.nw-menu {
+  position: fixed;
+  z-index: 31;
+  width: 186px;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(16, 22, 34, 0.96);
+  color: #eaf1fb;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(20px) saturate(1.3);
+  pointer-events: auto;
+  font-size: 11.5px;
+}
+.nw-menu[data-light="1"] {
+  background: rgba(248, 250, 255, 0.97);
+  color: #17233a;
+  border-color: rgba(22, 36, 58, 0.16);
+}
+.nw-menu-head {
+  padding: 4px 8px 5px;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  opacity: 0.55;
+  text-transform: uppercase;
+}
+.nw-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.nw-menu-item:hover {
+  background: var(--hover);
+}
+.nw-menu[data-light="1"] .nw-menu-item:hover {
+  background: rgba(22, 36, 58, 0.08);
+}
+.nw-menu-item.on {
+  color: var(--accent);
+}
+.nw-menu-item.danger {
+  color: #ff8f8f;
+}
+.nw-menu[data-light="1"] .nw-menu-item.danger {
+  color: #b02a35;
+}
+.nw-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.nw-menu[data-light="1"] .nw-menu-sep {
+  background: rgba(22, 36, 58, 0.12);
+}
+
+/* Design languages -------------------------------------------------------
+   Five looks, not five frames. Each one owns a type scale, an ornament and
+   a surface story, because that is what makes a desk look designed instead
+   of skinned: Rainmeter suites win on typography and restraint, not on the
+   shape of the rectangle. Paint only — the hit rects stay x/y/w/h. */
+
+.nw-orn {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+.nw-body {
+  z-index: 2;
+}
+
+/* Shared type details --------------------------------------------------- */
+.nw-time,
+.nw-time-sm,
+.nw-weather-temp,
+.nw-ring-num,
+.nw-count-num,
+.nw-bar-val {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+.nw-time {
+  display: flex;
+  align-items: baseline;
+  line-height: 1.02;
+}
+.nw-rule {
+  display: none;
+  height: 1px;
+  width: 46px;
+  opacity: 0.32;
+  background: currentColor;
+}
+.nw-dot {
+  display: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #c8442a;
+  margin-left: 7px;
+  vertical-align: 2px;
+}
+.nw-tag {
+  display: none;
+  font-size: 9px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+/* 1 · glass — the dock's material, arranged like a card: one huge numeral,
+   a pill for the date, a hairline of accent at the top. */
+.nw-s-glass .nw-body {
+  padding: 15px 18px 13px;
+  gap: 3px;
+}
+.nw-s-glass .nw-time {
+  font-weight: 300;
+  letter-spacing: -0.025em;
+}
+.nw-s-glass .nw-date {
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 3px 9px 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  font-size: 10px;
+  letter-spacing: 0.04em;
+}
+.nw-panel[data-light="1"].nw-s-glass .nw-date {
+  background: rgba(22, 36, 58, 0.08);
+}
+.nw-s-glass .nw-weather-glyph {
+  font-size: 26px;
+}
+
+/* 2 · swiss — the type is the widget. Nothing else: no plate, no accent bar,
+   no caption. Minutes drop a tone so the hour reads first, the date sits
+   under a short rule in wide caps. */
+.nw-s-swiss {
+  border: 0;
+  overflow: visible;
+  border-radius: 0;
+}
+.nw-s-swiss .nw-accent,
+.nw-s-swiss .nw-kind,
+.nw-s-swiss .nw-clock-meta,
+.nw-s-swiss .nw-ghost-corner {
+  display: none;
+}
+/* The handle is the only affordance a borderless widget has, so it stays a
+   little bigger than the glass one and fades in as the pointer arrives. */
+.nw-s-swiss .nw-resize {
+  width: 26px;
+  height: 26px;
+  right: 0;
+  bottom: 0;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.nw-s-swiss:hover .nw-resize {
+  opacity: 0.6;
+}
+.nw-s-swiss .nw-body {
+  padding: 4% 5%;
+  justify-content: center;
+  gap: 1px;
+}
+.nw-s-swiss .nw-time {
+  font-weight: 200;
+  letter-spacing: -0.05em;
+  line-height: 0.92;
+}
+.nw-s-swiss .nw-mm {
+  opacity: 0.42;
+}
+.nw-s-swiss .nw-colon {
+  opacity: 0.55;
+  margin: 0 -0.04em;
+}
+.nw-s-swiss .nw-sec {
+  font-weight: 300;
+}
+.nw-s-swiss .nw-date {
+  margin-top: 6px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  opacity: 0.66;
+}
+.nw-s-swiss .nw-rule {
+  display: block;
+  margin: 8px 0 2px;
+}
+.nw-s-swiss .nw-weather-temp,
+.nw-s-swiss .nw-count-num {
+  font-weight: 200;
+  letter-spacing: -0.03em;
+}
+.nw-s-swiss .nw-body,
+.nw-s-swiss {
+  text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.45),
+    0 0 16px rgba(0, 0, 0, 0.3);
+}
+.nw-s-swiss[data-light="1"],
+.nw-s-swiss[data-light="1"] .nw-body {
+  text-shadow:
+    0 1px 2px rgba(255, 255, 255, 0.85),
+    0 0 14px rgba(255, 255, 255, 0.55);
+}
+
+/* 3 · hud — a square instrument window. Near-black glass, mint hairlines,
+   brackets at the four corners, a tick scale along the bottom, monospace
+   throughout. The tag sits above the readout like a board number. */
+.nw-s-hud {
+  border-radius: 2px;
+  font-family: "Cascadia Mono", "Consolas", "Sarasa Mono SC", monospace;
+}
+.nw-s-hud .nw-body {
+  padding: 22px 20px 20px;
+  gap: 2px;
+}
+.nw-s-hud .nw-time {
+  letter-spacing: 0.015em;
+  line-height: 1.06;
+}
+.nw-s-hud .nw-colon {
+  opacity: 0.85;
+  padding: 0 0.02em;
+}
+.nw-s-hud .nw-sec {
+  font-size: 0.5em;
+  letter-spacing: 0.04em;
+}
+.nw-s-hud .nw-date {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  opacity: 0.66;
+}
+.nw-s-hud .nw-tag {
+  display: block;
+  order: -1;
+  align-self: flex-start;
+  margin-bottom: 2px;
+  color: var(--accent);
+  opacity: 0.9;
+}
+.nw-s-hud .nw-accent {
+  left: 20px;
+  right: auto;
+  top: 14px;
+  width: 26px;
+  height: 1px;
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.nw-s-hud .nw-kind {
+  font-size: 8px;
+  letter-spacing: 0.2em;
+  color: var(--accent);
+}
+.nw-s-hud .nw-orn {
+  background-image:
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent)),
+    linear-gradient(var(--accent), var(--accent));
+  background-repeat: no-repeat;
+  background-size:
+    18px 1px, 1px 18px, 18px 1px, 1px 18px, 18px 1px, 1px 18px, 18px 1px, 1px 18px;
+  background-position:
+    left 7px top 7px, left 7px top 7px, right 7px top 7px, right 7px top 7px,
+    left 7px bottom 7px, left 7px bottom 7px, right 7px bottom 7px, right 7px bottom 7px;
+  opacity: 0.5;
+}
+.nw-s-hud .nw-orn::after {
+  content: "";
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  bottom: 9px;
+  height: 5px;
+  background: repeating-linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--accent) 55%, transparent) 0 1px,
+    transparent 1px 7px
+  );
+  opacity: 0.55;
+}
+.nw-s-hud .nw-ring-num,
+.nw-s-hud .nw-weather-temp,
+.nw-s-hud .nw-count-num {
+  font-weight: 400;
+  letter-spacing: 0.02em;
+}
+.nw-s-hud .nw-bar-track {
+  border-radius: 0;
+  height: 3px;
+}
+
+/* 4 · press — a sheet of stock on the desk. Serif numerals, rules above and
+   below the date, one vermilion mark. It stays paper on a dark wallpaper
+   too, because a printed sheet does not turn black at night. */
+.nw-s-press {
+  border-radius: 2px;
+  overflow: hidden;
+}
+.nw-s-press .nw-body {
+  padding: 20px 22px 18px;
+  gap: 0;
+}
+.nw-s-press .nw-accent {
+  display: none;
+}
+.nw-s-press .nw-time {
+  font-family: Georgia, "Times New Roman", "Songti SC", "SimSun", serif;
+  font-weight: 400;
+  letter-spacing: 0.005em;
+  line-height: 1;
+  color: #1a1712;
+}
+.nw-s-press .nw-colon {
+  padding: 0 0.02em;
+  opacity: 0.8;
+}
+.nw-s-press .nw-sec {
+  font-size: 0.42em;
+  opacity: 0.62;
+}
+.nw-s-press .nw-rule {
+  display: block;
+  width: auto;
+  margin: 9px 0 7px;
+  background: rgba(26, 23, 18, 0.2);
+  opacity: 1;
+}
+.nw-s-press .nw-date {
+  font-family: Georgia, "Times New Roman", "Songti SC", "SimSun", serif;
+  font-size: 10px;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: rgba(26, 23, 18, 0.62);
+  display: flex;
+  align-items: center;
+}
+.nw-s-press .nw-dot {
+  display: inline-block;
+}
+.nw-s-press .nw-kind {
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 9px;
+  letter-spacing: 0.16em;
+  color: rgba(26, 23, 18, 0.4);
+}
+.nw-s-press .nw-weather-temp,
+.nw-s-press .nw-ring-num,
+.nw-s-press .nw-count-num,
+.nw-s-press .nw-bar-val {
+  font-family: Georgia, "Times New Roman", "Songti SC", serif;
+  font-weight: 400;
+}
+.nw-s-press .nw-body {
+  color: #1a1712;
+  --sub: rgba(26, 23, 18, 0.62);
+  --sub2: rgba(26, 23, 18, 0.4);
+  --track: rgba(26, 23, 18, 0.16);
+  --chip: rgba(26, 23, 18, 0.07);
+  --chip-hover: rgba(26, 23, 18, 0.14);
+  --hover: rgba(26, 23, 18, 0.05);
+}
+
+/* 5 · moss — 550W: deep space navy, one acid-cyan signal, a vernier ring
+   turning behind the readout and a slow sweep across the face. The ring is
+   a conic gradient masked into a thin annulus, so it is one element, not a
+   canvas. */
+.nw-s-moss {
+  border-radius: 6px;
+  font-family: "Cascadia Mono", "Consolas", "Sarasa Mono SC", monospace;
+  color: #a9ecff;
+}
+.nw-s-moss .nw-body {
+  padding: 20px 20px 18px;
+  gap: 2px;
+  --sub: rgba(169, 236, 255, 0.62);
+  --sub2: rgba(169, 236, 255, 0.38);
+  --track: rgba(169, 236, 255, 0.16);
+  --chip: rgba(169, 236, 255, 0.08);
+  --chip-hover: rgba(169, 236, 255, 0.16);
+  --hover: rgba(169, 236, 255, 0.06);
+}
+.nw-s-moss .nw-time {
+  letter-spacing: 0.055em;
+  line-height: 1.04;
+  text-shadow: 0 0 18px color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.nw-s-moss .nw-colon {
+  opacity: 0.9;
+  animation: nw-blink 2s steps(1, end) infinite;
+}
+.nw-s-moss .nw-sec {
+  font-size: 0.44em;
+  opacity: 0.7;
+}
+.nw-s-moss .nw-date {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  opacity: 0.72;
+}
+.nw-s-moss .nw-tag {
+  display: block;
+  order: -1;
+  align-self: flex-start;
+  margin-bottom: 3px;
+  color: var(--accent);
+  letter-spacing: 0.26em;
+  text-shadow: 0 0 10px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.nw-s-moss .nw-accent {
+  left: 16px;
+  right: 16px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--accent) 30% 70%, transparent);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.nw-s-moss .nw-kind {
+  font-size: 8px;
+  letter-spacing: 0.22em;
+  color: var(--accent);
+}
+.nw-s-moss .nw-orn::before {
+  content: "";
+  position: absolute;
+  right: -46%;
+  top: -46%;
+  width: 190%;
+  height: 190%;
+  border-radius: 50%;
+  background: repeating-conic-gradient(
+    from 0deg,
+    color-mix(in srgb, var(--accent) 45%, transparent) 0 1.2deg,
+    transparent 1.2deg 6deg
+  );
+  -webkit-mask: radial-gradient(
+    circle,
+    transparent 0 63%,
+    #000 63% 65%,
+    transparent 65% 74%,
+    #000 74% 75%,
+    transparent 75%
+  );
+  mask: radial-gradient(
+    circle,
+    transparent 0 63%,
+    #000 63% 65%,
+    transparent 65% 74%,
+    #000 74% 75%,
+    transparent 75%
+  );
+  opacity: 0.5;
+  animation: nw-spin 46s linear infinite;
+}
+.nw-s-moss .nw-orn::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 34%;
+  background: linear-gradient(
+    180deg,
+    transparent,
+    color-mix(in srgb, var(--accent) 14%, transparent) 65%,
+    transparent
+  );
+  animation: nw-sweep 7s ease-in-out infinite;
+}
+.nw-s-moss .nw-ring-num,
+.nw-s-moss .nw-weather-temp {
+  color: #a9ecff;
+  text-shadow: 0 0 14px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+@keyframes nw-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes nw-sweep {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(320%);
+  }
+}
+@keyframes nw-blink {
+  0%,
+  49% {
+    opacity: 0.9;
+  }
+  50%,
+  100% {
+    opacity: 0.28;
+  }
+}
+
+/* Only the glass card lifts on hover. A 2px rise under a borderless numeral
+   reads as a jitter against the wallpaper, and against an instrument window
+   it reads as a bug. */
+.nw-s-swiss:hover:not(.locked),
+.nw-s-hud:hover:not(.locked),
+.nw-s-press:hover:not(.locked),
+.nw-s-moss:hover:not(.locked) {
+  transform: none;
+}
+
+/* A dial face does not survive the flat languages: the plates are too small
+   and the ring decorates itself. Keep the dial for glass and press only. */
+.nw-s-swiss .nw-clock-dial,
+.nw-s-hud .nw-clock-dial,
+.nw-s-moss .nw-clock-dial {
+  justify-content: center;
+}
+/* Swiss on a bright wallpaper: the ink flips to near-black, so the halo has
+   to be a hint and not a glow, or the digits read as grey. */
+.nw-s-swiss[data-light="1"],
+.nw-s-swiss[data-light="1"] .nw-body {
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.45);
+}
+/* Paper date is type-set in a newspaper: CJK does not want 0.2em tracking. */
+.nw-s-press .nw-date {
+  letter-spacing: 0.07em;
+}
+.nw-s-press .nw-date .nw-dot {
+  margin-left: 8px;
+}
+
+/* MOSS rings: two concentric orbits drawn as crisp hairlines inside the panel
+   plus a slow breathing breath. A masked conic looked like noise at this
+   size; two ring gradients read as an instrument. */
+.nw-s-moss .nw-orn {
+  background:
+    radial-gradient(
+      118% 118% at 50% 50%,
+      transparent 0 47%,
+      color-mix(in srgb, var(--accent) 34%, transparent) 47% 47.9%,
+      transparent 47.9%
+    ),
+    radial-gradient(
+      118% 118% at 50% 50%,
+      transparent 0 66%,
+      color-mix(in srgb, var(--accent) 18%, transparent) 66% 66.7%,
+      transparent 66.7%
+    ),
+    radial-gradient(
+      118% 118% at 50% 50%,
+      color-mix(in srgb, var(--accent) 9%, transparent) 0 42%,
+      transparent 42%
+    );
+  animation: nw-breathe 6s ease-in-out infinite;
+}
+.nw-s-moss .nw-orn::before {
+  display: none;
+}
+@keyframes nw-breathe {
+  0%,
+  100% {
+    opacity: 0.75;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+/* Sysmon under the instrument faces: the sparkline is a chip-coloured slab on
+   a dark plate and reads as a hole in the panel, and the uptime line needs to
+   shrink so the bars keep their air. */
+.nw-s-moss .nw-spark {
+  display: none;
+}
+.nw-s-moss .nw-sys-rings {
+  justify-content: space-between;
+  gap: 6px;
+}
+.nw-s-moss .nw-sys-foot {
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  opacity: 0.7;
+}
+.nw-s-moss .nw-bar-head {
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+}
+.nw-s-hud .nw-spark {
+  background: transparent;
+  border-radius: 0;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  height: 20px;
+}
+.nw-s-hud .nw-spark-label {
+  top: 4px;
+}
+.nw-s-hud .nw-sys-foot {
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Swiss: the rule under the date is the only ornament, so it has to read. */
+.nw-s-swiss .nw-rule {
+  width: 58px;
+  opacity: 0.4;
+}
+.nw-s-swiss .nw-date {
+  letter-spacing: 0.22em;
+}
+
+/* Press keeps the controls out of the type unless the pointer is inside. */
+.nw-s-press .nw-ghost-corner {
+  opacity: 0;
+}
+.nw-s-press:hover .nw-ghost-corner {
+  opacity: 0.6;
+}
+
+/* A borderless clock has only two contrast tools: ink and halo. On a mid-grey
+   wallpaper neither white ink nor black ink wins outright, so the halo has to
+   carry the separation instead of the shadow being decoration. */
+.nw-s-swiss .nw-body {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 2px 14px rgba(0, 0, 0, 0.42);
+}
+.nw-s-swiss[data-light="1"] .nw-body {
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.55), 0 0 12px rgba(255, 255, 255, 0.45);
+}
+
+/* Swiss type is sized from the window, not from the config --------------------
+   The widget window *is* the widget, so the viewport equals its size: `vh`/`vw`
+   make the numerals follow a resize frame by frame with no JS, no state and no
+   config round trip. Before this, dragging the corner grew the window while the
+   digits stayed the size they had been at load — the corner read as dead. */
+.nw-s-swiss .nw-time {
+  font-size: min(66vh, 34vw);
+}
+.nw-s-swiss .nw-rule {
+  width: 9%;
+  max-width: 64px;
+  min-width: 30px;
+}
+.nw-s-swiss .nw-date {
+  font-size: clamp(11px, 1.45vw, 22px);
+}
+
+/* Swiss composition, second pass --------------------------------------------
+   The box and the content have to agree. With the numerals simply centred, a
+   tall box left a wide empty band under the date and the resize corner sat far
+   from anything visible, which read as "the frame is bigger than the content".
+   Now the numerals hold the top and the rule + date hold the bottom edge, so the
+   content spans the box; on hover the box itself gets a hairline so it is
+   obvious what the corner handle belongs to. */
+.nw-s-swiss .nw-body {
+  justify-content: flex-start;
+}
+.nw-s-swiss .nw-rule {
+  margin-top: auto;
+}
+.nw-s-swiss .nw-time {
+  font-size: min(70vh, 35vw, 340px);
+}
+.nw-s-swiss:hover {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+.nw-s-swiss[data-light="1"]:hover {
+  box-shadow: inset 0 0 0 1px rgba(16, 26, 40, 0.22);
+}

@@ -1,4 +1,7 @@
+use std::sync::{Arc, Mutex, OnceLock};
+
 use serde::{Deserialize, Serialize};
+use tauri::Manager;
 
 use crate::AppState;
 
@@ -45,6 +48,175 @@ impl Default for VideoCtrl {
         }
     }
 }
+/// 程序 3D 壁纸（GLB）的动画/镜头控制意图，与视频控制一样由 Rust 保存并广播，
+/// 设置面板与常驻壁纸 WebView 共用同一份状态。
+/// 单个程序壁纸（按 GLB 路径索引）的模型摆放：由桌面 HUD 的「模型」面板调整，
+/// 存进 nexdesk-config.json，切换壁纸/重启后仍保持。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProgramTransform {
+    /// 世界坐标水平偏移（+ 向右）。
+    pub pos_x: f32,
+    /// 世界坐标垂直偏移（+ 向上）。
+    pub pos_y: f32,
+    /// 绕 Y 轴旋转（度，0 = 模型默认正面）。
+    pub rot_y: f32,
+    /// 相对默认取景的缩放倍率（1 = 默认）。
+    pub scale: f32,
+}
+
+impl Default for ProgramTransform {
+    fn default() -> Self {
+        Self {
+            pos_x: 0.0,
+            pos_y: 0.0,
+            rot_y: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+impl ProgramTransform {
+    pub fn clamped(self) -> Self {
+        Self {
+            pos_x: self.pos_x.clamp(-2.5, 2.5),
+            pos_y: self.pos_y.clamp(-2.5, 2.5),
+            // 保持在 (-180, 180]：滑块两端是同一个朝向，避免数值无限增大。
+            rot_y: {
+                let mut v = self.rot_y % 360.0;
+                if v > 180.0 {
+                    v -= 360.0;
+                } else if v <= -180.0 {
+                    v += 360.0;
+                }
+                v
+            },
+            scale: self.scale.clamp(0.3, 3.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProgramCtrl {
+    pub playing: bool,
+    /// 0.25..=2.0 动画速度倍率。
+    pub speed: f32,
+    pub auto_rotate: bool,
+    /// 选中动作名；空串 = 自动待机。
+    pub clip: String,
+    /// 重置镜头按钮的递增代号，WebView 看到变化即复位相机。
+    pub camera_rev: u32,
+    /// 模型位置/旋转/缩放（每个程序壁纸单独记住）。
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub rot_y: f32,
+    pub scale: f32,
+}
+
+impl Default for ProgramCtrl {
+    fn default() -> Self {
+        Self {
+            playing: true,
+            speed: 1.0,
+            auto_rotate: false,
+            clip: String::new(),
+            camera_rev: 0,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            rot_y: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+impl ProgramCtrl {
+    pub fn transform(&self) -> ProgramTransform {
+        ProgramTransform {
+            pos_x: self.pos_x,
+            pos_y: self.pos_y,
+            rot_y: self.rot_y,
+            scale: self.scale,
+        }
+        .clamped()
+    }
+
+    pub fn set_transform(&mut self, t: ProgramTransform) {
+        let t = t.clamped();
+        self.pos_x = t.pos_x;
+        self.pos_y = t.pos_y;
+        self.rot_y = t.rot_y;
+        self.scale = t.scale;
+    }
+}
+
+/// 程序壁纸 WebView 扫到的动画片段（供设置面板下拉选择）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramClipInfo {
+    pub name: String,
+    pub duration: f32,
+    pub r#loop: bool,
+}
+
+/// One row of `<package>/clips/index.json` — the action library that ships next
+/// to a program wallpaper.
+///
+/// The list is what makes lazy loading possible: the picker is built from this
+/// JSON alone, and only the ONE clip the user actually plays is loaded from
+/// disk. The old code loaded all 703 sibling GLBs up front to find out their
+/// names, which is why a program wallpaper took tens of seconds to come alive.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipIndexEntry {
+    /// Path relative to the package root, e.g. `clips/xxx.glb`.
+    pub file: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub duration: f32,
+    #[serde(default)]
+    pub r#loop: bool,
+    /// Curated mirror metadata (viewer menu state, e.g. `Overview.OverviewIdle`).
+    #[serde(default)]
+    pub featured: bool,
+    #[serde(default)]
+    pub state: String,
+}
+
+/// `<package>/clips/index.json` for a `<package>/models/<file>.glb` wallpaper.
+pub fn clip_index_path(glb: &str) -> Option<std::path::PathBuf> {
+    let p = std::path::Path::new(glb);
+    let models = p.parent()?;
+    let package = models.parent()?;
+    let direct = package.join("clips").join("index.json");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    None
+}
+
+/// Read the action library, newest-first deduplicated by name. Missing file →
+/// empty list (a wallpaper without a clip package is legal).
+pub fn read_clip_index(glb: &str) -> Vec<ClipIndexEntry> {
+    let Some(path) = clip_index_path(glb) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        crate::blog(&format!("clips index: unreadable {}", path.display()));
+        return Vec::new();
+    };
+    match serde_json::from_str::<Vec<ClipIndexEntry>>(&text) {
+        Ok(mut list) => {
+            list.retain(|e| !e.file.is_empty());
+            list
+        }
+        Err(e) => {
+            crate::blog(&format!("clips index: parse failed {e}"));
+            Vec::new()
+        }
+    }
+}
 
 /// Mean luminance of a wallpaper, 0..=255 — the one number every surface
 /// agrees on to decide day or night ink.
@@ -64,30 +236,90 @@ pub fn luma_of(kind: &str, path: &str) -> Option<u8> {
         "color" => return color_luma(path),
         _ => return None,
     }
-    let stamp = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let key = format!("{path}|{stamp}");
-    if let Ok(c) = LUMA_CACHE.lock() {
-        if let Some((k, v)) = c.as_ref() {
-            if *k == key {
-                return *v;
-            }
-        }
-    }
-    let v = compute_luma(path);
-    if let Ok(mut c) = LUMA_CACHE.lock() {
-        *c = Some((key, v));
-    }
-    v
+    Some(sample(path)?.mean)
 }
 
-static LUMA_CACHE: std::sync::Mutex<Option<(String, Option<u8>)>> = std::sync::Mutex::new(None);
+struct LumaSample {
+    gray: image::GrayImage,
+    mean: u8,
+}
 
-fn compute_luma(path: &str) -> Option<u8> {
+struct SampleEntry {
+    path: String,
+    modified: std::time::SystemTime,
+    len: u64,
+    value: OnceLock<Option<Arc<LumaSample>>>,
+}
+
+static SAMPLE_CACHE: Mutex<Option<Arc<SampleEntry>>> = Mutex::new(None);
+
+fn sample(path: &str) -> Option<Arc<LumaSample>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let len = metadata.len();
+    // 锁内只选择缓存项；切到另一张图不必等待旧图解码。
+    let entry = {
+        let mut cache = SAMPLE_CACHE.lock().ok()?;
+        if !cache
+            .as_ref()
+            .is_some_and(|e| e.path == path && e.modified == modified && e.len == len)
+        {
+            *cache = Some(Arc::new(SampleEntry {
+                path: path.to_owned(),
+                modified,
+                len,
+                value: OnceLock::new(),
+            }));
+        }
+        Arc::clone(cache.as_ref()?)
+    };
+    entry
+        .value
+        .get_or_init(|| decode_sample(path).map(Arc::new))
+        .clone()
+}
+
+/// Mean luma of the wallpaper *under* a screen rectangle, given in screen px.
+/// Fractions are resolved against the virtual desktop so a widget in the
+/// bottom-right corner reads the bright part of the picture, not the average.
+/// `None` for videos and web wallpapers: no stable frame to sample.
+pub fn luma_region(kind: &str, path: &str, x: f64, y: f64, w: f64, h: f64) -> Option<u8> {
+    if path.is_empty() || path.starts_with("http") {
+        return None;
+    }
+    match kind {
+        "image" | "system_image" => {}
+        "color" => return color_luma(path),
+        _ => return None,
+    }
+    let sample = sample(path)?;
+    let small = &sample.gray;
+    let (vx, vy, vw, vh) = crate::platform::monitors::virtual_bounds();
+    let (vx, vy) = (vx as f64, vy as f64);
+    let (vw, vh) = (vw.max(1) as f64, vh.max(1) as f64);
+    let fw = small.width() as f64;
+    let fh = small.height() as f64;
+    // The wallpaper may not fill the screen (Explore keeps the aspect and
+    // crops), so clamp rather than trust the caller's numbers.
+    let x0 = (((x - vx) / vw) * fw).clamp(0.0, fw - 1.0) as u32;
+    let y0 = (((y - vy) / vh) * fh).clamp(0.0, fh - 1.0) as u32;
+    let x1 = (((x - vx + w.max(1.0)) / vw) * fw).clamp(1.0, fw) as u32;
+    let y1 = (((y - vy + h.max(1.0)) / vh) * fh).clamp(1.0, fh) as u32;
+    let mut sum: u64 = 0;
+    let mut n: u64 = 0;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            sum += small.get_pixel(px, py).0[0] as u64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    Some((sum / n) as u8)
+}
+
+fn decode_sample(path: &str) -> Option<LumaSample> {
     let img = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -100,7 +332,8 @@ fn compute_luma(path: &str) -> Option<u8> {
     if n == 0 {
         return None;
     }
-    Some((small.pixels().map(|p| p.0[0] as u64).sum::<u64>() / n) as u8)
+    let mean = (small.pixels().map(|p| p.0[0] as u64).sum::<u64>() / n) as u8;
+    Some(LumaSample { gray: small, mean })
 }
 
 /// `#rrggbb` (the solid-fill wallpaper kind).
@@ -142,6 +375,7 @@ pub fn apply(
         "video" => "video",
         "image" => "image",
         "web" => "web",
+        "program" => "program",
         "gradient" => "gradient",
         other => return Err(format!("不支持的壁纸类型: {other}")),
     };
@@ -152,7 +386,7 @@ pub fn apply(
         normalize_fs_path(&request.path)?
     };
 
-    if kind == "image" || kind == "video" {
+    if kind == "image" || kind == "video" || kind == "program" {
         if !path.starts_with("http") && !std::path::Path::new(&path).exists() {
             return Err(format!("文件不存在: {path}"));
         }
@@ -177,9 +411,26 @@ pub fn apply(
         }
         crate::emit_wallpaper(app, &value);
         crate::platform::refresh_launchpad_corners(app);
+        sync_hud(app);
         return Ok(value);
     }
 
+    // A program wallpaper being switched away from keeps the model placement
+    // the user dragged in the HUD; switching back restores it.
+    let old_program = {
+        let wp = state.wallpaper.lock().unwrap();
+        if wp.current.kind == "program" && !wp.current.path.is_empty() {
+            Some(wp.current.path.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(ref old_path) = old_program {
+        if kind != "program" || old_path != &path {
+            let t = state.program.lock().unwrap().transform();
+            crate::config::save_program_transform(old_path, t);
+        }
+    }
     let payload = WallpaperPayloadDto {
         kind: kind.to_string(),
         path: path.clone(),
@@ -188,12 +439,33 @@ pub fn apply(
         let mut wp = state.wallpaper.lock().unwrap();
         wp.current = payload.clone();
     }
+    if kind == "program" {
+        let same = old_program.as_deref() == Some(path.as_str());
+        let ctrl = {
+            let mut guard = state.program.lock().unwrap();
+            if !same {
+                // 新模型不能沿用上一个壁纸选中的动作名；重新按待机优先级挑选，
+                // 并从 config 恢复这个壁纸上次的模型摆放。
+                guard.clip.clear();
+                guard.set_transform(crate::config::load_program_transform(&path));
+            }
+            guard.clone()
+        };
+        crate::emit_program(app, &ctrl);
+    }
     let value = serde_json::to_value(&payload).map_err(|e| e.to_string())?;
     // Image on the engine layer: sync the OS wallpaper too. Any sub-pixel
     // leak around the window then shows the SAME picture instead of the
     // stale first wallpaper (the "residual seam" users saw).
     if kind == "image" {
         let _ = crate::platform::set_system_wallpaper(&path);
+    }
+    // The engine WebView must exist before `show_engine_wallpaper` places it.
+    // The startup restore path calls `apply` directly (not the `wallpaper_apply`
+    // Tauri command), so the command-side `ensure_wallpaper` is bypassed and the
+    // window was never created for a video/web/program item restored at boot.
+    if kind == "video" || kind == "web" || kind == "program" {
+        crate::platform::ensure_wallpaper(app)?;
     }
     if kind == "video" {
         // A new clip starts from the default intent — a pause or mute left over
@@ -208,7 +480,16 @@ pub fn apply(
     crate::emit_wallpaper(app, &value);
     crate::platform::show_engine_wallpaper(app, state)?;
     crate::platform::refresh_launchpad_corners(app);
+    sync_hud(app);
     Ok(value)
+}
+
+/// Keep the on-wallpaper control bar in step with what is on the desktop.
+/// Window work must happen on the main thread, and `apply` runs inside
+/// `spawn_blocking` (SPI/registry are too slow for the IPC thread).
+fn sync_hud(app: &tauri::AppHandle) {
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || crate::hud_window::sync(&app2));
 }
 
 /// Is `candidate` one of the images NexDesk itself applies (i.e. under the
@@ -256,6 +537,26 @@ pub fn ensure_default_wallpaper(app: &tauri::AppHandle) {
             }
         }
     }
+    // Restore the last shown sequence item first — this may be an image, video,
+    // web page or a local program (3D) wallpaper. Only when the sequence has no
+    // usable current item do we fall back to a random image from the directory.
+    let current = cfg.sequence.get(cfg.current_index).cloned();
+    if let Some(item) = current {
+        let exists = !item.path.is_empty() && std::path::Path::new(&item.path).exists();
+        if exists {
+            let Some(state) = app.try_state::<AppState>() else { return; };
+            let req = crate::ApplyWallpaperRequest {
+                kind: item.kind.clone(),
+                path: item.path.clone(),
+            };
+            match apply(app, &state, req) {
+                Ok(_) => crate::blog(&format!("startup wallpaper restored: {}", item.name)),
+                Err(e) => crate::blog(&format!("startup wallpaper restore failed: {e}")),
+            }
+            return;
+        }
+    }
+
     let dir = cfg.image_dir.trim().to_string();
     let picked = if dir.is_empty() {
         None
@@ -336,6 +637,30 @@ fn pick_random_image(dir: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::is_our_wallpaper;
+
+    #[test]
+    fn concurrent_luma_requests_share_the_same_sample() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../examples/test-wallpaper.bmp"
+        );
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        super::sample(path).unwrap()
+                    })
+                })
+                .collect();
+            let samples: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            assert!(samples
+                .iter()
+                .all(|s| std::sync::Arc::ptr_eq(s, &samples[0])));
+            assert_eq!(super::luma_of("image", path), Some(samples[0].mean));
+        });
+    }
 
     #[test]
     fn an_image_from_our_directory_is_rejected_as_original() {

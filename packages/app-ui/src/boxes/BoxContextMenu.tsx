@@ -9,6 +9,7 @@ import {
   iconSizeOf,
   nextIconSize,
   type BoxFilter,
+  type BoxTab,
   type BoxTheme,
   type CtxMenu,
   type DesktopBox,
@@ -32,6 +33,37 @@ import {
 //    desktop — visible but unclickable.
 // ---------------------------------------------------------------------------
 
+/// One entry of the real Windows shell menu, read from IContextMenu by the
+/// `shell_context_verbs` command. `children` non-empty = a submenu (Open with /
+/// Send to), expanded inline so nothing is clipped by the menu's scroll box.
+type NativeVerb = {
+  offset: number;
+  verb: string;
+  label: string;
+  separator: boolean;
+  disabled: boolean;
+  children: NativeVerb[];
+};
+
+// The box menu already curates these, so drop the native duplicates rather than
+// showing two 打开 / 重命名 / 删除. The box's 删除 keeps the #74 progress icon and
+// 重命名 uses the in-WebView prompt (the native rename verb needs a shell view).
+const NATIVE_SKIP = new Set(["open", "rename", "delete"]);
+
+function filterNative(verbs: NativeVerb[]): NativeVerb[] {
+  const out: NativeVerb[] = [];
+  for (const v of verbs) {
+    if (v.separator) {
+      if (out.length === 0 || out[out.length - 1].separator) continue;
+      out.push(v);
+    } else if (!NATIVE_SKIP.has(v.verb)) {
+      out.push(v);
+    }
+  }
+  while (out.length && out[out.length - 1].separator) out.pop();
+  return out;
+}
+
 export function ContextMenu(props: {
   state: NonNullable<CtxMenu>;
   boxes: DesktopBox[];
@@ -52,10 +84,34 @@ export function ContextMenu(props: {
     fromBottom: false,
   });
 
+  // Native shell verbs for the right-clicked file. Fetched async so the box's
+  // own actions paint immediately; the shell menu appends when it arrives.
+  const itemPath = state.kind === "item" ? state.path : null;
+  const [nativeVerbs, setNativeVerbs] = useState<NativeVerb[]>([]);
+  useEffect(() => {
+    if (!itemPath) {
+      setNativeVerbs([]);
+      return;
+    }
+    let alive = true;
+    setNativeVerbs([]);
+    void invoke<NativeVerb[]>("shell_context_verbs", { path: itemPath })
+      .then((r) => {
+        if (alive) setNativeVerbs(r || []);
+      })
+      .catch(() => {
+        if (alive) setNativeVerbs([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [itemPath]);
+
   // Measure after mount, then place. `offsetWidth/Height` rather than
   // `getBoundingClientRect`: the arrival animation starts at `scale(.962)`, so
   // a rect read would report a menu 4% smaller than it ends up and the clamp
-  // would be off by that much.
+  // would be off by that much. Re-runs when the native verbs land, since they
+  // make the menu taller and it may now need to flip above the cursor.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -78,7 +134,7 @@ export function ContextMenu(props: {
       }
     }
     setPos({ left, top, fromBottom });
-  }, [state.x, state.y, state.kind]);
+  }, [state.x, state.y, state.kind, nativeVerbs]);
 
   // Dismiss on any click that is not on the menu. Capture phase, because the
   // box under the cursor stops propagation in its own pointer-down handler —
@@ -160,10 +216,12 @@ export function ContextMenu(props: {
         const t = window.prompt("盒子名称", box.title);
         if (t && t.trim()) patchBox(box.id, { title: t.trim() });
       }),
-      item("🗂", "按文件类型拆分子盒子", () => {
-        // One child box per family present in this folder, each carrying a
-        // `filter` so it only lists that family. Nothing is moved on disk: the
-        // children are views over the same folder.
+      item("🗂", "按文件类型拆分标签页", () => {
+        // Browser-style tabs INSIDE this box: one "全部" tab plus one tab per
+        // file family present in the folder, all over the SAME folder and
+        // distinguished by `filter`. Nothing moves on disk and no new boxes are
+        // created — the families are views, switchable from the tab strip and
+        // draggable out / reordered / merged like browser tabs.
         void (async () => {
           const r = await invoke<{ items: FileItem[] }>("folder_list", { path: dir });
           const counts = new Map<string, number>();
@@ -180,32 +238,21 @@ export function ContextMenu(props: {
             "archive",
             "exe",
           ];
-          const cur = await invoke<{ boxes: DesktopBox[] }>("boxes_get");
-          const next = [...(cur.boxes || [])];
-          let placed = 0;
-          for (const kind of order) {
-            const n = counts.get(kind) ?? 0;
-            if (!n) continue;
-            next.push({
-              id: `box-${Date.now()}-${kind}`,
-              title: `${box.title} · ${FILTER_LABEL[kind]}`,
+          const families = order.filter((kind) => (counts.get(kind) ?? 0) > 0);
+          if (families.length === 0) return;
+          // Preserve merged tabs that point at OTHER folders; only the current
+          // folder's view is re-split into families.
+          const others = (box.tabs || []).filter((t) => t.folder !== box.folder);
+          const tabs: BoxTab[] = [
+            { title: "全部", folder: box.folder, filter: "" },
+            ...families.map((kind) => ({
+              title: FILTER_LABEL[kind],
               folder: box.folder,
               filter: kind,
-              x: box.x,
-              y: box.y + box.h + 18 + placed * 26,
-              w: Math.min(box.w, 320),
-              h: Math.min(box.h, 240),
-              layout: "icons",
-              visible: true,
-              sortBy: "name",
-              sortAsc: true,
-              collapsed: false,
-              accent: box.accent,
-            });
-            placed += 1;
-          }
-          if (!placed) return;
-          await invoke("boxes_save", { boxes: { boxes: next, layerEnabled: true } });
+            })),
+            ...others,
+          ];
+          patchBox(box.id, { tabs, filter: "" });
           onChange(box.id);
         })().catch(() => undefined);
       }),
@@ -255,6 +302,15 @@ export function ContextMenu(props: {
         true,
       ),
     );
+    // Merge the real Windows shell verbs (copy / cut / paste / Open with /
+    // Send to / Properties / shell extensions) below the box's own actions.
+    const merged = filterNative(nativeVerbs);
+    if (merged.length) {
+      rows.push(sep("native"));
+      merged.forEach((v, i) => {
+        rows.push(<NativeVerbRow key={`nv${i}`} verb={v} path={p} close={close} />);
+      });
+    }
   } else {
     rows.push(
       item("📁", "新建文件夹", () => {
@@ -286,5 +342,67 @@ export function ContextMenu(props: {
     >
       {rows}
     </div>
+  );
+}
+
+/// A native shell verb. Leaves invoke through the shell (so Properties / Open
+/// with / extensions behave exactly as in Explorer); submenu parents expand
+/// their children inline, indented, inside the same scrolling glass menu.
+function NativeVerbRow(props: {
+  verb: NativeVerb;
+  path: string;
+  close: () => void;
+  depth?: number;
+}) {
+  const { verb, path, close, depth = 0 } = props;
+  const [open, setOpen] = useState(false);
+  if (verb.separator) return <div className="nx-menu__sep" />;
+  const hasChildren = verb.children.length > 0;
+  return (
+    <>
+      <button
+        type="button"
+        className="nx-menu__item"
+        disabled={verb.disabled}
+        style={depth ? { paddingLeft: 9 + depth * 14 } : undefined}
+        onClick={() => {
+          if (hasChildren) {
+            setOpen((o) => !o);
+            return;
+          }
+          void invoke("shell_invoke_verb", {
+            path,
+            offset: verb.offset,
+            verb: verb.verb,
+          }).catch(() => undefined);
+          close();
+        }}
+      >
+        <span style={{ flex: 1, minWidth: 0 }}>{verb.label}</span>
+        {hasChildren && (
+          <span
+            aria-hidden="true"
+            style={{
+              opacity: 0.6,
+              transform: open ? "rotate(90deg)" : "none",
+              transition: "transform 120ms",
+            }}
+          >
+            ›
+          </span>
+        )}
+      </button>
+      {hasChildren &&
+        open &&
+        verb.children.map((c, i) => (
+          <NativeVerbRow
+            key={`${c.label}${c.offset}${i}`}
+            verb={c}
+            path={path}
+            close={close}
+            depth={depth + 1}
+          />
+        ))}
+    </>
   );
 }

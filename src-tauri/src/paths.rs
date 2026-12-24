@@ -74,3 +74,47 @@ pub fn thumb_dir() -> PathBuf {
 pub fn ensure_dir() -> std::io::Result<()> {
     std::fs::create_dir_all(root())
 }
+
+/// A directory this process can really write into: `%TEMP%` when it answers,
+/// then the data root, then the folder the executable lives in.
+///
+/// `%TEMP%` is the obvious place for scratch files, but it is not a promise.
+/// A launch can land in an integrity level that is not allowed to write *up* —
+/// measured with a process running Low, because the exe had inherited a Low
+/// mandatory label from its own folder — and then every artifact that lives in
+/// `%TEMP%` or the data root fails *quietly*: the debug log stays empty, the
+/// tray helper script is never written, and a live process looks dead. The
+/// data root is where the config already survives; the executable's folder is
+/// where the process itself demonstrably can write, since it was loaded from
+/// it. First one that accepts a file wins.
+pub fn work_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let temp = std::env::temp_dir();
+        let root = root();
+        let _ = std::fs::create_dir_all(&root);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        for cand in [Some(temp.clone()), Some(root), exe_dir].into_iter().flatten() {
+            if writable(&cand) {
+                return cand;
+            }
+        }
+        temp
+    })
+    .clone()
+}
+
+/// Does a write actually land here? `metadata().is_dir()` is not enough: a
+/// directory can exist and still refuse us.
+fn writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join("nexdesk-writable.probe");
+    match std::fs::write(&probe, b"1") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}

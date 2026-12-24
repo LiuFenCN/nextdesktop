@@ -163,14 +163,14 @@ export function WeatherPage(props: Props) {
             onChange={(e) => props.onTaskbarMode(e.target.value)}
           >
             <option value="off">默认(系统外观)</option>
-            <option value="key">全透明(图标不变淡)</option>
-            <option value="keyblur">毛玻璃(图标不变淡)</option>
-            <option value="hidden">整条隐形(图标一起消失)</option>
+            <option value="key">全透明(保图标 · 本机待系统开放)</option>
+            <option value="keyblur">毛玻璃(系统模糊)</option>
           </select>
         </label>
         <span className="hint" style={{ alignSelf: "center", maxWidth: 430 }}>
-          前两项只把任务栏那条底色抠掉,图标/时钟/托盘按原样画,所以不会跟着变淡。
-          毛玻璃靠系统的模糊背景,部分 Win11 版本会拒绝,拒绝了就自动退回全透明。
+          全透明已经不会再动任务栏:本机 Win11 把底色和图标画在同一张合成面,只裁底色必然连图标一起消失。
+          实测过的接口(WCA 四态×6 组、DWM 四种背景、色键、区域裁剪)全部无效或牺牲图标,所以这一档现在只保图标、不改外观。
+          <br />毛玻璃:保留任务栏,向系统申请模糊背景,部分 Win11 版本会拒绝。
         </span>
       </div>
       {props.lastWeather && (

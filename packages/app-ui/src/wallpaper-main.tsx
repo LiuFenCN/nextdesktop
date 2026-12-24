@@ -11,10 +11,13 @@ import {
   type OccluderRect,
 } from "@nexdesk/shared";
 import { BoxesLayer } from "./boxes-layer";
+import { WidgetsLayer } from "./widgets/widget-layer";
+import { ProgramWallpaper } from "./program-wallpaper";
 import "./glass.css";
+import { bootTheme } from "./theme-boot";
 
 type WallpaperPayload = {
-  kind: "none" | "image" | "video" | "web" | "gradient" | "system_image" | "color";
+  kind: "none" | "image" | "video" | "web" | "program" | "gradient" | "system_image" | "color";
   path: string;
 };
 
@@ -55,7 +58,13 @@ function WallpaperView() {
   const [imgError, setImgError] = useState<string>("");
   const [fxInfo, setFxInfo] = useState("fx: boot");
   const [layerEnabled, setLayerEnabled] = useState(false);
+  // Widgets are a separate layer with their own on/off switch, but they share
+  // this window and the same content-hide toggle.
+  const [widgetsEnabled, setWidgetsEnabled] = useState(false);
   const [iconsHidden, setIconsHidden] = useState(true);
+  // Double-clicking blank wallpaper hides the desktop's *content* (the boxes),
+  // not Explorer's icon layer — hiding icons here would blank the wallpaper.
+  const [contentHidden, setContentHidden] = useState(false);
   const fxConfigRef = useRef<FxConfig>(DEFAULT_FX_CONFIG);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -65,6 +74,16 @@ function WallpaperView() {
     volume: 100,
   });
   const [videoFrozen, setVideoFrozen] = useState(false);
+
+  const patchVideo = (patch: { playing?: boolean; muted?: boolean; volume?: number }) => {
+    setVideoCtrl((prev) => ({ ...prev, ...patch }));
+    void invoke<{ playing: boolean; muted: boolean; volume: number }>(
+      "wallpaper_video_set",
+      patch,
+    )
+      .then((c) => setVideoCtrl(c))
+      .catch(() => undefined);
+  };
 
   const mediaSrc = useMemo(() => toDisplaySrc(payload.path), [payload.path]);
   // With native icons hidden, drawing the image here is both safe and much
@@ -81,10 +100,33 @@ function WallpaperView() {
     !!mediaSrc;
   const drawWallpaperBackground = layerEnabled && iconsHidden;
 
+  const [light, setLight] = useState(false);
   useEffect(() => {
-    void invoke<WallpaperPayload>("wallpaper_current")
-      .then(setPayload)
-      .catch(() => undefined);
+    let active = true;
+    let revision = 0;
+    const refreshTone = (expected: number) => {
+      void invoke<number | null>("theme_luma").then((luma) => {
+        if (!active || revision !== expected) return;
+        const tone = toneOfLuma(luma);
+        setLight(tone === "light");
+        document.documentElement.dataset.tone = tone;
+      }).catch(() => undefined);
+    };
+    const unWp = listen<WallpaperPayload>("wallpaper://changed", (e) => {
+      if (!active) return;
+      setPayload(e.payload);
+      setImgError("");
+      refreshTone(++revision);
+    });
+    // 先订阅再读启动快照，切换事件不能被迟到的初始值覆盖。
+    const loadInitial = () => {
+      if (!active || revision !== 0) return;
+      refreshTone(0);
+      void invoke<WallpaperPayload>("wallpaper_current").then((current) => {
+        if (active && revision === 0) setPayload(current);
+      }).catch(() => undefined);
+    };
+    void unWp.then(loadInitial, loadInitial);
     void invoke<{ playing: boolean; muted: boolean; volume: number }>(
       "wallpaper_video_get",
     )
@@ -99,13 +141,15 @@ function WallpaperView() {
       layerEnabled?: boolean;
       hideIcons?: boolean;
       iconsHidden?: boolean;
+      contentHidden?: boolean;
     }>("boxes_get")
       .then((r) => {
         void invoke("page_log", {
-          msg: `[wallpaper-page] boxes_get layer=${r.layerEnabled} hideIcons=${r.hideIcons} iconsHidden=${r.iconsHidden}`,
+          msg: `[wallpaper-page] boxes_get layer=${r.layerEnabled} hideIcons=${r.hideIcons} iconsHidden=${r.iconsHidden} contentHidden=${r.contentHidden}`,
         }).catch(() => {});
         setLayerEnabled(r.layerEnabled === true);
         setIconsHidden(r.iconsHidden !== false);
+        setContentHidden(r.contentHidden === true);
       })
       .catch((e) => {
         void invoke("page_log", {
@@ -113,10 +157,6 @@ function WallpaperView() {
         }).catch(() => {});
       });
 
-    const unWp = listen<WallpaperPayload>("wallpaper://changed", (e) => {
-      setPayload(e.payload);
-      setImgError("");
-    });
     const unFx = listen<FxConfig>("fx://config", (e) => {
       fxConfigRef.current = { ...DEFAULT_FX_CONFIG, ...e.payload };
     });
@@ -126,11 +166,27 @@ function WallpaperView() {
         setLayerEnabled(e.payload.layerEnabled === true);
       },
     );
+    // Widgets no longer render inside this surface: each one owns a native
+    // window (`widget.html` + `widget_windows.rs`). Turning the in-page layer
+    // on here would paint a second copy as soon as the box layer brings this
+    // window back up.
+    setWidgetsEnabled(false);
+    const unWidgets = listen<{ layerEnabled?: boolean }>("widgets://state", () => {
+      setWidgetsEnabled(false);
+    });
     const unIcons = listen<{ hidden?: boolean }>("desktop://icons", (e) => {
       const hidden = e.payload?.hidden === true;
       setIconsHidden(hidden);
       void invoke("page_log", {
         msg: `[wallpaper-page] desktop icons ${hidden ? "hidden" : "visible"} — background ${hidden ? "painted" : "transparent"}`,
+      }).catch(() => {});
+    });
+    // Content toggle: the wallpaper stays painted, only the boxes go away.
+    const unContent = listen<{ hidden?: boolean }>("desktop://content", (e) => {
+      const hidden = e.payload?.hidden === true;
+      setContentHidden(hidden);
+      void invoke("page_log", {
+        msg: `[wallpaper-page] desktop content ${hidden ? "hidden" : "shown"} — background still painted`,
       }).catch(() => {});
     });
     const unVideo = listen<{ playing: boolean; muted: boolean; volume: number }>(
@@ -142,36 +198,15 @@ function WallpaperView() {
     );
 
     return () => {
-      void unWp.then((f) => f());
+      active = false;
+      void unWp.then((f) => f()).catch(() => undefined);
       void unFx.then((f) => f());
       void unBoxes.then((f) => f());
+      void unWidgets.then((f) => f());
       void unIcons.then((f) => f());
+      void unContent.then((f) => f());
       void unVideo.then((f) => f());
       void unSuspend.then((f) => f());
-    };
-  }, []);
-
-  // Day/night for everything on this window. The launchpad can average a
-  // snapshot of the desktop because it captures while hidden; the wallpaper
-  // window is on screen permanently, so a capture would photograph the boxes
-  // themselves. Rust averages the wallpaper file instead and hands back one
-  // number, which keeps the boxes, their menus and the dock on the same tone.
-  const [light, setLight] = useState(false);
-  useEffect(() => {
-    const pull = () =>
-      void invoke<number | null>("theme_luma")
-        .then((l) => {
-          const tone = toneOfLuma(l);
-          setLight(tone === "light");
-          // The surfaces with no React state of their own — the box context
-          // menu, the scrollbars — key off this instead of being prop-drilled.
-          document.documentElement.dataset.tone = tone;
-        })
-        .catch(() => undefined);
-    pull();
-    const un = listen<WallpaperPayload>("wallpaper://changed", pull);
-    return () => {
-      void un.then((f) => f());
     };
   }, []);
 
@@ -243,12 +278,22 @@ function WallpaperView() {
           topEdges: [{ x1: b.x, x2: b.x + b.w }],
           bottomEdges: [{ x1: b.x, x2: b.x + b.w }],
         }));
+        // Widgets are the same kind of solid panel, one layer down.
+        const widgetOccluders = (window.__nexdeskWidgetRects || []).map((b) => ({
+          x: b.x,
+          y: b.y,
+          w: b.w,
+          h: b.h,
+          kind: "box" as const,
+          topEdges: [{ x1: b.x, x2: b.x + b.w }],
+          bottomEdges: [{ x1: b.x, x2: b.x + b.w }],
+        }));
         fxConfigRef.current = {
           ...fxConfigRef.current,
-          occluders: [...scaled.occluders, ...boxOccluders],
+          occluders: [...scaled.occluders, ...boxOccluders, ...widgetOccluders],
           taskbarHeight: scaled.taskbarHeight,
         };
-        window.__occState = `ok:${scaled.occluders.length}+${boxOccluders.length}`;
+        window.__occState = `ok:${scaled.occluders.length}+${boxOccluders.length}+${widgetOccluders.length}`;
       } catch (e) {
         window.__occState = `err:${String(e).slice(0, 60)}`;
         /* occluders are best-effort */
@@ -307,6 +352,8 @@ function WallpaperView() {
             background: payload.path || "#ff2d2d",
           }}
         />
+      ) : payload.kind === "program" && mediaSrc ? (
+        <ProgramWallpaper src={mediaSrc} rawPath={payload.path} />
       ) : payload.kind === "video" && mediaSrc ? (
         <video
           ref={videoRef}
@@ -347,7 +394,16 @@ function WallpaperView() {
         }}
       />
 
-      <BoxesLayer enabled={layerEnabled} light={light} />
+      {/* 视频/程序的播放控件不画在这里：本窗口整块 `set_ignore_cursor_events(true)`
+          （桌面图标、右键菜单、穿透点击都依赖它），所以画面上的按钮永远点不到。
+          控件在独立的底部 HUD 小窗口里（hud.html + hud_window.rs）。 */}
+
+      <WidgetsLayer enabled={widgetsEnabled && !contentHidden} light={light} />
+
+      {/* Boxes are their own windows now (box_windows.rs), so this page must
+          not paint a second copy of them on the full-screen surface — that is
+          exactly what used to cover the desktop icons. */}
+      <BoxesLayer enabled={false} light={light} />
 
       {/* 左上角常驻调试条换成「只在失败时出现」的错误条：fps/preset/遮挡物这些
           数字现在由 `--selftest` 和 %TEMP%\nexdesk-boxes-debug.log 提供，桌面上
@@ -393,3 +449,5 @@ declare global {
     __occState?: string;
   }
 }
+
+bootTheme();

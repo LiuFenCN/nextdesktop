@@ -1,0 +1,2 @@
+
+{vec2 Q2op=vec2(vMapUv.x,1.0-vMapUv.y)*Ql2a.xy+Ql2a.zw;vec4 s=texture2D(Qgmp,vec2(Q2op.x,1.0-Q2op.y));float e=0.5-s.r;float Qou5=max(length(vec2(dFdx(e),dFdy(e))),1e-6);float Q75k=clamp((abs(Qdne)-Qt1n.x)/(Qt1n.y-Qt1n.x),0.0,1.0);float line=clamp(0.5-mix(e,e/Qou5,Q75k),0.0,1.0);float w=clamp((diffuseColor.a*Qm03+s.a)*Q4qs.a,0.0,1.0);diffuseColor.rgb+=line*Q4qs.rgb*w*s.a*Qql9;}

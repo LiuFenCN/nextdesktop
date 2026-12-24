@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { LogicalSize } from "@tauri-apps/api/dpi";
 import { listen } from "@tauri-apps/api/event";
 import type React from "react";
 import {
@@ -13,11 +15,10 @@ import {
   MIN_H,
   MIN_W,
   SAVE_DEBOUNCE,
-  matchesFilter,
   parentOf,
   sameBox,
-  sortItems,
   stepIconSize,
+  type BoxFilter,
   type BoxTheme,
   type CtxMenu,
   type DesktopBox,
@@ -29,7 +30,27 @@ import { ContextMenu } from "./boxes/BoxContextMenu";
 
 export type { DesktopBox, FileItem } from "./boxes/model";
 
-export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boolean }) {
+// Stable empty reference: a box with no rows loaded yet must not get a fresh
+// [] every render, or memo(BoxView) would re-render it on every drag frame.
+const EMPTY_FILES: FileItem[] = [];
+
+export function BoxesLayer({
+  enabled,
+  light,
+  only,
+  surface = true,
+}: {
+  enabled: boolean;
+  light?: boolean;
+  /** Paint one box only, inside its own per-box window (`box.html?id=…`). */
+  only?: string;
+  /**
+   * `true` = the old full-screen layer that reports hit-test rects to Rust.
+   * `false` = this page *is* one box's window: the rect is the window, so
+   * nothing is reported and moves/resizes go through the native window.
+   */
+  surface?: boolean;
+}) {
   const [boxes, setBoxes] = useState<DesktopBox[]>([]);
   const [theme, setTheme] = useState<BoxTheme>(DEFAULT_THEME);
   const [filesMap, setFilesMap] = useState<Record<string, FileItem[]>>({});
@@ -41,6 +62,12 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
   const [dragCount, setDragCount] = useState(0);
   const [dragPos, setDragPos] = useState<{ x: number; y: number } | null>(null);
   const [mergeTarget, setMergeTarget] = useState<string | null>(null);
+  // The box currently being moved/resized. Drives `live` (no size transition)
+  // and is the only box whose geometry changes per frame.
+  const [interactId, setInteractId] = useState<string | null>(null);
+  // True while a tab is being dragged: reveals a full-screen drop catcher so a
+  // tab released on empty desktop splits out into its own box.
+  const [tabDragging, setTabDragging] = useState(false);
   const saveTimer = useRef<number | null>(null);
   const rectsTimer = useRef<number | null>(null);
   const dragRef = useRef<{ id: string; x: number; y: number; w: number; h: number } | null>(null);
@@ -75,10 +102,10 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
     if (!dir) return;
     try {
       const r = await invoke<{ items: FileItem[] }>("folder_list", { path: dir });
-      // A sub-classified box only shows its own family; the filter is applied
-      // here rather than in Rust so toggling it needs no round trip.
-      const items = (r.items || []).filter((it) => matchesFilter(it, box.filter));
-      setFilesMap((prev) => ({ ...prev, [box.id]: items.slice(0, 300) }));
+      // Cache the WHOLE folder, not one family: a type-split box switches its
+      // filter per tab, and re-listing the disk on every tab click was slow and
+      // needless. BoxView filters this cached list in memory (instant tabs).
+      setFilesMap((prev) => ({ ...prev, [box.id]: (r.items || []).slice(0, 600) }));
       setCwd((prev) => ({ ...prev, [box.id]: dir }));
     } catch {
       setFilesMap((prev) => ({ ...prev, [box.id]: [] }));
@@ -127,15 +154,29 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
     };
   }, []);
 
+  const persistNow = useCallback((next: DesktopBox[]) => {
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    void invoke("boxes_save", { boxes: { boxes: next, layerEnabled: true } }).catch(
+      () => undefined,
+    );
+  }, []);
+
   const patchBox = useCallback(
     (id: string, patch: Partial<DesktopBox>, save = true) => {
       setBoxes((prev) => {
         const next = prev.map((b) => (b.id === id ? { ...b, ...patch } : b));
-        if (save) persist(next);
+        if (save) {
+          // A collapse/expand changes the window's frame right away; waiting on
+          // the 300ms geometry debounce made the panel animate first and the
+          // native window jump a beat later (the WebView2 surface realloc hitch).
+          if ("collapsed" in patch) persistNow(next);
+          else persist(next);
+        }
         return next;
       });
     },
-    [persist],
+    [persist, persistNow],
   );
 
   useEffect(() => {
@@ -150,7 +191,8 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
             setTheme((prev) =>
               prev.opacity === next.opacity &&
               prev.blur === next.blur &&
-              prev.showTitle === next.showTitle
+              prev.showTitle === next.showTitle &&
+              prev.autoCollapse === next.autoCollapse
                 ? prev
                 : next,
             );
@@ -203,6 +245,27 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
     };
   }, [load]);
 
+  // The native resize ghost only persists the geometry; the window itself is
+  // resized here, from the page. Doing it from Rust left WebView2 painting at
+  // its old surface size, so the box came back half drawn.
+  useEffect(() => {
+    if (surface) return;
+    const own = getCurrentWebviewWindow().label.startsWith("box-")
+      ? getCurrentWebviewWindow().label.slice(4)
+      : "";
+    const un = listen<{ id: string; w: number; h: number }>("boxes://resized", (ev) => {
+      const p = ev.payload;
+      if (!p || p.id !== own) return;
+      void getCurrentWindow()
+        .setSize(new LogicalSize(p.w, p.h))
+        .catch(() => undefined);
+      patchBox(p.id, { w: p.w, h: p.h }, false);
+    });
+    return () => {
+      void un.then((f) => f());
+    };
+  }, [surface, patchBox]);
+
   // Re-list whenever a box points at a folder we have not actually loaded:
   // 进入子目录 / 切标签 / 首次加载都走这里。Keying on `filesMap[id] === undefined`
   // left the old folder's items on screen after a navigate, because the map
@@ -219,6 +282,7 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
   // Report hit-test rects to the Rust polling layer (debounced) and expose
   // them for the weather renderer so rain splashes on box tops too.
   useEffect(() => {
+    if (!surface) return;
     if (rectsTimer.current) window.clearTimeout(rectsTimer.current);
     rectsTimer.current = window.setTimeout(() => {
       const rects: Rect[] = enabled
@@ -234,7 +298,7 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
       window.__nexdeskBoxRects = rects;
       void invoke("boxes_report_rects", { rects }).catch(() => undefined);
     }, 120);
-  }, [boxes, enabled]);
+  }, [boxes, enabled, surface]);
 
   // Popups (context menu, tab picker) are anchored at the cursor and reach
   // outside every box rect, so the Rust hit test would hand those pixels to
@@ -243,14 +307,15 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
   // which is exactly what a modal menu should do.
   const menuOpen = ctx !== null || mergeTarget !== null;
   useEffect(() => {
+    if (!surface) return;
     void invoke("boxes_set_menu_open", { on: menuOpen }).catch(() => undefined);
-  }, [menuOpen]);
-  useEffect(
-    () => () => {
+  }, [menuOpen, surface]);
+  useEffect(() => {
+    if (!surface) return;
+    return () => {
       void invoke("boxes_set_menu_open", { on: false }).catch(() => undefined);
-    },
-    [],
-  );
+    };
+  }, [surface]);
 
   const navigate = useCallback(
     (b: DesktopBox, dir: string) => {
@@ -364,17 +429,95 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
     }
   }, []);
 
-  const splitTab = useCallback(async (id: string, folder: string) => {
+  const splitTab = useCallback(async (id: string, folder: string, filter: string) => {
     try {
-      await invoke("box_split_tab", { id, folder });
+      await invoke("box_split_tab", { id, folder, filter });
     } catch {
       /* ignore */
     }
   }, []);
 
+  // Reorder tabs inside one box (drag a tab onto a sibling). Pure view change:
+  // nothing on disk moves, so it is a local patch + debounced save.
+  const reorderTab = useCallback(
+    (id: string, from: number, to: number) => {
+      setBoxes((prev) => {
+        const next = prev.map((b) => {
+          if (b.id !== id || !b.tabs) return b;
+          if (from === to || from < 0 || to < 0 || from >= b.tabs.length || to >= b.tabs.length)
+            return b;
+          const tabs = [...b.tabs];
+          const [moved] = tabs.splice(from, 1);
+          tabs.splice(to, 0, moved);
+          return { ...b, tabs };
+        });
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  // Merge a tab dragged from one box into another: the source loses the tab
+  // (falling back to its first remaining tab if it was the active view), the
+  // target gains it. A target with no tabs yet gets one for its own current
+  // view first, so the strip always represents what the box is showing.
+  const moveTabToBox = useCallback(
+    (targetId: string, sourceId: string, folder: string, filter: string) => {
+      if (targetId === sourceId) return;
+      const f = filter as BoxFilter;
+      setBoxes((prev) => {
+        const src = prev.find((b) => b.id === sourceId);
+        const tab = src?.tabs?.find((t) => t.folder === folder && (t.filter || "") === f);
+        if (!tab) return prev;
+        const next = prev.map((b) => {
+          if (b.id === sourceId) {
+            const tabs = (b.tabs || []).filter(
+              (t) => !(t.folder === folder && (t.filter || "") === f),
+            );
+            const wasActive = b.folder === folder && (b.filter || "") === f;
+            if (tabs.length === 0) {
+              return { ...b, tabs: undefined, ...(wasActive ? { filter: "" as BoxFilter } : {}) };
+            }
+            if (wasActive) {
+              const first = tabs[0];
+              return { ...b, tabs, folder: first.folder, filter: (first.filter || "") as BoxFilter };
+            }
+            return { ...b, tabs };
+          }
+          if (b.id === targetId) {
+            const tabs = [...(b.tabs || [])];
+            if (tabs.length === 0) {
+              tabs.push({ title: b.title, folder: b.folder, filter: b.filter || "" });
+            }
+            if (!tabs.some((t) => t.folder === folder && (t.filter || "") === f)) {
+              tabs.push({ title: tab.title, folder, filter: f });
+            }
+            return { ...b, tabs };
+          }
+          return b;
+        });
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
   const beginMove = useCallback(
     (e: React.PointerEvent, b: DesktopBox) => {
+      void invoke("probe_note", { msg: `move-down surface=${surface} id=${b.id}` }).catch(() => undefined);
       if (e.button !== 0) return;
+      if (b.locked) return;
+      if (!surface) {
+        // Per-box window: the window *is* the box, so a drag moves the window
+        // and the position comes back through `onMoved`, not pointer deltas.
+        // `startDragging()` cannot do it — the window is `WS_EX_NOACTIVATE` and
+        // Windows refuses to run the caption move loop for one of those, so the
+        // native command walks the window itself under the held button.
+        void invoke("drag_native").catch(() => undefined);
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const startX = e.clientX;
@@ -383,17 +526,35 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
       const origY = b.y;
       const w = b.w;
       const h = b.collapsed ? CAPSULE_H : b.h;
+      setInteractId(b.id);
       void invoke("boxes_set_interactive_override", { on: true }).catch(() => undefined);
       dragRef.current = { id: b.id, x: origX, y: origY, w, h };
-      const onMove = (ev: PointerEvent) => {
-        const nx = Math.max(0, origX + (ev.clientX - startX));
-        const ny = Math.max(0, origY + (ev.clientY - startY));
+      // Coalesce pointermove (can fire >120Hz) into one patch per animation
+      // frame; the final pointerup position is flushed synchronously so the box
+      // lands exactly under the cursor.
+      let raf = 0;
+      let mx = startX;
+      let my = startY;
+      const flush = () => {
+        raf = 0;
+        const nx = Math.max(0, origX + (mx - startX));
+        const ny = Math.max(0, origY + (my - startY));
         dragRef.current = { id: b.id, x: nx, y: ny, w, h };
         patchBox(b.id, { x: nx, y: ny }, false);
       };
-      const onUp = () => {
+      const onMove = (ev: PointerEvent) => {
+        mx = ev.clientX;
+        my = ev.clientY;
+        if (!raf) raf = requestAnimationFrame(flush);
+      };
+      const onUp = (ev: PointerEvent) => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        if (raf) cancelAnimationFrame(raf);
+        mx = ev.clientX;
+        my = ev.clientY;
+        flush();
+        setInteractId(null);
         void invoke("boxes_set_interactive_override", { on: false }).catch(() => undefined);
         dragRef.current = null;
         setBoxes((prev) => {
@@ -404,32 +565,63 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
     },
-    [patchBox, persist],
+    [patchBox, persist, surface],
   );
 
   const beginResize = useCallback(
     (e: React.PointerEvent, b: DesktopBox) => {
+      void invoke("probe_note", { msg: `resize-down surface=${surface} id=${b.id}` }).catch(() => undefined);
       if (e.button !== 0) return;
+      if (b.locked) return;
+      if (!surface) {
+        // Native resize loop in Rust (same as the widget layer): the HWND is
+        // resized directly on a Rust thread, so WebView2 relayouts through its
+        // own WM_SIZE path and repaints the whole plate. A JS pointermove →
+        // setSize loop paid an IPC round trip per frame and froze the window.
+        e.preventDefault();
+        e.stopPropagation();
+        invoke("box_resize_native")
+          .then(() => void invoke("probe_note", { msg: "box resize ok" }).catch(() => undefined))
+          .catch((err) =>
+            void invoke("probe_note", { msg: `box resize err: ${String(err)}` }).catch(() => undefined),
+          );
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       const startX = e.clientX;
       const startY = e.clientY;
       const origW = b.w;
       const origH = b.h;
+      setInteractId(b.id);
       void invoke("boxes_set_interactive_override", { on: true }).catch(() => undefined);
-      const onMove = (ev: PointerEvent) => {
+      let raf = 0;
+      let mx = startX;
+      let my = startY;
+      const flush = () => {
+        raf = 0;
         patchBox(
           b.id,
           {
-            w: Math.max(MIN_W, origW + (ev.clientX - startX)),
-            h: Math.max(MIN_H, origH + (ev.clientY - startY)),
+            w: Math.max(MIN_W, origW + (mx - startX)),
+            h: Math.max(MIN_H, origH + (my - startY)),
           },
           false,
         );
       };
-      const onUp = () => {
+      const onMove = (ev: PointerEvent) => {
+        mx = ev.clientX;
+        my = ev.clientY;
+        if (!raf) raf = requestAnimationFrame(flush);
+      };
+      const onUp = (ev: PointerEvent) => {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
+        if (raf) cancelAnimationFrame(raf);
+        mx = ev.clientX;
+        my = ev.clientY;
+        flush();
+        setInteractId(null);
         void invoke("boxes_set_interactive_override", { on: false }).catch(() => undefined);
         setBoxes((prev) => {
           persist(prev);
@@ -439,10 +631,98 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
     },
-    [patchBox, persist],
+    [patchBox, persist, surface],
   );
 
+  // Keep the newest box list reachable from the window listeners without
+  // re-subscribing on every save echo.
+  const boxesRef = useRef<DesktopBox[]>([]);
+  useEffect(() => {
+    boxesRef.current = boxes;
+  }, [boxes]);
+
+  // Per-box window: a native drag/resize leaves the page, so the geometry
+  // arrives as window events. Skip writes that match the config we already
+  // hold — `box_windows::sync` resizes the window from Rust and would otherwise
+  // bounce a save back every time the two round-trips touched.
+  useEffect(() => {
+    if (surface || !only) return;
+    const win = getCurrentWindow();
+    let moveTimer: number | null = null;
+    let sizeTimer: number | null = null;
+    let unMove: (() => void) | null = null;
+    let unSize: (() => void) | null = null;
+
+    void win
+      .onMoved(({ payload }) => {
+        if (moveTimer) window.clearTimeout(moveTimer);
+        moveTimer = window.setTimeout(() => {
+          void win
+            .scaleFactor()
+            .then((scale) => {
+              const b = boxesRef.current.find((x) => x.id === only);
+              const x = Math.round(payload.x / scale);
+              const y = Math.round(payload.y / scale);
+              if (b && Math.abs(b.x - x) < 2 && Math.abs(b.y - y) < 2) return;
+              // Keep the local panel on the same spot as the HWND: without this
+              // the panel kept the pre-drag x/y until the next reload, and the
+              // first collapse (which re-syncs from config) jumped the box a
+              // few pixels.
+              patchBox(only, { x, y }, false);
+              void invoke("box_move", { id: only, x, y }).catch(() => undefined);
+            })
+            .catch(() => undefined);
+        }, 260);
+      })
+      .then((f) => {
+        unMove = f;
+      });
+
+    void win
+      .onResized(({ payload }) => {
+        // Local panel follows the HWND size immediately — the debounce below
+        // only guards the Rust save. Waiting for that 300ms timer before
+        // patching state made the released box sit small for a beat.
+        void win
+          .scaleFactor()
+          .then((scale) => {
+            const w = Math.round(payload.width / scale);
+            const h = Math.round(payload.height / scale);
+            const b0 = boxesRef.current.find((x) => x.id === only);
+            // Collapsed capsule reports its own height; saving it back would
+            // overwrite the expanded height, so re-expanding came back short.
+            patchBox(only, b0 && b0.collapsed ? { w } : { w, h }, false);
+          })
+          .catch(() => undefined);
+        if (sizeTimer) window.clearTimeout(sizeTimer);
+        sizeTimer = window.setTimeout(() => {
+          void win
+            .scaleFactor()
+            .then((scale) => {
+              const b = boxesRef.current.find((x) => x.id === only);
+              const w = Math.round(payload.width / scale);
+              const h = Math.round(payload.height / scale);
+              if (b && (!b.collapsed && Math.abs(b.w - w) < 2 && Math.abs(b.h - h) < 2)) return;
+              void invoke("box_resize", { id: only, w, h }).catch(() => undefined);
+            })
+            .catch(() => undefined);
+        }, 300);
+      })
+      .then((f) => {
+        unSize = f;
+      });
+
+    return () => {
+      if (moveTimer) window.clearTimeout(moveTimer);
+      if (sizeTimer) window.clearTimeout(sizeTimer);
+      unMove?.();
+      unSize?.();
+    };
+  }, [surface, only, patchBox]);
+
   if (!enabled) return null;
+
+  const painted = only ? boxes.filter((b) => b.id === only) : boxes;
 
   return (
     <BoxThemeContext.Provider value={theme}>
@@ -459,17 +739,61 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
         setCtx(null);
         setRenaming(null);
       }}
+      onDragStart={() => {
+        // The tab's own onDragStart (target phase) already set this before the
+        // event bubbles here. File drags leave it null and keep old behaviour.
+        if (window.__nexdeskTabDrag) {
+          setTabDragging(true);
+          void invoke("boxes_set_interactive_override", { on: true }).catch(() => undefined);
+        }
+      }}
+      onDragEnd={() => {
+        window.__nexdeskTabDrag = null;
+        setTabDragging((was) => {
+          if (was) {
+            void invoke("boxes_set_interactive_override", { on: false }).catch(() => undefined);
+          }
+          return false;
+        });
+      }}
     >
-      {boxes.map((b) => (
+      {/* Drag-out catcher: only present while a tab is in flight. Sits under the
+          boxes (rendered first), so a tab released on empty desktop splits out
+          into its own box, while a release on a box merges/reorders instead. */}
+      {tabDragging && (
+        <div
+          style={{ position: "absolute", inset: 0, pointerEvents: "auto" }}
+          onDragOver={(e) => {
+            if (!window.__nexdeskTabDrag) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+          }}
+          onDrop={(e) => {
+            const src = window.__nexdeskTabDrag;
+            if (!src) return;
+            e.preventDefault();
+            void splitTab(src.boxId, src.folder, src.filter);
+          }}
+        />
+      )}
+      {painted.map((b) => {
+        // Inside its own window the box's config x/y are meaningless: the
+        // window *is* the rect, so the panel paints from (0,0).
+        const shown = surface ? b : { ...b, x: 0, y: 0 };
+        return (
         <BoxView
           key={b.id}
-          box={b}
-          items={sortItems(filesMap[b.id] || [], b)}
+          box={shown}
+          plate={!surface}
+          files={filesMap[b.id] || EMPTY_FILES}
+          live={interactId === b.id}
           selected={selected}
           renamingPath={renaming}
           dragOver={dragOver === b.id}
           onMergeRequest={(id) => setMergeTarget(id)}
-          onSplitTab={(id, folder) => void splitTab(id, folder)}
+          onSplitTab={(id, folder, filter) => void splitTab(id, folder, filter)}
+          onReorderTab={reorderTab}
+          onMergeTab={moveTabToBox}
           onPatch={patchBox}
           onHeaderPointerDown={(e) => beginMove(e, b)}
           onResizePointerDown={(e) => beginResize(e, b)}
@@ -491,15 +815,31 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
             })
           }
           onContextMenu={setCtx}
-          onRenameStart={(path) => setRenaming(path)}
+          onRenameStart={(path) => {
+            setRenaming(path);
+            // In its own window the box is `WS_EX_NOACTIVATE`, so an inline
+            // input would never see a keystroke. Borrow the keyboard for the
+            // edit and hand it straight back (the window is lowered again).
+            if (!surface) {
+              void invoke("box_editing", { id: b.id, on: true }).catch(() => undefined);
+            }
+          }}
           onRenameCommit={(path, value) => {
             setRenaming(null);
+            if (!surface) {
+              void invoke("box_editing", { id: b.id, on: false }).catch(() => undefined);
+            }
             if (!value.trim()) return;
             void invoke("file_rename", { path, newName: value.trim() })
               .then(() => refreshBox(b.id))
               .catch(() => undefined);
           }}
-          onRenameCancel={() => setRenaming(null)}
+          onRenameCancel={() => {
+            setRenaming(null);
+            if (!surface) {
+              void invoke("box_editing", { id: b.id, on: false }).catch(() => undefined);
+            }
+          }}
           onDelete={(paths) => {
             void invoke("files_delete", { paths })
               .then(() => refreshBox(b.id))
@@ -521,7 +861,8 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
           onDragCount={setDragCount}
           onDragPos={setDragPos}
         />
-      ))}
+        );
+      })}
 
       {mergeTarget && (
         <div
@@ -540,7 +881,7 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
           <div
             style={{
               background: "rgba(14,20,32,.97)",
-              border: "1px solid rgba(255,255,255,.14)",
+              border: "1px solid rgba(var(--fg-rgb),.14)",
               borderRadius: 12,
               padding: 10,
               minWidth: 240,
@@ -565,9 +906,9 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
                     padding: "7px 10px",
                     marginBottom: 4,
                     borderRadius: 8,
-                    border: "1px solid rgba(255,255,255,.12)",
-                    background: "rgba(255,255,255,.05)",
-                    color: "#e8eef7",
+                    border: "1px solid rgba(var(--fg-rgb),.12)",
+                    background: "rgba(var(--fg-rgb),.05)",
+                    color: "var(--fg)",
                     cursor: "pointer",
                     fontSize: 12,
                   }}
@@ -587,7 +928,13 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
           close={() => setCtx(null)}
           patchBox={patchBox}
           onChange={refreshBox}
-          onRenameRequest={(path) => setRenaming(path)}
+          onRenameRequest={(path) => {
+            setCtx(null);
+            setRenaming(path);
+            if (!surface && ctx && "boxId" in ctx) {
+              void invoke("box_editing", { id: ctx.boxId, on: true }).catch(() => undefined);
+            }
+          }}
           onMergeRequest={(boxId) => setMergeTarget(boxId)}
         />
       )}
@@ -600,7 +947,7 @@ export function BoxesLayer({ enabled, light }: { enabled: boolean; light?: boole
             top: dragPos.y + 12,
             padding: "3px 10px",
             borderRadius: 999,
-            background: "rgba(59,130,246,0.92)",
+            background: "rgba(var(--accent-rgb), 0.92)",
             color: "#fff",
             fontSize: 11,
             pointerEvents: "none",

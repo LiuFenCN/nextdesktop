@@ -12,6 +12,11 @@ export type BoxFilter =
   | "doc"
   | "exe";
 
+/// One label in a box's tab strip. Merged boxes use one tab per folder; a
+/// type-split box uses one tab per file family over the SAME folder, so the
+/// filter (not the folder) is what distinguishes those tabs.
+export type BoxTab = { title: string; folder: string; filter?: BoxFilter };
+
 export type DesktopBox = {
   id: string;
   title: string;
@@ -28,9 +33,11 @@ export type DesktopBox = {
   sortAsc: boolean;
   collapsed: boolean;
   accent: string;
-  tabs?: { title: string; folder: string }[];
+  tabs?: BoxTab[];
   /** Icon-grid cell size in px. Ctrl+wheel walks `ICON_SIZES`. */
   iconSize?: number;
+  /** Locked: position, size and expanded state fixed; move/resize/hover-collapse disabled. */
+  locked?: boolean;
 };
 
 export type FileItem = {
@@ -53,7 +60,18 @@ export function sameTabs(
 ): boolean {
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
-  return a.every((t, i) => t.title === b[i].title && t.folder === b[i].folder);
+  return a.every(
+    (t, i) =>
+      t.title === b[i].title &&
+      t.folder === b[i].folder &&
+      (t.filter || "") === (b[i].filter || ""),
+  );
+}
+
+/// The tab a box is currently showing: matched on folder AND filter, because a
+/// type-split box keeps every tab on the same folder and differs only by filter.
+export function isActiveTab(box: DesktopBox, t: BoxTab): boolean {
+  return t.folder === box.folder && (t.filter || "") === (box.filter || "");
 }
 
 export function sameBox(a: DesktopBox, b: DesktopBox): boolean {
@@ -67,6 +85,7 @@ export function sameBox(a: DesktopBox, b: DesktopBox): boolean {
     a.h === b.h &&
     a.layout === b.layout &&
     a.collapsed === b.collapsed &&
+    (a.locked ?? false) === (b.locked ?? false) &&
     a.sortBy === b.sortBy &&
     a.sortAsc === b.sortAsc &&
     a.accent === b.accent &&
@@ -83,8 +102,18 @@ export function sameBox(a: DesktopBox, b: DesktopBox): boolean {
 export const BoxLightContext = createContext(false);
 
 /** KuTea-style theme: glass opacity, backdrop blur, title bar toggle. */
-export type BoxTheme = { opacity: number; blur: number; showTitle: boolean };
-export const DEFAULT_THEME: BoxTheme = { opacity: 0.72, blur: 18, showTitle: true };
+export type BoxTheme = {
+  opacity: number;
+  blur: number;
+  showTitle: boolean;
+  autoCollapse: boolean;
+};
+export const DEFAULT_THEME: BoxTheme = {
+  opacity: 0.72,
+  blur: 18,
+  showTitle: true,
+  autoCollapse: false,
+};
 export const BoxThemeContext = createContext<BoxTheme>(DEFAULT_THEME);
 
 export const TITLE_H = 36;
@@ -258,6 +287,7 @@ export function parentOf(p: string): string {
 declare global {
   interface Window {
     __nexdeskDrag?: { paths: string[] } | null;
+    __nexdeskTabDrag?: { boxId: string; index: number; folder: string; filter: string } | null;
     __nexdeskBoxRects?: Rect[];
   }
 }

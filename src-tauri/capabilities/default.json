@@ -6,7 +6,9 @@
     "main",
     "wallpaper",
     "start",
-    "flyout"
+    "flyout",
+    "widget-*",
+    "box-*"
   ],
   "permissions": [
     "core:default",

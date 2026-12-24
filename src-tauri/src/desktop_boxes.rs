@@ -74,6 +74,10 @@ pub struct DesktopBoxDto {
     /// `filter` does — a boxes round trip must not drop it.
     #[serde(default)]
     pub icon_size: u32,
+    /// Locked: position, size and expanded state are fixed; move/resize and
+    /// hover auto-collapse are disabled for this box.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Default for DesktopBoxDto {
@@ -95,6 +99,7 @@ impl Default for DesktopBoxDto {
             filter: String::new(),
             tabs: Vec::new(),
             icon_size: 0,
+            locked: false,
         }
     }
 }
@@ -108,6 +113,9 @@ pub struct BoxThemeSettings {
     pub blur: f64,
     /// Show the box title bar.
     pub show_title: bool,
+    /// Collapse to a capsule when the pointer leaves, expand on hover.
+    #[serde(default)]
+    pub auto_collapse: bool,
 }
 
 impl Default for BoxThemeSettings {
@@ -116,6 +124,7 @@ impl Default for BoxThemeSettings {
             opacity: 0.72,
             blur: 18.0,
             show_title: true,
+            auto_collapse: false,
         }
     }
 }
@@ -127,6 +136,10 @@ impl Default for BoxThemeSettings {
 pub struct BoxTab {
     pub title: String,
     pub folder: String,
+    /// File-family filter for type-split tabs (all share one folder). Empty =
+    /// the whole folder, which is what merged folder-tabs use.
+    #[serde(default)]
+    pub filter: String,
 }
 
 impl Default for BoxTab {
@@ -134,16 +147,22 @@ impl Default for BoxTab {
         Self {
             title: String::new(),
             folder: String::new(),
+            filter: String::new(),
         }
     }
 }
 
-/// Custom tidy rule: files matching any suffix (comma separated, dot
-/// included) on the desktop get moved into the mapped box's folder.
+/// Custom tidy rule (Coodesker-style): a desktop file is claimed by the rule
+/// when it matches any listed suffix (comma separated, dot included) OR its
+/// name contains any listed keyword (comma separated, case-insensitive). The
+/// two lists are alternatives, so a rule can catch `.jpg,.png` *or* anything
+/// named "screenshot". An empty rule claims nothing; `*` in `exts` claims all.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OrganizeRule {
     pub exts: String,
+    #[serde(default)]
+    pub keywords: String,
     pub box_id: String,
 }
 
@@ -151,8 +170,30 @@ impl Default for OrganizeRule {
     fn default() -> Self {
         Self {
             exts: String::new(),
+            keywords: String::new(),
             box_id: String::new(),
         }
+    }
+}
+
+impl OrganizeRule {
+    /// True when `name` (with lowercased `ext` like `.jpg`) satisfies this rule.
+    fn matches(&self, name_lower: &str, ext: &str) -> bool {
+        let ext_hit = self
+            .exts
+            .to_lowercase()
+            .split(',')
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty())
+            .any(|e| e == ext || e == "*");
+        let kw_hit = self
+            .keywords
+            .to_lowercase()
+            .split(',')
+            .map(|k| k.trim())
+            .filter(|k| !k.is_empty())
+            .any(|k| name_lower.contains(k));
+        ext_hit || kw_hit
     }
 }
 
@@ -164,9 +205,14 @@ pub struct BoxesFile {
     /// Box theme (KuTea-style): glass opacity / backdrop blur / title bar.
     #[serde(default)]
     pub settings: BoxThemeSettings,
-    /// Desktop tidy rules (suffix -> box).
+    /// Desktop tidy rules (suffix/keyword -> box).
     #[serde(default)]
     pub organize_rules: Vec<OrganizeRule>,
+    /// Coodesker-style realtime arrange: when on, the desktop is watched and
+    /// matching files are tidied into their boxes automatically as they arrive.
+    /// Off by default — moving the user's files without asking is opt-in.
+    #[serde(default)]
+    pub auto_organize: bool,
     /// Hide native desktop icons while the layer is on (DeskBox workflow).
     /// Off = keep icons visible (they sit behind the engine window anyway
     /// until the layer is turned off).
@@ -180,6 +226,7 @@ impl Default for BoxesFile {
             layer_enabled: false,
             settings: BoxThemeSettings::default(),
             organize_rules: Vec::new(),
+            auto_organize: false,
             hide_icons: true,
             boxes: Vec::new(),
         }
@@ -207,10 +254,25 @@ pub fn quick_create_box() -> Result<String, String> {
     let name = format!("新盒子 {}", (stamp / 1000) % 100000);
     let folder = crate::shell_ops::create_dir(&desktop, &name)?;
     let mut file = load_boxes();
+    // Same rule as the launchpad: a box title is unique among its siblings, so
+    // a second "新盒子 …" from the same second cannot shadow the first.
+    let mut title = name.clone();
+    {
+        let base = title.trim().to_string();
+        let mut n = 2usize;
+        while file
+            .boxes
+            .iter()
+            .any(|b| b.title.eq_ignore_ascii_case(&title))
+        {
+            title = format!("{base} {n}");
+            n += 1;
+        }
+    }
     let n = file.boxes.len();
     file.boxes.push(DesktopBoxDto {
         id: format!("box-{stamp}"),
-        title: name.clone(),
+        title: title.clone(),
         folder,
         x: 60.0 + ((n as f64 * 48.0) % 400.0),
         y: 80.0 + ((n as f64 * 40.0) % 200.0),
@@ -225,6 +287,7 @@ pub fn quick_create_box() -> Result<String, String> {
         filter: String::new(),
         tabs: Vec::new(),
         icon_size: 0,
+        locked: false,
     });
     file.layer_enabled = true;
     save_boxes(&file)?;
@@ -233,6 +296,227 @@ pub fn quick_create_box() -> Result<String, String> {
         let _ = app.emit("boxes://changed", serde_json::json!({}));
     }
     Ok(name)
+}
+
+/// Box titles are unique, same rule as the launchpad.
+///
+/// `boxes_save` takes the whole list from the UI, so a rename or a new box
+/// whose title collides has to be corrected here — otherwise two boxes end up
+/// sharing one name and neither the grid nor the desktop can tell them apart.
+pub fn unique_box_titles(file: &mut BoxesFile) -> bool {
+    let all: Vec<String> = file.boxes.iter().map(|b| b.title.clone()).collect();
+    let mut taken: Vec<String> = Vec::new();
+    let mut changed = false;
+    for b in file.boxes.iter_mut() {
+        let base = b.title.trim();
+        let base = if base.is_empty() { "盒子" } else { base };
+        if !taken.iter().any(|t| t.eq_ignore_ascii_case(base)) {
+            if b.title != base {
+                b.title = base.to_string();
+                changed = true;
+            }
+            taken.push(b.title.clone());
+            continue;
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base} {n}");
+            let free = !all.iter().any(|r| r.eq_ignore_ascii_case(&cand))
+                && !taken.iter().any(|t| t.eq_ignore_ascii_case(&cand));
+            if free {
+                b.title = cand;
+                changed = true;
+                taken.push(b.title.clone());
+                break;
+            }
+            n += 1;
+        }
+    }
+    changed
+}
+
+/// Tell every surface that reads the box file (desktop layer, launchpad,
+/// settings) that it changed. Called by the launchpad-side mutations below so a
+/// box created there appears on the wallpaper immediately.
+fn emit_boxes_changed() {
+    if let Some(app) = crate::platform::current_app() {
+        use tauri::Emitter;
+        let _ = app.emit("boxes://changed", serde_json::json!({}));
+    }
+}
+
+/// The label a box gets from its folder when the caller supplies no title.
+fn folder_label(folder: &str) -> String {
+    Path::new(folder)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "新盒子".to_string())
+}
+
+/// Create a folder box, or return the one that already maps this folder.
+///
+/// This is the launchpad's "new box" path: the launchpad and the desktop share
+/// one box store, so a box created in either place is the same object.
+pub fn create_box(folder: &str, title: &str) -> Result<DesktopBoxDto, String> {
+    let folder = folder.trim().to_string();
+    if !folder.is_empty() && !Path::new(&folder).exists() {
+        return Err("文件夹不存在".into());
+    }
+    let mut file = load_boxes();
+    if !folder.is_empty() {
+        if let Some(existing) = file
+            .boxes
+            .iter()
+            .find(|b| b.folder.eq_ignore_ascii_case(&folder))
+        {
+            return Ok(existing.clone());
+        }
+    }
+    let title = if title.trim().is_empty() {
+        folder_label(&folder)
+    } else {
+        title.trim().to_string()
+    };
+    let mut title = title;
+    {
+        let base = title.clone();
+        let mut n = 2usize;
+        while file
+            .boxes
+            .iter()
+            .any(|b| b.title.eq_ignore_ascii_case(&title))
+        {
+            title = format!("{base} {n}");
+            n += 1;
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let n = file.boxes.len();
+    let box_ = DesktopBoxDto {
+        id: format!("box-{stamp}"),
+        title,
+        folder,
+        x: 60.0 + ((n as f64 * 48.0) % 400.0),
+        y: 80.0 + ((n as f64 * 40.0) % 200.0),
+        w: 320.0,
+        h: 220.0,
+        layout: "icons".into(),
+        visible: true,
+        sort_by: "name".into(),
+        sort_asc: true,
+        collapsed: false,
+        accent: String::new(),
+        filter: String::new(),
+        tabs: Vec::new(),
+        icon_size: 0,
+        locked: false,
+    };
+    file.boxes.push(box_.clone());
+    file.layer_enabled = true;
+    save_boxes(&file)?;
+    emit_boxes_changed();
+    Ok(box_)
+}
+
+fn box_index(file: &BoxesFile, id: &str) -> Result<usize, String> {
+    file.boxes
+        .iter()
+        .position(|b| b.id == id)
+        .ok_or_else(|| "盒子不存在".to_string())
+}
+
+pub fn rename_box(id: &str, title: &str) -> Result<DesktopBoxDto, String> {
+    let wanted = title.trim();
+    if wanted.is_empty() {
+        return Err("名称不能为空".into());
+    }
+    let mut file = load_boxes();
+    let i = box_index(&file, id)?;
+    let mut next = wanted.to_string();
+    {
+        let base = next.clone();
+        let mut n = 2usize;
+        while file
+            .boxes
+            .iter()
+            .enumerate()
+            .any(|(j, b)| j != i && b.title.eq_ignore_ascii_case(&next))
+        {
+            next = format!("{base} {n}");
+            n += 1;
+        }
+    }
+    file.boxes[i].title = next;
+    let out = file.boxes[i].clone();
+    save_boxes(&file)?;
+    emit_boxes_changed();
+    Ok(out)
+}
+
+/// Delete a box. The folder it was mapping stays untouched on disk — a box is a
+/// view, so removing it must never delete the user's files.
+pub fn remove_box(id: &str) -> Result<DesktopBoxDto, String> {
+    let mut file = load_boxes();
+    let i = box_index(&file, id)?;
+    let removed = file.boxes.remove(i);
+    save_boxes(&file)?;
+    emit_boxes_changed();
+    Ok(removed)
+}
+
+pub fn add_box_tab(id: &str, folder: &str, title: &str) -> Result<DesktopBoxDto, String> {
+    let folder = folder.trim().to_string();
+    if folder.is_empty() || !Path::new(&folder).exists() {
+        return Err("文件夹不存在".into());
+    }
+    let mut file = load_boxes();
+    let i = box_index(&file, id)?;
+    if file.boxes[i].tabs.iter().any(|t| t.folder.eq_ignore_ascii_case(&folder)) {
+        return Ok(file.boxes[i].clone());
+    }
+    let title = if title.trim().is_empty() {
+        folder_label(&folder)
+    } else {
+        title.trim().to_string()
+    };
+    file.boxes[i].tabs.push(BoxTab {
+        title,
+        folder,
+        filter: String::new(),
+    });
+    let out = file.boxes[i].clone();
+    save_boxes(&file)?;
+    emit_boxes_changed();
+    Ok(out)
+}
+
+pub fn remove_box_tab(id: &str, folder: &str) -> Result<DesktopBoxDto, String> {
+    let folder = folder.trim().to_string();
+    let mut file = load_boxes();
+    let i = box_index(&file, id)?;
+    file.boxes[i]
+        .tabs
+        .retain(|t| !t.folder.eq_ignore_ascii_case(&folder));
+    // Never leave the active view pointing at a label that just went away: fall
+    // back to the first remaining label, or to the box's own folder.
+    if file.boxes[i].folder.eq_ignore_ascii_case(&folder) {
+        let next = file.boxes[i]
+            .tabs
+            .first()
+            .map(|t| (t.folder.clone(), t.filter.clone()));
+        if let Some((f, flt)) = next {
+            file.boxes[i].folder = f;
+            file.boxes[i].filter = flt;
+        }
+    }
+    let out = file.boxes[i].clone();
+    save_boxes(&file)?;
+    emit_boxes_changed();
+    Ok(out)
 }
 
 pub fn save_boxes(file: &BoxesFile) -> Result<(), String> {
@@ -293,6 +577,22 @@ pub fn hide_icons_pref() -> bool {
     load_boxes().hide_icons
 }
 
+/// Record the icon preference so the panel's switch agrees with the desktop.
+/// NexDesk hides the icons at every launch, so without this the checkbox would
+/// read "off" while the icons are visibly gone.
+pub fn set_hide_icons_pref(v: bool) {
+    let mut file = load_boxes();
+    if file.hide_icons != v {
+        file.hide_icons = v;
+        let _ = save_boxes(&file);
+    }
+}
+
+/// The boxes layer is on — the desktop's content is ours, not Explorer's.
+pub fn layer_enabled() -> bool {
+    load_boxes().layer_enabled
+}
+
 /// Ensure one box bound to the real desktop folder exists.
 ///
 /// With the boxes layer on, desktop icons are hidden behind the engine
@@ -322,6 +622,7 @@ pub fn ensure_desktop_box() -> bool {
         filter: String::new(),
         tabs: Vec::new(),
         icon_size: 0,
+        locked: false,
     });
     let _ = save_boxes(&file);
     true
@@ -628,6 +929,7 @@ pub fn box_merge_as_tab(target_id: &str, source_id: &str) -> Result<(), String> 
     target.tabs.push(BoxTab {
         title: source.title.clone(),
         folder: source.folder.clone(),
+        filter: source.filter.clone(),
     });
     file.boxes.retain(|b| b.id != source_id);
     save_boxes(&file)?;
@@ -635,12 +937,16 @@ pub fn box_merge_as_tab(target_id: &str, source_id: &str) -> Result<(), String> 
     Ok(())
 }
 
-pub fn box_split_tab(id: &str, folder: &str) -> Result<(), String> {
+pub fn box_split_tab(id: &str, folder: &str, filter: &str) -> Result<(), String> {
     let file = load_boxes();
     let Some(box_item) = file.boxes.iter().find(|b| b.id == id).cloned() else {
         return Err("盒子不存在".into());
     };
-    let Some(pos) = box_item.tabs.iter().position(|t| t.folder == folder) else {
+    let Some(pos) = box_item
+        .tabs
+        .iter()
+        .position(|t| t.folder == folder && t.filter == filter)
+    else {
         return Err("标签不存在".into());
     };
     if box_item.tabs.len() <= 1 {
@@ -650,10 +956,11 @@ pub fn box_split_tab(id: &str, folder: &str) -> Result<(), String> {
     let mut new_file = file.clone();
     if let Some(t) = new_file.boxes.iter_mut().find(|b| b.id == id) {
         t.tabs.remove(pos);
-        // If the active folder was the split one, fall back to the first tab.
-        if t.folder == folder {
+        // If the active tab was the split one, fall back to the first tab.
+        if t.folder == folder && t.filter == filter {
             if let Some(first) = t.tabs.first() {
                 t.folder = first.folder.clone();
+                t.filter = first.filter.clone();
             }
         }
     }
@@ -678,9 +985,10 @@ pub fn box_split_tab(id: &str, folder: &str) -> Result<(), String> {
         sort_asc: true,
         collapsed: false,
         accent: box_item.accent.clone(),
-        filter: String::new(),
+        filter: tab.filter.clone(),
         tabs: Vec::new(),
         icon_size: box_item.icon_size,
+        locked: false,
     });
     let _ = n;
     save_boxes(&new_file)?;
@@ -728,14 +1036,7 @@ pub fn organize_by_rules() -> Result<(usize, usize, usize), String> {
         }
         let lower = name.to_lowercase();
         let ext = format!(".{}", lower.rsplit('.').next().unwrap_or(""));
-        let Some(rule) = file.organize_rules.iter().find(|r| {
-            r.exts
-                .to_lowercase()
-                .split(',')
-                .map(|e| e.trim().to_string())
-                .filter(|e| !e.is_empty())
-                .any(|e| e == ext || e == "*")
-        }) else {
+        let Some(rule) = file.organize_rules.iter().find(|r| r.matches(&lower, &ext)) else {
             skipped += 1;
             continue;
         };

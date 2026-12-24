@@ -79,6 +79,12 @@ fn main() {
     let as_invoker = std::env::var("NEXDESK_ASMANIFEST")
         .map(|v| v.eq_ignore_ascii_case("asInvoker"))
         .unwrap_or(false);
+    // The runtime self-elevation check compiles only into the elevated
+    // variant; the asInvoker debug build must stay Medium on purpose.
+    println!("cargo:rustc-check-cfg=cfg(manifest_elevated)");
+    if !as_invoker {
+        println!("cargo:rustc-cfg=manifest_elevated");
+    }
     let manifest = if as_invoker {
         APP_MANIFEST_ASINVOKER
     } else {

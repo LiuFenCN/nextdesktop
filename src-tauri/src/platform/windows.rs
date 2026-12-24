@@ -45,6 +45,7 @@ const WS_MINMAXBOX_STYLE: isize = 0x0003_0000;
 const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
 const WS_EX_APPWINDOW: isize = 0x0004_0000;
 const WS_EX_LAYERED: isize = 0x0008_0000;
+const WS_EX_NOACTIVATE: isize = 0x0800_0000;
 
 #[link(name = "user32")]
 extern "system" {
@@ -55,6 +56,7 @@ extern "system" {
         lpsz_window: *const u16,
     ) -> HWND;
     fn GetClassNameW(hwnd: HWND, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+    fn GetWindowTextW(hwnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn EnumChildWindows(
         hwnd_parent: HWND,
         lp_enum_func: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
@@ -95,9 +97,18 @@ struct DwmBlurBehind {
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmEnableBlurBehindWindow(hwnd: HWND, blur_behind: *const DwmBlurBehind) -> i32;
+    fn DwmGetWindowAttribute(
+        hwnd: HWND,
+        attr: u32,
+        value: *mut std::ffi::c_void,
+        size: u32,
+    ) -> i32;
 }
 
 const DWM_BB_ENABLE: u32 = 0x1;
+/// DWM cloaking: a window the compositor hides (UWP/Shell ghosts) still
+/// reports IsWindowVisible=TRUE and a full-size rect, but paints nothing.
+const DWMWA_CLOAKED: u32 = 14;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -110,6 +121,29 @@ fn class_name(hwnd: HWND) -> String {
         return String::new();
     }
     String::from_utf16_lossy(&buf[..n as usize])
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+/// Music players draw their desktop lyric as a separate topmost overlay. It
+/// sits above the desktop but is not a real surface to keep dry: the rain /
+/// edge effects must not clip to or splash on that bar.
+fn is_lyric_overlay(cls: &str, title: &str) -> bool {
+    let c = cls.to_lowercase();
+    let t = title.to_lowercase();
+    c.contains("lyric")
+        || c.contains("xlyric")
+        || c.contains("desktoplyric")
+        || c.contains("歌词")
+        || t.contains("desktoplyric")
+        || t.contains("桌面歌词")
 }
 
 fn hwnd_to_tauri(window: &WebviewWindow) -> Option<HWND> {
@@ -201,6 +235,51 @@ pub fn move_raw(window: &WebviewWindow, x: i32, y: i32) {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Give the process its own shell identity.
+///
+/// Without an explicit AppUserModelID the taskbar groups this process under the
+/// python-less default bucket: the settings window showed a generic Tauri glyph
+/// and did not stay pinned next to the app's other windows. Declaring one up
+/// front (before any window exists) makes the shell use our icon and our name.
+pub fn set_app_user_model_id(id: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+    }
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(id).encode_wide().collect();
+    wide.push(0);
+    let hr = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+    crate::blog(&format!(
+        "shell: AppUserModelID={id} hr=0x{:08X}",
+        hr as u32
+    ));
+}
+
+/// Let a desktop-band window take keyboard focus on click.
+///
+/// `make_desktop_item` sets `WS_EX_NOACTIVATE` so the widgets never steal the
+/// caret from the app you are typing in. The wallpaper HUD needs the opposite
+/// for one thing only — the action picker's search box — so it clears that bit
+/// (and keeps `WS_EX_TOOLWINDOW`, so it still stays out of Alt+Tab).
+pub fn allow_activate(window: &WebviewWindow) {
+    let hwnd = match window.hwnd() {
+        Ok(h) => h.0 as isize,
+        Err(_) => return,
+    };
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    extern "system" {
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if style & WS_EX_NOACTIVATE != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style & !WS_EX_NOACTIVATE);
+        }
     }
 }
 
@@ -346,6 +425,79 @@ pub fn make_webview_transparent(window: &WebviewWindow) {
     });
 }
 
+/// Turn `WS_EX_NOACTIVATE` on or off for a desktop item.
+///
+/// Widgets and boxes live in the desk band precisely because they never take
+/// focus: a click must not lift them above the app the user is working in. The
+/// one thing that needs focus is in-place text entry (renaming a file inside a
+/// box), so the box page flips this bit for the duration of that edit and the
+/// caller lowers/raises the window back afterwards.
+pub fn set_noactivate(window: &WebviewWindow, noactivate: bool) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as isize;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want = if noactivate {
+            ex | WS_EX_NOACTIVATE
+        } else {
+            ex & !WS_EX_NOACTIVATE
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+        );
+        crate::blog(&format!(
+            "desktop item: noactivate={noactivate} ex 0x{ex:X} -> 0x{want:X}"
+        ));
+    }
+}
+
+/// Make a desktop item window never take focus and never show in Alt+Tab.
+///
+/// Rainmeter skins behave this way: clicking one does not activate it, so it
+/// cannot jump above the app the user is working in — it stays in the desktop
+/// band where it belongs. Without `WS_EX_NOACTIVATE` a plain click on a widget
+/// raises it over whatever window is maximised behind the cursor.
+pub fn make_desktop_item(window: &WebviewWindow) {
+    // `hwnd_to_tauri` walks Tauri's label registry and answers None while the
+    // window is still being built, which silently skipped this step (measured:
+    // the first widget windows came up with `noactivate=False`). The window's
+    // own handle is already valid right after `build()`.
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = hwnd.0 as isize;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        crate::blog(&format!(
+            "desktop item: hwnd={hwnd} ex 0x{ex:X} -> 0x{:X}",
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
+        ));
+    }
+}
+
 /// Turn the DWM blur-behind *off* for a window.
 ///
 /// Tao enables it on every `transparent(true)` window as its transparency
@@ -374,6 +526,77 @@ pub fn disable_blur_behind(hwnd: isize) {
             transition_on_maximized: 0,
         };
         let _ = DwmEnableBlurBehindWindow(hwnd as HWND, &bb);
+    }
+}
+
+/// Make the WebView2 child cover the window's client area exactly.
+///
+/// WHY THIS EXISTS — the flyout window is reused and resized between panels
+/// (tray 150 → network 460). The child is normally resized by tao on `WM_SIZE`,
+/// but that path is asynchronous: it runs on the event loop, and a WebView that
+/// was hidden a moment earlier can take a beat longer. When it does, the *page*
+/// keeps the old viewport (e.g. 150 CSS px) while the *window* is already 460 —
+/// the glass plate is `inset:0`, so it paints 150 tall and the rest of the
+/// window shows the desktop straight through. Reported as "样式显示不完整,
+/// 自适应高度不对", and it is a race, which is why it only happened sometimes.
+///
+/// One `SetWindowPos` of the child against the real client rect is
+/// deterministic and free when everything already agrees.
+pub fn fit_webview_to_client(hwnd: isize) {
+    extern "system" {
+        fn GetClientRect(hwnd: isize, out: *mut Rect) -> i32;
+        fn GetWindowRect(hwnd: isize, out: *mut Rect) -> i32;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+        fn EnumChildWindows(parent: isize, cb: usize, param: isize) -> i32;
+    }
+    unsafe extern "system" fn each(child: isize, param: isize) -> i32 {
+        let out = param as *mut Vec<isize>;
+        if !out.is_null() {
+            (*out).push(child);
+        }
+        1
+    }
+    unsafe {
+        let mut client = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetClientRect(hwnd, &mut client) == 0 {
+            return;
+        }
+        let (cw, ch) = (client.right - client.left, client.bottom - client.top);
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
+        let mut kids: Vec<isize> = Vec::new();
+        let _ = EnumChildWindows(hwnd, each as usize, &mut kids as *mut Vec<isize> as isize);
+        for kid in kids {
+            if class_name(kid) != "WRY_WEBVIEW" {
+                continue;
+            }
+            let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(kid, &mut rc) == 0 {
+                continue;
+            }
+            // Compare in screen space: the child sits at the client origin.
+            let mut origin = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(hwnd, &mut origin) == 0 {
+                continue;
+            }
+            let dw = (rc.right - rc.left) - cw;
+            let dh = (rc.bottom - rc.top) - ch;
+            if dw.abs() > 1 || dh.abs() > 1 {
+                crate::blog(&format!(
+                    "webview child off by {dw}x{dh} — refitting to {cw}x{ch}"
+                ));
+                let _ = SetWindowPos(
+                    kid,
+                    0,
+                    origin.left,
+                    origin.top,
+                    cw,
+                    ch,
+                    0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+                );
+            }
+        }
     }
 }
 
@@ -489,6 +712,156 @@ pub fn apply_round_region(hwnd: isize, radius_css: f64) {
             DeleteObject(rgn);
             crate::blog("round region: SetWindowRgn failed");
         }
+    }
+}
+
+/// Re-assert "no caption, no DWM border" on a raw handle, after a resize.
+///
+/// `strip_window_frame` runs once at creation and again on every show, but a
+/// `SetWindowPos` that changes the *size* makes Windows re-run the non-client
+/// calculation, and DWM answers that with the caption it still has cached —
+/// measured as a "NexDesk" title strip plus a close button flashing along the
+/// top edge of the flyout every time the panel shrank to its content height.
+/// Cheap enough to redo on each animation step: three style bits and one
+/// attribute.
+pub fn keep_frameless(hwnd: isize) {
+    extern "system" {
+        fn GetWindowLongPtrW(h: isize, idx: i32) -> isize;
+        fn SetWindowLongPtrW(h: isize, idx: i32, v: isize) -> isize;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let mask = WS_CAPTION_STYLE | WS_THICKFRAME_STYLE | WS_SYSMENU_STYLE | WS_MINMAXBOX_STYLE;
+        let want = (style & !mask) | WS_POPUP;
+        if want != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, want);
+        }
+        let _ = SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &DWMWA_COLOR_NONE as *const u32 as *const std::ffi::c_void,
+            4,
+        );
+        // Style bits are a description, not a guarantee: tao re-adds
+        // `WS_CAPTION|WS_THICKFRAME` behind our back whenever its resize logic
+        // runs, and there is a frame or two between "style says popup" and DWM
+        // believing it. The shield below refuses the non-client area instead of
+        // describing it away, so a caption cannot be measured or painted even
+        // inside that window. Called from here because every show / tween step
+        // already funnels through `keep_frameless`.
+        install_nc_shield(hwnd);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-client shield
+// ---------------------------------------------------------------------------
+//
+// A frame is drawn from three messages, and there is nothing to draw if nobody
+// answers them:
+//
+//   WM_NCCALCSIZE  — decides the client rect. We hand back the window rect, so
+//                    client == window and there is no top strip to paint on.
+//   WM_NCPAINT     — paints that strip (caption text, buttons). We paint none.
+//   WM_NCACTIVATE  — repaints it on focus changes. We report "already valid".
+//
+// Everything else forwards to the procedure that was there first, so tao keeps
+// its own input / DPI / activation handling. Re-installed on every
+// `keep_frameless`, because tao may replace `GWLP_WNDPROC` on a resize.
+
+const GWLP_WNDPROC: i32 = -4;
+const WM_NCCALCSIZE: u32 = 0x0083;
+const WM_NCPAINT: u32 = 0x0085;
+const WM_NCACTIVATE: u32 = 0x0086;
+
+type WndProc = unsafe extern "system" fn(HWND, u32, usize, LPARAM) -> isize;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NcRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct NcCalcSizeParams {
+    rgrc: [NcRect; 3],
+    lppos: *mut std::ffi::c_void,
+}
+
+/// Original procedures of the handles we shielded, so forwarding stays correct
+/// across the many re-installs one window goes through.
+static NC_SHIELD_PREV: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<isize, isize>>,
+> = std::sync::OnceLock::new();
+
+fn nc_shield_prev() -> &'static std::sync::Mutex<std::collections::HashMap<isize, isize>> {
+    NC_SHIELD_PREV.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+unsafe extern "system" fn nc_shield_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: LPARAM,
+) -> isize {
+    extern "system" {
+        fn CallWindowProcW(prev: isize, h: HWND, msg: u32, w: usize, l: LPARAM) -> isize;
+        fn DefWindowProcW(h: HWND, msg: u32, w: usize, l: LPARAM) -> isize;
+    }
+    match msg {
+        WM_NCCALCSIZE if wparam != 0 && lparam != 0 => {
+            // The window rect becomes the client rect. Doing this here (instead
+            // of letting DefWindowProc subtract a frame) is what keeps the glass
+            // flush with the window edge.
+            let p = lparam as *mut NcCalcSizeParams;
+            (*p).rgrc[0] = (*p).rgrc[1];
+            return 0;
+        }
+        WM_NCPAINT => return 0,
+        WM_NCACTIVATE => return 1,
+        _ => {}
+    }
+    let prev = nc_shield_prev()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&hwnd).copied())
+        .unwrap_or(0);
+    if prev == 0 {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    } else {
+        CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Make `hwnd` structurally impossible to give a caption. Idempotent and cheap
+/// enough to call on every animation step.
+pub fn install_nc_shield(hwnd: isize) {    extern "system" {
+        fn GetWindowLongPtrW(h: isize, idx: i32) -> isize;
+        fn SetWindowLongPtrW(h: isize, idx: i32, v: isize) -> isize;
+    }
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        let mine = nc_shield_proc as WndProc as isize;
+        if cur == mine {
+            return;
+        }
+        if let Ok(mut map) = nc_shield_prev().lock() {
+            map.insert(hwnd, cur);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, mine);
     }
 }
 
@@ -642,11 +1015,6 @@ pub fn capture_behind_snapshot(
     margin: i32,
     blur_radius: f32,
 ) -> Option<(i32, i32, i32, i32, f32, Vec<u8>)> {
-    use crate::win32::Bmi;
-    use crate::win32::BmiHeader;
-
-    const SRCCOPY: u32 = 0x00CC_0020;
-
     extern "system" {
         fn IsWindowVisible(hwnd: isize) -> i32;
     }
@@ -664,6 +1032,99 @@ pub fn capture_behind_snapshot(
         return None;
     }
     let (sx, sy, sw, sh) = (cx - margin, cy - margin, w + 2 * margin, h + 2 * margin);
+    let (luma, jpg) = capture_screen_blurred(sx, sy, sw, sh, blur_radius)?;
+    Some((sx, sy, sw, sh, luma, jpg))
+}
+
+/// The capture pass itself: BitBlt a screen rect, downsample by half, blur,
+/// JPEG. Split out of `capture_behind_snapshot` so the flyout can grab a rect
+/// taller than its still-hidden window — the menu grows into that space after
+/// the show, and its new bottom rows still need backdrop under them.
+/// A 1:1, unprocessed copy of the desktop on screen: no half-res pass, no
+/// blur, no saturation push. The glass plate wants the blurred version; the
+/// corners want *this* one. They sit outside the rounded clip, so they have to
+/// match the wallpaper pixel for pixel — a blurred patch there reads as a soft
+/// halo hugging the arc, which is exactly what "圆角还是不完美" looks like.
+pub fn capture_screen_sharp(sx: i32, sy: i32, sw: i32, sh: i32) -> Option<Vec<u8>> {
+    use crate::win32::Bmi;
+    use crate::win32::BmiHeader;
+
+    const SRCCOPY: u32 = 0x00CC_0020;
+
+    unsafe {
+        let screen = GetDC(0);
+        if screen.is_null() {
+            return None;
+        }
+        let mem = CreateCompatibleDC(screen);
+        if mem.is_null() {
+            ReleaseDC(0, screen);
+            return None;
+        }
+        let mut bits: *mut u8 = std::ptr::null_mut();
+        let bmi = Bmi {
+            bmi_header: BmiHeader {
+                bi_size: std::mem::size_of::<BmiHeader>() as u32,
+                bi_width: sw,
+                bi_height: -sh,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let dib = CreateDIBSection(screen, &bmi, 0, &mut bits, 0, 0);
+        if dib == 0 || bits.is_null() {
+            DeleteDC(mem);
+            ReleaseDC(0, screen);
+            return None;
+        }
+        let previous = SelectObject(mem, dib as isize);
+        let ok = BitBlt(mem, 0, 0, sw, sh, screen, sx, sy, SRCCOPY);
+        let mut rgb: Vec<u8> = Vec::new();
+        if ok != 0 {
+            let n = (sw as usize) * (sh as usize);
+            rgb.resize(n * 3, 0);
+            for i in 0..n {
+                let b = *bits.add(i * 4);
+                let g = *bits.add(i * 4 + 1);
+                let r = *bits.add(i * 4 + 2);
+                rgb[i * 3] = r;
+                rgb[i * 3 + 1] = g;
+                rgb[i * 3 + 2] = b;
+            }
+        }
+        SelectObject(mem, previous);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        ReleaseDC(0, screen);
+        if ok == 0 {
+            return None;
+        }
+        let img = image::RgbImage::from_raw(sw as u32, sh as u32, rgb)?;
+        let mut jpg: Vec<u8> = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 92);
+        enc.encode_image(&img).ok()?;
+        Some(jpg)
+    }
+}
+
+pub fn capture_screen_blurred(
+    sx: i32,
+    sy: i32,
+    sw: i32,
+    sh: i32,
+    blur_radius: f32,
+) -> Option<(f32, Vec<u8>)> {
+    use crate::win32::Bmi;
+    use crate::win32::BmiHeader;
+
+    const SRCCOPY: u32 = 0x00CC_0020;
 
     unsafe {
         let screen = GetDC(0);
@@ -788,7 +1249,7 @@ pub fn capture_behind_snapshot(
                 image::ExtendedColorType::Rgb8,
             )
             .ok()?;
-        Some((sx, sy, sw, sh, luma, jpg))
+        Some((luma, jpg))
     }
 }
 
@@ -1366,42 +1827,37 @@ fn taskbar_alpha_disable(tray: HWND) {
 /// attributes, so a one-shot call is silently reverted — which is exactly why
 /// "it never looked transparent". This loop re-asserts whatever mode is current.
 fn taskbar_reapply_loop() {
+    let mut last_mode = String::new();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let mode = match TASKBAR_MODE.lock() {
             Ok(g) => g.clone().unwrap_or_else(|| "off".into()),
             Err(_) => continue,
         };
-        if mode == "off" {
-            continue;
-        }
-        let class = wide("Shell_TrayWnd");
-        let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
-        if tray == 0 {
-            continue;
-        }
-        if mode == "hidden" {
-            let _ = taskbar_xaml_set_visible(false);
-            if let Some(set_wca) = resolve_wca() {
-                let _ = apply_taskbar(tray, set_wca, "clear");
+        if last_mode != mode {
+            // Leaving a hidden mode: put the strip back and drop the patch
+            // *before* the next mode does anything, so the two never fight.
+            if last_mode == "key" || last_mode == "hidden" {
+                taskbar_clip(false);
+                super::taskbar_patch::clear();
             }
-            continue;
+            last_mode = mode.clone();
         }
-        // "key" and "keyblur" leave the XAML layer visible so the icons keep
-        // painting at full strength; only the background colour is keyed out.
-        let Some(set_wca) = resolve_wca() else {
-            continue;
-        };
-        if mode == "key" || mode == "keyblur" {
-            let _ = taskbar_xaml_set_visible(true);
-            let _ = taskbar_key_enable(false);
-            let _ = apply_taskbar(
-                tray,
-                set_wca,
-                if mode == "keyblur" { "blur" } else { "off" },
-            );
+        // "key"/"hidden" used to clip the strip away here. That took the icons
+        // with it — one composition surface, no way to keep the glyphs — and the
+        // icons are not negotiable, so the strip is now left alone and the mode
+        // only reports the limitation.
+        if mode == "keyblur" {
+            if let Some(set_wca) = resolve_wca() {
+                let _ = apply_taskbar(tray_of(), set_wca, "blur");
+            }
         }
     }
+}
+
+fn tray_of() -> HWND {
+    let class = wide("Shell_TrayWnd");
+    unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) }
 }
 
 // --- Win11 XAML taskbar layer (DesktopWindowContentBridge) ---
@@ -1463,6 +1919,83 @@ fn start_taskbar_thread() {
     });
 }
 
+/// Every taskbar strip: the primary `Shell_TrayWnd` plus one
+/// `Shell_SecondaryTrayWnd` per extra monitor.
+fn taskbar_strips() -> Vec<HWND> {
+    let mut out = Vec::new();
+    let class = wide("Shell_TrayWnd");
+    let tray = unsafe { FindWindowExW(0, 0, class.as_ptr(), std::ptr::null()) };
+    if tray != 0 {
+        out.push(tray);
+    }
+    let sec = wide("Shell_SecondaryTrayWnd");
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_secondary_tray),
+            &mut out as *mut Vec<HWND> as LPARAM,
+        );
+        let _ = sec;
+    }
+    out
+}
+
+unsafe extern "system" fn enum_secondary_tray(hwnd: HWND, lp: LPARAM) -> BOOL {
+    let want = class_name(hwnd);
+    if want == "Shell_SecondaryTrayWnd" {
+        let list = lp as *mut Vec<HWND>;
+        if !list.is_null() {
+            (*list).push(hwnd);
+        }
+    }
+    // Continue: there is one per extra monitor.
+    1
+}
+
+/// True full-transparency for the taskbar area.
+///
+/// Measured on this machine, Win11 24H2: the strip's background is an
+/// acrylic/DWM surface. `SetWindowCompositionAttribute` (all four accent
+/// states) and `SetLayeredWindowAttributes` colorkey leave it pixel-identical,
+/// and colour-keying only the XAML bridge leaves the container's own dark
+/// fill behind — a black band. Clipping both the container and its
+/// `DesktopWindowContentBridge` is the one combination that leaves nothing
+/// behind: the strip area becomes the wallpaper, at the cost of the icons,
+/// which live in that same clipped layer. Without a DLL injected into
+/// explorer.exe there is no way to split them, so the honest behaviour is:
+/// strip gone → use the Dock.
+fn taskbar_clip(hide: bool) {
+    for tray in taskbar_strips() {
+        unsafe {
+            if hide {
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                SetWindowRgn(tray, rgn as isize, 1);
+            } else {
+                SetWindowRgn(tray, 0, 1);
+            }
+        }
+        // The XAML surface paints the acrylic *and* the icons; clipping it
+        // removes the last band of backdrop the container leaves visible.
+        let mut found: Option<HWND> = None;
+        unsafe {
+            let _ = EnumChildWindows(
+                tray,
+                Some(enum_xaml_child),
+                &mut found as *mut Option<HWND> as LPARAM,
+            );
+        }
+        if let Some(xaml) = found {
+            unsafe {
+                if hide {
+                    let rgn = CreateRectRgn(0, 0, 0, 0);
+                    SetWindowRgn(xaml, rgn as isize, 1);
+                } else {
+                    SetWindowRgn(xaml, 0, 1);
+                }
+            }
+        }
+    }
+}
+
 fn set_taskbar_mode(mode: &str) -> Result<(), String> {
     let mut g = TASKBAR_MODE
         .lock()
@@ -1473,16 +2006,16 @@ fn set_taskbar_mode(mode: &str) -> Result<(), String> {
 
 /// `mode`: "off" | "key" | "keyblur" | "hidden".
 ///
-/// Win11 paints the strip — background *and* icons — inside the XAML
-/// `DesktopWindowContentBridge` layer, and accent policies set on the container
-/// are largely ignored there. So the only two outcomes we can reach in-process
-/// without injecting into explorer are:
-/// - `key` / `keyblur`: colour-key just that layer's background. The icon pixels
-///   are a different colour and keep their original strength. `keyblur` also
-///   asks the container for a blurred backdrop, which some builds honour and
-///   some refuse — when refused it degrades to `key`, still icons + transparent.
-/// - `hidden`: clip the whole layer. That gives the cleanest wallpaper-through
-///   strip and takes the icons with it, so the label has to say so.
+/// Measured on this machine (Win11 24H2): the strip's background is an
+/// acrylic/DWM surface. All four `SetWindowCompositionAttribute` states and
+/// `SetLayeredWindowAttributes` colorkey — on the container and on the XAML
+/// bridge — leave its pixels byte-identical, and clipping only the XAML layer
+/// leaves the container's own fill as a black band. So:
+/// - `key` / `hidden`: clip the container *and* its XAML surface. The strip
+///   area becomes the wallpaper — real transparency, but the icons live in that
+///   same layer and go with it (that is why the option says Dock provides them).
+/// - `keyblur`: keep the strip, ask the shell for a blurred backdrop; builds
+///   that ignore it get an honest message instead of a fake "毛玻璃".
 ///
 /// Legacy names stay accepted because they are already in users' configs:
 /// "clear"/"colorkey" → `key`, "blur"/"acrylic" → `keyblur`, `alpha:NNN` → `off`
@@ -1505,6 +2038,7 @@ pub fn taskbar_accent_set(mode: &str) -> Result<String, String> {
 
     if mode == "off" {
         let _ = taskbar_xaml_set_visible(true);
+        taskbar_clip(false);
         taskbar_key_disable();
         taskbar_alpha_disable(tray);
         if let Some(set_wca) = resolve_wca() {
@@ -1514,35 +2048,48 @@ pub fn taskbar_accent_set(mode: &str) -> Result<String, String> {
         return Ok("任务栏已恢复默认".into());
     }
 
-    if mode == "hidden" {
-        if !taskbar_xaml_set_visible(false) {
-            return Err("未找到 Win11 XAML 任务栏层(DesktopWindowContentBridge)".into());
-        }
+    if mode == "hidden" || mode == "key" {
+        // Measured on this machine (Win11 26300): the strip's tinted backdrop
+        // and its icons are painted into ONE XAML composition surface. Every
+        // in-process knob was tried and re-measured — SetWindowCompositionAttribute
+        // (all 4 states × 6 flag/colour variants), DwmSetWindowAttribute(38)
+        // for all four backdrop types, SetLayeredWindowAttributes colour-key,
+        // and region-clipping the container and/or the bridge. Nothing tints the
+        // backdrop alone; clipping anything removes the icons too. The icons were
+        // explicitly declared non-negotiable, so this mode now keeps the strip
+        // exactly as the system drew it and says why, instead of quietly
+        // deleting the icons.
+        taskbar_clip(false);
+        let _ = taskbar_xaml_set_visible(true);
         taskbar_key_disable();
+        taskbar_alpha_disable(tray);
         if let Some(set_wca) = resolve_wca() {
-            let _ = apply_taskbar(tray, set_wca, "clear");
+            let _ = apply_taskbar(tray, set_wca, "off");
         }
-        set_taskbar_mode("hidden")?;
-        return Ok("任务栏已整条隐形（图标会一起消失；选「默认」恢复）".into());
+        super::taskbar_patch::clear();
+        set_taskbar_mode("off")?;
+        return Ok(
+            "任务栏保持系统原样(图标完整)。本机 Win11 把底色和图标画在同一张合成面,进程内只能整层连图标一起去掉,\
+             没有“只去底色”的接口;全透明只能靠 Dock 顶替图标,或等系统自身开放该接口。"
+                .into(),
+        );
     }
 
-    // key / keyblur. Drop any live key before re-reading the background: a
-    // capture of an already-keyed strip can report the keyed colour, and keying
-    // that would blank the icons instead of the background.
-    taskbar_key_disable();
-    let sampled = taskbar_key_enable(true)?;
+    // keyblur: keep the strip, ask the shell for a blurred backdrop. Some
+    // Win11 builds ignore it, and the message has to say so rather than
+    // pretend the glass is there.
+    taskbar_clip(false);
     let _ = taskbar_xaml_set_visible(true);
-    taskbar_alpha_disable(tray);
-    let blur_wanted = mode == "keyblur";
+    taskbar_key_disable();
     let blur_ok = match resolve_wca() {
-        Some(set_wca) => apply_taskbar(tray, set_wca, if blur_wanted { "blur" } else { "off" }),
-        None => !blur_wanted,
+        Some(set_wca) => apply_taskbar(tray, set_wca, "blur"),
+        None => false,
     };
-    set_taskbar_mode(mode)?;
-    Ok(match (blur_wanted, blur_ok) {
-        (false, _) => format!("任务栏全透明，图标不受影响（{sampled}）"),
-        (true, true) => format!("任务栏毛玻璃，图标不受影响（{sampled}）"),
-        (true, false) => format!("系统不接受模糊背景，已退成全透明（{sampled}）"),
+    set_taskbar_mode("keyblur")?;
+    Ok(if blur_ok {
+        "任务栏毛玻璃(图标不变淡)".to_string()
+    } else {
+        "系统拒绝了模糊背景,任务栏保持原样;要全透明请选「全透明(壁纸直通)」".to_string()
     })
 }
 
@@ -1634,10 +2181,18 @@ pub fn find_defview() -> Option<HWND> {
 /// recreate in microseconds. Ours is a WebView2, so the always-on-bottom
 /// top-level surface stays. `NEXDESK_ADOPT_DESKTOP=1` re-enables the experiment.
 pub fn adopt_requested() -> bool {
-    matches!(
-        std::env::var("NEXDESK_ADOPT_DESKTOP").ok().as_deref(),
-        Some("1") | Some("true") | Some("yes")
-    )
+    // Measured on 2026-11-18, do not flip this back blind:
+    // parenting the WebView2 surface into `SHELLDLL_DefView` at `HWND_BOTTOM`
+    // (the arrangement that would put the wallpaper *under* the icons, the way
+    // Wallpaper Engine does) painted the entire desktop black — wallpaper gone,
+    // icons gone — and it did not recover until the process was killed. At
+    // `HWND_TOP` it paints, but then it covers the icon list, which is exactly
+    // the "壁纸挡住图标" state we are trying to leave.
+    // So adoption stays an explicit experiment: `NEXDESK_ADOPT_DESKTOP=1`.
+    match std::env::var("NEXDESK_ADOPT_DESKTOP").ok().as_deref() {
+        Some("1") | Some("true") | Some("yes") => true,
+        _ => false,
+    }
 }
 
 /// Set once the wallpaper surface is known to be a child of DefView.
@@ -1732,7 +2287,13 @@ pub fn adopt_into_desktop(hwnd: HWND) -> Result<String, String> {
     Ok(format!("已挂进 SHELLDLL_DefView（{kind}）；{geo}"))
 }
 
-/// Size the adopted surface to the view's client rect, above any sibling.
+/// Size the adopted surface to the view's client rect at the *bottom* of the
+/// view, then lift the icon list back above it.
+///
+/// `HWND_TOP` here was the bug behind "壁纸盖住图标": it put the surface above
+/// `SysListView32`, the icon list, so every icon was painted under the
+/// wallpaper. Bottom + raise-the-list is the Wallpaper Engine arrangement —
+/// wallpaper underneath, icons floating on top.
 fn reassert_adopted_geometry(hwnd: HWND, def: HWND) -> String {
     let mut rc = Rect {
         left: 0,
@@ -1747,7 +2308,7 @@ fn reassert_adopted_geometry(hwnd: HWND, def: HWND) -> String {
     unsafe {
         let _ = SetWindowPos(
             hwnd,
-            HWND_TOP,
+            HWND_BOTTOM,
             0,
             0,
             w,
@@ -1755,7 +2316,35 @@ fn reassert_adopted_geometry(hwnd: HWND, def: HWND) -> String {
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
-    format!("{w}x{h} 置顶于 DefView")
+    raise_icon_list(def);
+    format!("{w}x{h} 置于 DefView 底层（图标在上）")
+}
+
+/// Keep `SysListView32` above any surface we parented into `SHELLDLL_DefView`.
+///
+/// Cheap enough to call on every geometry re-assert: one `SetWindowPos` with no
+/// move/size flags. The icon list already is a child of the view, so "top of the
+/// siblings" is exactly "above the wallpaper and below every app window".
+pub fn raise_icon_list(def: HWND) {
+    if def == 0 {
+        return;
+    }
+    let list_c = wide("SysListView32");
+    let list = unsafe { FindWindowExW(def, 0, list_c.as_ptr(), std::ptr::null()) };
+    if list == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            list,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
 }
 
 /// Detach when the adopted parent disappears (Explorer restart) or on teardown.
@@ -2045,7 +2634,12 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
     }
 
     const GWL_EXSTYLE: i32 = -20;
-    const WS_EX_TOPMOST: isize = 0x0008_0000;
+    // 0x8, not 0x80000: this local copy had WS_EX_TOPMOST aliased to
+    // WS_EX_LAYERED, so every "is this window topmost?" answer in this function
+    // was actually "is it layered?" — which made the NVIDIA overlay look both
+    // topmost and layered while real topmost windows looked like plain ones.
+    const WS_EX_TOPMOST: isize = 0x0000_0008;
+    const WS_EX_LAYERED: isize = 0x0008_0000;
     const WS_EX_TRANSPARENT: isize = 0x0000_0020;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
@@ -2060,6 +2654,14 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
                 | "Windows.UI.Core.CoreWindow"
                 | "MultitaskingViewFrame"
                 | "Windows.Internal.Shell.TabProxyWindow"
+                // Win11 shell XAML island host: backs the Start menu, snap-layout
+                // flyout and search flyout. Its rect is the host bounding box
+                // (e.g. a full-width 360 px top strip while dragging a window
+                // toward the top), much larger than the actual flyout — counted
+                // as an occluder it kept the whole top strip dry, which read as
+                // "the rain stopped" the moment a window was dragged.
+                | "XamlExplorerHostIslandWindow"
+                | "CEF-OSC-WIDGET"
         ) || cls.starts_with("NexDesk")
     }
 
@@ -2088,6 +2690,18 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
             return None;
         }
+        // DWM-cloaked Shell/UWP ghosts report visible + full-size but paint
+        // nothing (e.g. the explorer-owned ApplicationFrameWindow host that
+        // backs an invisible shell surface). Counted as an occluder its
+        // full-screen rect spends every drop over the wallpaper, which reads
+        // as "the rain got blocked by a window that isn't there".
+        let mut cloaked: u32 = 0;
+        unsafe {
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut std::ffi::c_void, 4);
+        }
+        if cloaked != 0 {
+            return None;
+        }
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid == self_pid {
@@ -2097,9 +2711,23 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         if skip_class(&cls) {
             return None;
         }
+        let title = window_title(hwnd);
+        if is_lyric_overlay(&cls, &title) {
+            return None;
+        }
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         // click-through / no-activate overlays are not real UI surfaces
         if ex & WS_EX_TRANSPARENT != 0 && ex & WS_EX_NOACTIVATE != 0 {
+            return None;
+        }
+        // …and neither is anything else that refuses activation. Read this off
+        // this machine: `NVIDIA GeForce Overlay` (`CEF-OSC-WIDGET`, 2559×1440,
+        // WS_EX_NOACTIVATE|LAYERED|TOOLWINDOW, *not* topmost) reports itself
+        // visible at all times. It was the only occluder in the list, so the
+        // immersive mask covered 100% of the desktop and every raindrop was
+        // trimmed to a core — "雨只有屏幕顶部一毫米，下不下来". A window you can
+        // click into always accepts activation, so NOACTIVATE is a safe line.
+        if ex & WS_EX_NOACTIVATE != 0 {
             return None;
         }
         // skip pure toolwindows (thumbnails, shells) unless huge
@@ -2126,16 +2754,31 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         if ghost {
             return None;
         }
+        // Full-display *overlay hosts* (NVIDIA's `CEF-OSC-WIDGET`, Steam, the
+        // GOG/Discord overlays, 输入法候选层) are TOPMOST + LAYERED, sit at 0,0
+        // at exactly display size, and report themselves visible all the time
+        // even when they draw nothing. Counted as an occluder they cover 100%
+        // of the desktop, which wiped the whole immersive sky and reduced every
+        // raindrop to a bright core — measured 2026-11-20 right after "只有屏幕
+        // 顶部一毫米的雨": the only rect in the list was `NVIDIA GeForce
+        // Overlay` 2559×1440. A real maximized app is not layered.
+        let layered = ex & WS_EX_LAYERED != 0;
+        let topmost = ex & WS_EX_TOPMOST != 0;
+        if layered && topmost && w * h * 100 >= (center.width as i64) * (center.height as i64) * 92 {
+            return None;
+        }
         Some(rc)
     }
 
     struct Item {
         hwnd: HWND,
+        pid: u32,
         x: i64,
         y: i64,
         w: i64,
         h: i64,
         topmost: bool,
+        tool: bool,
         focused: bool,
     }
 
@@ -2156,13 +2799,17 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
             return 1;
         };
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         ctx.items.push(Item {
             hwnd,
+            pid,
             x: rc.left as i64,
             y: rc.top as i64,
             w: (rc.right - rc.left) as i64,
             h: (rc.bottom - rc.top) as i64,
             topmost: ex & WS_EX_TOPMOST != 0,
+            tool: ex & WS_EX_TOOLWINDOW != 0,
             focused: false,
         });
         1
@@ -2179,6 +2826,30 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
         EnumWindows(Some(enum_occluder), &mut ctx as *mut Ctx as LPARAM);
     }
     let mut items: Vec<Item> = ctx.items;
+    // Same-process secondary overlays (music desktop-lyric bars): a pid keeps
+    // its largest main window; a short topmost/tool overlay that is clearly
+    // smaller is not a surface to keep dry — this also covers lyrics whose
+    // window title gets rewritten to the current lyric line. The main app
+    // window still counts as an occluder; only the floating companion drops.
+    {
+        let mut main_area: std::collections::HashMap<u32, i64> = Default::default();
+        for it in &items {
+            let a = it.w * it.h;
+            let e = main_area.entry(it.pid).or_insert(0);
+            if a > *e {
+                *e = a;
+            }
+        }
+        items.retain(|it| {
+            let main = main_area.get(&it.pid).copied().unwrap_or(0);
+            let area = it.w * it.h;
+            let is_main = main > 0 && area >= main;
+            if !is_main && it.h <= 160 && (it.topmost || it.tool) && area * 2 < main {
+                return false;
+            }
+            true
+        });
+    }
     // EnumWindows returns windows front→back, topmost band first. Group
     // topmost ahead of normal (stable keeps Z order inside each band).
     items.sort_by_key(|it| !it.topmost);
@@ -2238,6 +2909,10 @@ pub fn weather_occluders() -> (Vec<serde_json::Value>, i64) {
             "y": it.y,
             "w": it.w,
             "h": it.h,
+            // The handle lets the weather loop re-read this window's rect every
+            // frame (GetWindowRect is a few µs) instead of relying on a 400 ms
+            // sample, which is why dragging a window made rain fall under it.
+            "hwnd": it.hwnd as i64,
             "kind": "window",
             "topmost": it.topmost,
             "focused": it.focused,
@@ -2603,4 +3278,468 @@ mod taskbar_mode_tests {
         }
         assert!(normalize_mode("plugin-window").is_err());
     }
+}
+
+/// Drag a desktop item with the cursor instead of asking Windows to run its
+/// own caption move loop.
+///
+/// `startDragging()` (tao's `ReleaseCapture` + `WM_NCLBUTTONDOWN/HTCAPTION`)
+/// does **nothing** on a `WS_EX_NOACTIVATE` window: DefWindowProc refuses to
+/// enter the modal move loop for a window that cannot be activated, and the
+/// call returns success anyway. That is the whole of "组件和盒子都不能拖动".
+///
+/// So move it ourselves: remember the cursor's offset inside the window, then
+/// `SetWindowPos` on the same offset every 8 ms until the left button is up.
+/// The frontend's `onMoved` / `onResized` listeners still write the result
+/// back, so nothing else changes.
+pub fn drag_by_cursor(
+    window: &WebviewWindow,
+    mut adjust: impl FnMut(i32, i32, i32, i32) -> (i32, i32) + Send + 'static,
+    on_end: impl FnOnce(i32, i32) + Send + 'static,
+) -> bool {
+    #[repr(C)]
+    struct DragPoint {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct DragRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    extern "system" {
+        fn GetCursorPos(p: *mut DragPoint) -> i32;
+        fn GetWindowRect(h: isize, r: *mut DragRect) -> i32;
+        fn GetAsyncKeyState(vk: i32) -> i16;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    }
+    const VK_LBUTTON: i32 = 0x01;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = hwnd.0 as isize;
+    unsafe {
+        let mut cur = DragPoint { x: 0, y: 0 };
+        if GetCursorPos(&mut cur) == 0 {
+            return false;
+        }
+        let mut rect = DragRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let dx = cur.x - rect.left;
+        let dy = cur.y - rect.top;
+        let ww = rect.right - rect.left;
+        let hh = rect.bottom - rect.top;
+        crate::blog(&format!("drag: started hwnd=0x{hwnd:X} offset={dx},{dy}"));
+        std::thread::spawn(move || {
+            let mut frames = 0u32;
+            loop {
+                if GetAsyncKeyState(VK_LBUTTON) & -0x8000i16 == 0 {
+                    break;
+                }
+                let mut p = DragPoint { x: 0, y: 0 };
+                if GetCursorPos(&mut p) != 0 {
+                    // Follow the cursor, then let the caller pull the result
+                    // onto the alignment grid (snap.rs).
+                    let (x, y) = adjust(p.x - dx, p.y - dy, ww, hh);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        0,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                frames += 1;
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            let mut done = DragRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut done) != 0 {
+                crate::blog(&format!(
+                    "drag: ended frames={frames} -> {},{}",
+                    done.left, done.top
+                ));
+                on_end(done.left, done.top);
+            }
+        });
+    }
+    true
+}
+
+/// Resize a desktop item from its bottom-right corner, by hand.
+///
+/// Same reason as [`drag_by_cursor`]: the resize handle cannot ask Windows for
+/// its own sizing loop on a `WS_EX_NOACTIVATE` window. A JS `pointermove` loop
+/// that calls `setSize()` is worse still — every frame is a round trip through
+/// the IPC bridge and the webview, which is what made the clock freeze the
+/// moment the handle was touched. So the loop lives here, on its own thread,
+/// at 8 ms, and only the final size goes back through the page.
+pub fn resize_by_cursor(
+    window: &WebviewWindow,
+    min_w: i32,
+    min_h: i32,
+    on_end: impl FnOnce(i32, i32) + Send + 'static,
+) -> bool {
+    #[repr(C)]
+    struct DragPoint {
+        x: i32,
+        y: i32,
+    }
+    #[repr(C)]
+    struct DragRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    extern "system" {
+        fn GetCursorPos(p: *mut DragPoint) -> i32;
+        fn GetWindowRect(h: isize, r: *mut DragRect) -> i32;
+        fn GetAsyncKeyState(vk: i32) -> i16;
+        fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    }
+    const VK_LBUTTON: i32 = 0x01;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let hwnd = hwnd.0 as isize;
+    unsafe {
+        let mut cur = DragPoint { x: 0, y: 0 };
+        if GetCursorPos(&mut cur) == 0 {
+            return false;
+        }
+        let mut rect = DragRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let start_w = rect.right - rect.left;
+        let start_h = rect.bottom - rect.top;
+        let (sx, sy) = (cur.x, cur.y);
+        crate::blog(&format!(
+            "resize: started hwnd=0x{hwnd:X} size={start_w}x{start_h}"
+        ));
+        std::thread::spawn(move || {
+            let mut frames = 0u32;
+            let mut last = (0i32, 0i32);
+            let (mut cur_w, mut cur_h) = (start_w, start_h);
+            loop {
+                if GetAsyncKeyState(VK_LBUTTON) & -0x8000i16 == 0 {
+                    break;
+                }
+                let mut p = DragPoint { x: 0, y: 0 };
+                if GetCursorPos(&mut p) != 0 {
+                    let w = (start_w + (p.x - sx)).max(min_w);
+                    let h = (start_h + (p.y - sy)).max(min_h);
+                    last = (p.x - sx, p.y - sy);
+                    // Only move the window when the size actually changed: the
+                    // webview relayouts on every WM_SIZE, and calling it 125×/s
+                    // for the same size is what made the drag feel sticky.
+                    if (w, h) != (cur_w, cur_h) {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            0,
+                            0,
+                            0,
+                            w,
+                            h,
+                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        cur_w = w;
+                        cur_h = h;
+                    }
+                }
+                frames += 1;
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            let mut done = DragRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut done) != 0 {
+                let w = done.right - done.left;
+                let h = done.bottom - done.top;
+                crate::blog(&format!("resize: ended frames={frames} cursor_delta={},{} -> {w}x{h}", last.0, last.1));
+                on_end(w, h);
+            }
+        });
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Peripheral discovery for the Dock's system column.
+//
+// Bluetooth endpoints still come from WinRT. This enumerator only adds facts
+// Windows can prove from PnP: a USB VID/PID is present, a HID collection is a
+// mouse or keyboard, and a USB audio node exists. A 2.4G dongle remains a
+// receiver — it is never called "the mouse" merely because a mouse happens to
+// be paired with it. No wireless battery level is invented from USB presence.
+// ---------------------------------------------------------------------------
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW,
+    CM_Locate_DevNodeW, CR_SUCCESS, CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT,
+    CM_LOCATE_DEVNODE_NORMAL,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPROP_TYPE_STRING, DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_Class,
+    DEVPKEY_Device_FriendlyName,
+};
+use windows_sys::Win32::Foundation::DEVPROPKEY;
+
+#[derive(Clone, Debug)]
+pub struct PeripheralScanItem {
+    pub instance: String,
+    pub name: String,
+    pub description: String,
+    pub mouse: bool,
+    pub keyboard: bool,
+    pub controller: bool,
+    pub audio: bool,
+    pub battery: Option<u8>,
+    pub detail: String,
+}
+
+pub struct PeripheralAdapter;
+
+impl PeripheralAdapter {
+    pub fn scan(self) -> Vec<PeripheralScanItem> {
+        static CACHE: std::sync::OnceLock<Mutex<(Instant, Vec<PeripheralScanItem>)>> =
+            std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new((Instant::now() - std::time::Duration::from_secs(60), Vec::new()))
+        });
+        if let Ok(g) = cache.lock() {
+            if g.0.elapsed() < std::time::Duration::from_secs(5) {
+                return g.1.clone();
+            }
+        }
+        let mut rows = Vec::new();
+        rows.extend(scan_usb_groups());
+        rows.extend(scan_xinput());
+        if let Ok(mut g) = cache.lock() {
+            *g = (Instant::now(), rows.clone());
+        }
+        rows
+    }
+}
+
+fn dev_prop_string(instance: &[u16], key: &DEVPROPKEY) -> Option<String> {
+    let mut node = 0u32;
+    if unsafe { CM_Locate_DevNodeW(&mut node, instance.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+        return None;
+    }
+    let mut ty = 0u32;
+    let mut buf = vec![0u16; 256];
+    let mut size = (buf.len() * 2) as u32;
+    if unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            key,
+            &mut ty,
+            buf.as_mut_ptr() as *mut u8,
+            &mut size,
+            0,
+        )
+    } != CR_SUCCESS
+        || ty != DEVPROP_TYPE_STRING
+        || size < 2
+    {
+        return None;
+    }
+    let mut chars = (size as usize / 2).min(buf.len());
+    while chars > 0 && buf[chars - 1] == 0 {
+        chars -= 1;
+    }
+    Some(String::from_utf16_lossy(&buf[..chars]))
+}
+
+fn id_list(filter: *const u16) -> Vec<String> {
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    let mut size = 0u32;
+    if unsafe { CM_Get_Device_ID_List_SizeW(&mut size, filter, flags) } != CR_SUCCESS || size == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u16; size as usize];
+    if unsafe { CM_Get_Device_ID_ListW(filter, buf.as_mut_ptr(), size, flags) } != CR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for &v in &buf {
+        if v == 0 {
+            if !cur.is_empty() {
+                out.push(String::from_utf16_lossy(&cur));
+                cur.clear();
+            }
+        } else {
+            cur.push(v);
+        }
+    }
+    out
+}
+
+fn vid_pid(id: &str) -> Option<String> {
+    let s = id.to_ascii_uppercase();
+    let at = s.find("VID_")?;
+    let rest = s.get(at..)?;
+    let vid = rest.get(4..8)?;
+    let rest2 = rest.get(8..)?;
+    let pid_at = rest2.find("PID_")?;
+    let pid = rest2.get(pid_at + 4..pid_at + 8)?;
+    if !vid.bytes().all(|b| b.is_ascii_hexdigit()) || !pid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("VID_{vid}&PID_{pid}"))
+}
+
+#[derive(Default, Clone)]
+struct UsbGroup {
+    instance: String,
+    name: String,
+    desc: String,
+    mouse: bool,
+    keyboard: bool,
+    controller: bool,
+    audio: bool,
+}
+
+fn scan_usb_groups() -> Vec<PeripheralScanItem> {
+    let mut groups: BTreeMap<String, UsbGroup> = BTreeMap::new();
+    for filter in [windows_sys::core::w!("USB"), windows_sys::core::w!("HID")] {
+        for id in id_list(filter) {
+            let Some(hw) = vid_pid(&id) else { continue };
+            let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+            let class = dev_prop_string(&wide, &DEVPKEY_Device_Class).unwrap_or_default();
+            let bus = dev_prop_string(&wide, &DEVPKEY_Device_BusReportedDeviceDesc).unwrap_or_default();
+            let friendly = dev_prop_string(&wide, &DEVPKEY_Device_FriendlyName).unwrap_or_default();
+            let lower = format!("{class} {bus} {friendly}").to_ascii_lowercase();
+            let is_mouse = class.eq_ignore_ascii_case("Mouse")
+                || lower.contains("mouse") || lower.contains("鼠标");
+            let is_keyboard = class.eq_ignore_ascii_case("Keyboard")
+                || lower.contains("keyboard") || lower.contains("键盘");
+            // "Hub Controller" and "AURA LED Controller" are not gamepads.
+            // Only an explicit game-controller class or gaming vocabulary counts.
+            let is_controller = class.eq_ignore_ascii_case("XnaComposite")
+                || lower.contains("xbox") || lower.contains("gamepad")
+                || lower.contains("joypad") || lower.contains("joystick")
+                || lower.contains("手柄");
+            let is_audio = class.eq_ignore_ascii_case("MEDIA")
+                || lower.contains("headset") || lower.contains("headphone")
+                || lower.contains("earphone") || lower.contains("speaker")
+                || lower.contains("audio") || lower.contains("microphone")
+                || lower.contains("耳机") || lower.contains("音箱");
+            let g = groups.entry(hw).or_default();
+            if g.instance.is_empty() && (is_mouse || is_keyboard || is_controller || is_audio) {
+                g.instance.clone_from(&id);
+            }
+            if g.desc.is_empty() && !bus.is_empty() { g.desc.clone_from(&bus); }
+            if g.name.is_empty() {
+                g.name = if !friendly.is_empty() { friendly } else { bus.clone() };
+            }
+            g.mouse |= is_mouse;
+            g.keyboard |= is_keyboard;
+            g.controller |= is_controller;
+            g.audio |= is_audio;
+        }
+    }
+    let mut out = Vec::new();
+    for (hw, g) in groups {
+        let n = format!("{} {}", g.desc, g.name).to_ascii_lowercase();
+        let receiver = n.contains("receiver") || n.contains("dongle") || n.contains("2.4g")
+            || n.contains("接收器");
+        if !(g.mouse || g.keyboard || g.controller || g.audio || receiver) {
+            continue;
+        }
+        let name = if g.desc.is_empty() { g.name.clone() } else { g.desc.clone() };
+        let mut detail = format!("USB {hw}");
+        if g.mouse && g.keyboard { detail.push_str(" · 键盘/鼠标接口"); }
+        else if g.mouse { detail.push_str(" · 鼠标接口"); }
+        else if g.keyboard { detail.push_str(" · 键盘接口"); }
+        if g.audio { detail.push_str(" · 音频接口"); }
+        if g.controller { detail.push_str(" · 游戏控制器"); }
+        if receiver { detail.push_str(" · 无线状态未知"); }
+        out.push(PeripheralScanItem {
+            instance: if g.instance.is_empty() { hw.clone() } else { g.instance },
+            name,
+            description: g.desc,
+            mouse: g.mouse,
+            keyboard: g.keyboard,
+            controller: g.controller,
+            audio: g.audio,
+            battery: None,
+            detail,
+        });
+    }
+    out
+}
+
+#[repr(C)]
+struct XInputState {
+    packet: u32,
+    rest: [u8; 260],
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> isize;
+    #[link_name = "GetProcAddress"]
+    fn GetProcAddressK(module: isize, name: *const u8) -> isize;
+}
+
+fn scan_xinput() -> Vec<PeripheralScanItem> {
+    let mut out = Vec::new();
+    // Resolve at runtime: XInput's import library is not always present in the
+    // SDK search path, and a missing gamepad DLL must never break the app.
+    let wide: Vec<u16> = "xinput1_4.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module == 0 { return out; }
+    let addr = unsafe { GetProcAddressK(module, b"XInputGetState\0".as_ptr()) };
+    if addr == 0 { return out; }
+    let get_state: XInputGetStateFn = unsafe { std::mem::transmute(addr) };
+    for i in 0..4u32 {
+        let mut state = XInputState { packet: 0, rest: [0; 260] };
+        if unsafe { get_state(i, &mut state) } != 0 { continue; }
+        out.push(PeripheralScanItem {
+            instance: format!("XINPUT\\{i}"),
+            name: format!("Xbox 手柄 {}", i + 1),
+            description: format!("Xbox 手柄 {}", i + 1),
+            mouse: false,
+            keyboard: false,
+            controller: true,
+            audio: false,
+            battery: None,
+            detail: "XInput · 已连接".into(),
+        });
+    }
+    out
 }

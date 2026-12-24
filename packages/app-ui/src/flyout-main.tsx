@@ -4,6 +4,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { toneOfLuma } from "@nexdesk/shared";
 import "./glass.css";
+import { bootTheme } from "./theme-boot";
 import "./flyout.css";
 
 type WifiNetwork = {
@@ -17,9 +18,18 @@ type WifiNetwork = {
   connectable: boolean;
 };
 
+type NetConnection = {
+  kind: "wired" | "wifi";
+  name: string;
+  ipv4: string;
+  ipv6: string;
+};
+
 type Panel = {
   kind: "wifi" | "wired" | "offline";
   wired: boolean;
+  /** Every up adapter with its IP — wired and Wi-Fi can both be present. */
+  connections: NetConnection[];
   wifi: {
     radioPresent: boolean;
     /** `WLAN_INTERFACE_STATE`; 0 = the radio is off / not ready. */
@@ -41,6 +51,26 @@ function Bars({ value }: { value: number }) {
         <i key={i} className={i < lit ? "on" : ""} style={{ height: 4 + i * 3 }} />
       ))}
     </span>
+  );
+}
+
+/** An ethernet jack, for a wired link — the bars glyph reads as Wi-Fi. */
+function WiredGlyph() {
+  return (
+    <svg
+      className="fly__wired"
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="2.5" y="5.5" width="11" height="7" rx="1" />
+      <path d="M5.5 5.5V3.5h5v2" />
+      <path d="M5 12.5v1.5M8 12.5v1.5M11 12.5v1.5" />
+    </svg>
   );
 }
 
@@ -116,6 +146,7 @@ function NetPanel() {
   };
 
   const on = data?.wifi.networks.find((n) => n.connected) || null;
+  const conns = data?.connections ?? [];
   const radioOff = !!data && data.wifi.radioPresent && data.wifi.state === 0;
   const noRadio = !!data && !data.wifi.radioPresent;
   const rest = (data?.wifi.networks || []).filter((n) => !n.connected);
@@ -142,24 +173,32 @@ function NetPanel() {
         </button>
       </div>
 
-      {data?.kind === "wired" ? (
-        <div className="fly__state">
-          <Bars value={100} />
-          <span className="name">有线网络</span>
-          <span className="pct">已连接</span>
-        </div>
-      ) : on ? (
-        <div className="fly__state">
-          <Bars value={on.signal} />
-          <span className="name">{on.ssid}</span>
-          <button
-            className="fly__act"
-            style={{ opacity: 1 }}
-            disabled={busy}
-            onClick={() => void run("断开", () => invoke("net_wifi_disconnect"))}
-          >
-            断开
-          </button>
+      {conns.length > 0 ? (
+        <div className="fly__conns">
+          {conns.map((c, i) => {
+            const isWifi = c.kind === "wifi";
+            const name = (isWifi ? data?.wifi.connectedSsid || c.name : c.name) || (isWifi ? "无线网络" : "有线网络");
+            return (
+              <div className="fly__conn" key={`${c.kind}:${c.name}:${i}`}>
+                {isWifi ? <Bars value={on?.signal ?? 100} /> : <WiredGlyph />}
+                <span className="fly__conn-text">
+                  <span className="fly__conn-name" title={name}>{name}</span>
+                  <span className="fly__conn-ip">{c.ipv4 || c.ipv6 || "已连接"}</span>
+                  {c.ipv4 && c.ipv6 ? <span className="fly__conn-ip6">{c.ipv6}</span> : null}
+                </span>
+                {isWifi ? (
+                  <button
+                    className="fly__act"
+                    style={{ opacity: 1 }}
+                    disabled={busy}
+                    onClick={() => void run("断开", () => invoke("net_wifi_disconnect"))}
+                  >
+                    断开
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ) : (
         <div className="fly__state">
@@ -185,8 +224,13 @@ function NetPanel() {
           >
             <Bars value={n.signal} />
             <span className="ssid">{n.ssid}</span>
-            {!n.connectable ? <span className="tag">不可连接</span> : null}
-            {n.secured && !n.saved ? <span className="tag">🔒</span> : null}
+            {!n.connectable ? <span className="fly__row-meta">不可连接</span> : null}
+            {n.secured && !n.saved ? (
+              <svg className="fly__row-meta" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" aria-label="需要密码" role="img">
+                <rect x="3.5" y="7" width="9" height="7" rx="1.75" />
+                <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+              </svg>
+            ) : null}
             {n.saved && !n.connected ? (
               <span
                 className="fly__act"
@@ -237,9 +281,7 @@ function NetPanel() {
         {rest.length === 0 && !ask ? <div className="fly__label">{emptyNote}</div> : null}
       </div>
 
-      <div className="fly__foot">
-        <span className="fly__err">{err}</span>
-      </div>
+      {err && <div className="fly__foot" role="alert"><span className="fly__err">{err}</span></div>}
     </>
   );
 }
@@ -253,11 +295,21 @@ type TrayIcon = {
   file?: string;
 };
 
-function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
+// Survives the per-open remount so the plate paints at its real height on the
+// first frame instead of opening short and jumping when the read lands.
+let trayCache: TrayIcon[] | null = null;
+
+function TrayPanel({
+  onRows,
+  onReady,
+}: {
+  onRows: (n: number) => void;
+  onReady?: (ok: boolean) => void;
+}) {
   // `null` = still reading. The list comes from a helper that has to open the
   // shell's own overflow for a moment to see any of it, so the first read after
   // a boot is never instant.
-  const [icons, setIcons] = useState<TrayIcon[] | null>(null);
+  const [icons, setIcons] = useState<TrayIcon[] | null>(trayCache);
   const [err, setErr] = useState("");
 
   useEffect(() => {
@@ -269,6 +321,7 @@ function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
           if (raw) {
             const list = JSON.parse(raw) as TrayIcon[];
             if (!alive) return;
+            trayCache = list;
             setIcons(list);
             // The shell paints the overflow at 16 device px, which is soft at
             // our tile size: swap in each program's own file icon when it lands.
@@ -280,7 +333,10 @@ function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
                   return p ? { ...it, file: convertFileSrc(p) } : it;
                 }),
               );
-              if (alive) setIcons(fixed);
+              if (alive) {
+                trayCache = fixed;
+                setIcons(fixed);
+              }
             })();
             return;
           }
@@ -289,7 +345,10 @@ function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
         }
         await new Promise((r) => setTimeout(r, 300));
       }
-      if (alive) setIcons([]);
+      if (alive) {
+        trayCache = [];
+        setIcons([]);
+      }
     })();
     return () => {
       alive = false;
@@ -300,6 +359,11 @@ function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
   // Same contract as the mixer: the shell sizes the window from the number of
   // tiles, so four icons no longer float in a 460px plate.
   useEffect(() => onRows(iconCount), [iconCount, onRows]);
+  // `null` is the loading state. Sizing the window from the placeholder and then
+  // again from the rows is what made the plate collapse and grow back on open;
+  // the shell waits for this before it fits at all.
+  const ready = icons !== null;
+  useEffect(() => onReady?.(ready), [ready, onReady]);
 
   const fire = async (it: TrayIcon) => {
     setErr("");
@@ -313,23 +377,22 @@ function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
 
   return (
     <>
-      <div className="fly__head">
-        <span>隐藏的托盘图标</span>
-        <span className="spacer" />
-        <button
-          className="fly__x"
-          title="关闭"
-          onClick={() => void invoke("flyout_hide")}
-        >
-          ✕
-        </button>
-      </div>
       {icons === null ? (
         <div className="tray__note">正在读取…</div>
       ) : icons.length === 0 ? (
         <div className="tray__note">任务栏上没有隐藏的图标</div>
       ) : (
-        <div className="tray__grid">
+        <div
+          className="tray__grid"
+          onContextMenu={(e) => {
+            // The per-icon context menus belong to the shell's own buttons; only
+            // it can draw them. Right-click keeps that door open now that the
+            // plate is a bare icon grid with no footer link.
+            e.preventDefault();
+            void invoke("tray_system_overflow");
+            void invoke("flyout_hide");
+          }}
+        >
           {icons.map((it, i) => (
             <button
               key={i}
@@ -337,27 +400,26 @@ function TrayPanel({ onRows }: { onRows: (n: number) => void }) {
               title={it.name}
               onClick={() => void fire(it)}
             >
-              <img src={it.file || `data:image/png;base64,${it.png}`} alt="" draggable={false} />
-              <span>{it.name}</span>
+              {it.png || it.file ? (
+                // The island grab is the icon the taskbar actually paints for
+                // this button — the source of truth. The exe file icon is only a
+                // fallback: two builds of one program (Qoder / Qoder CN) share a
+                // generic exe picture, so letting it win made their tiles identical.
+                <img
+                  src={it.png ? `data:image/png;base64,${it.png}` : it.file}
+                  alt=""
+                  draggable={false}
+                />
+              ) : (
+                // A read taken while the shell's flyout was parked off-screen has
+                // no pixels to show; the program's own file icon may still land.
+                <i className="tray__noico" />
+              )}
             </button>
           ))}
         </div>
       )}
-      <div className="fly__foot">
-        <span className="fly__err">{err}</span>
-        <span className="spacer" />
-        <button
-          className="tray__link"
-          onClick={() => {
-            // The context menus belong to the shell's own buttons; only it can
-            // draw them.
-            void invoke("tray_system_overflow");
-            void invoke("flyout_hide");
-          }}
-        >
-          系统托盘菜单
-        </button>
-      </div>
+      {err ? <div className="tray__note">{err}</div> : null}
     </>
   );
 }
@@ -375,6 +437,23 @@ type AudioRow = {
 };
 
 type MixerSnap = { master: number; muted: boolean; sessions: AudioRow[] };
+
+type AudioDevice = {
+  /** Endpoint id, handed back verbatim to `audio_set_default_device`. */
+  id: string;
+  name: string;
+  default: boolean;
+};
+
+type ImeEntry = {
+  /** HKL as hex, handed back verbatim to `ime_select`. */
+  id: string;
+  name: string;
+  lang: string;
+  current: boolean;
+};
+
+type ImeStatus = { entries: ImeEntry[] };
 
 /** The filled part of a track is a gradient stop, and a pseudo-element cannot
     read the input's value — so the percentage travels as a custom property. */
@@ -418,9 +497,98 @@ function Speaker({ pct, muted }: { pct: number; muted: boolean }) {
   );
 }
 
-function MixerPanel({ onRows }: { onRows: (n: number) => void }) {
-  const [snap, setSnap] = useState<MixerSnap | null>(null);
+// Survives the per-open remount: the first frame paints the last known rows so
+// the plate does not open short and jump when the COM read lands.
+let mixerCache: MixerSnap | null = null;
+
+function ImePanel({ onReady }: { onReady?: (ok: boolean) => void }) {
+  const [data, setData] = useState<ImeStatus | null>(null);
   const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const refresh = useCallback(async () => {
+    try {
+      setData(await invoke<ImeStatus>("ime_panel_status"));
+    } catch (e) {
+      setErr(String(e).slice(0, 90));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const unOpen = listen<string>("flyout://open", (e) => {
+      if (e.payload === "ime") void refresh();
+    });
+    return () => {
+      void unOpen.then((f) => f());
+    };
+  }, [refresh]);
+
+  const pick = (id: string) => {
+    if (busy) return;
+    setBusy(true);
+    setErr("");
+    // Rust hands focus back to the app the user was in; closing the panel lands
+    // them there with the new input method already active.
+    void invoke("ime_select", { id })
+      .then(() => void invoke("flyout_hide"))
+      .catch((e) => {
+        setErr(`切换:${String(e).slice(0, 80)}`);
+        setBusy(false);
+        void refresh();
+      });
+  };
+
+  const entries = data?.entries ?? [];
+  // The list is the height: wait for the first read before the shell fits.
+  const ready = data !== null || err !== "";
+  useEffect(() => onReady?.(ready), [ready, onReady]);
+  return (
+    <>
+      <div className="fly__head">
+        <span>输入法</span>
+        <span className="spacer" />
+        <button className="fly__x" title="关闭" onClick={() => void invoke("flyout_hide")}>
+          ✕
+        </button>
+      </div>
+
+      <div className="fly__list" role="group" aria-label="选择输入法">
+        {entries.map((e) => (
+          <button
+            key={e.id}
+            className={"fly__row ime__row" + (e.current ? " ime__row--on" : "")}
+            disabled={busy}
+            aria-pressed={e.current}
+            onClick={() => pick(e.id)}
+            title={e.current ? "当前输入法" : "切换到此输入法"}
+          >
+            <span className="ime__tick">{e.current ? "✓" : ""}</span>
+            <span className="ime__name">{e.name}</span>
+            {e.lang && e.lang !== e.name ? <span className="ime__lang">{e.lang}</span> : null}
+          </button>
+        ))}
+        {data && entries.length === 0 ? <div className="fly__label">没有检测到输入法</div> : null}
+      </div>
+
+      {err && <div className="fly__foot" role="alert"><span className="fly__err">{err}</span></div>}
+    </>
+  );
+}
+
+function MixerPanel({
+  onRows,
+  onReady,
+}: {
+  onRows: (n: number) => void;
+  onReady?: (ok: boolean) => void;
+}) {
+  const [snap, setSnap] = useState<MixerSnap | null>(mixerCache);
+  const [err, setErr] = useState("");
+  // The output-device picker: a short list folded behind one button so the
+  // panel stays compact until the user actually wants to change device.
+  const [devices, setDevices] = useState<AudioDevice[]>([]);
+  const [devOpen, setDevOpen] = useState(false);
   // A slider never waits for the round trip: the row is rewritten locally the
   // instant the handle moves, and the re-read that follows confirms it.
   const dragging = useRef(false);
@@ -428,17 +596,43 @@ function MixerPanel({ onRows }: { onRows: (n: number) => void }) {
 
   const pull = useCallback(async () => {
     try {
-      setSnap(await invoke<MixerSnap>("audio_panel"));
+      const s = await invoke<MixerSnap>("audio_panel");
+      mixerCache = s;
+      setSnap(s);
     } catch (e) {
       setErr(String(e).slice(0, 90));
     }
   }, []);
+
+  const pullDevices = useCallback(() => {
+    void invoke<AudioDevice[]>("audio_devices")
+      .then(setDevices)
+      .catch(() => undefined);
+  }, []);
+
+  const pickDevice = (id: string) => {
+    setDevOpen(false);
+    // Optimistic: mark the choice now, then re-read both the device list and the
+    // master level (which belongs to the new default once the switch lands).
+    setDevices((d) => d.map((x) => ({ ...x, default: x.id === id })));
+    void invoke("audio_set_default_device", { id })
+      .then(() => {
+        pullDevices();
+        void pull();
+      })
+      .catch(() => pullDevices());
+  };
 
   // The shell sizes the window from this, so it only needs to hear when the
   // number of rows changes - the 1.5 s poll would otherwise re-cut the window's
   // rounded region for a height that has not moved.
   const rowCount = snap?.sessions.length ?? 0;
   useEffect(() => onRows(rowCount), [rowCount, onRows]);
+  // Zero rows means "no app is making noise" *and* "still reading" — the shell
+  // cannot tell them apart, so it must not size the window until the first
+  // snapshot lands (or the read fails).
+  const ready = snap !== null || err !== "";
+  useEffect(() => onReady?.(ready), [ready, onReady]);
 
   const busy = () => dragging.current || Object.keys(pending.current).length > 0;
 
@@ -450,10 +644,13 @@ function MixerPanel({ onRows }: { onRows: (n: number) => void }) {
 
   useEffect(() => {
     void pull();
+    pullDevices();
     const unOpen = listen<string>("flyout://open", (e) => {
       if (e.payload === "mixer") {
         shown.current = true;
+        setDevOpen(false);
         void pull();
+        pullDevices();
       }
     });
     const unClose = listen("flyout://close", () => {
@@ -470,7 +667,7 @@ function MixerPanel({ onRows }: { onRows: (n: number) => void }) {
       void unOpen.then((f) => f());
       void unClose.then((f) => f());
     };
-  }, [pull]);
+  }, [pull, pullDevices]);
 
   const patch = (id: string, next: Partial<AudioRow>) =>
     setSnap((s) =>
@@ -529,7 +726,7 @@ function MixerPanel({ onRows }: { onRows: (n: number) => void }) {
         </button>
       </div>
 
-      <div className="mix__master">
+      <div className="mix__master mix__well">
         <button
           className={snap?.muted ? "mix__btn mix__btn--off" : "mix__btn"}
           title={snap?.muted ? "取消静音" : "静音"}
@@ -553,6 +750,38 @@ function MixerPanel({ onRows }: { onRows: (n: number) => void }) {
         />
         <span className="mix__pct">{snap ? snap.master : 0}%</span>
       </div>
+
+      {devices.length > 0 ? (
+        <div className="mix__dev">
+          <button
+            className="mix__devbtn mix__well"
+            aria-label="切换输出设备"
+            title="切换输出设备"
+            onClick={() => setDevOpen((o) => !o)}
+          >
+            <span className="mix__devname">
+              {devices.find((d) => d.default)?.name ?? "输出设备"}
+            </span>
+            <span className={"mix__devchev" + (devOpen ? " open" : "")}>▾</span>
+          </button>
+          {devOpen ? (
+            <div className="mix__devlist">
+              {devices.map((d) => (
+                <button
+                  key={d.id}
+                  className={"mix__devrow" + (d.default ? " on" : "")}
+                  onClick={() => pickDevice(d.id)}
+                >
+                  <span className="mix__devtick">{d.default ? "✓" : ""}</span>
+                  <span className="mix__devlabel" title={d.name}>
+                    {d.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       <div className="fly__label">应用</div>
 
@@ -653,6 +882,23 @@ function MenuPanel({ items, who }: { items: MenuItem[]; who: string }) {
   );
 }
 
+/// The blurred desktop snapshot Rust grabs from behind the still-hidden
+/// window — the bottom glass layer, same trick as the launchpad's `lp-behind`.
+/// x/y are the bitmap's offset from the window's top-left in device px; they
+/// change when `flyout_fit` moves the window under the fixed capture.
+type Behind = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  luma: number;
+  url: string;
+  /// A 1:1 crop of the same spot, no blur. The plate's corners sit outside its
+  /// rounded clip, so whatever they show has to be the desktop itself; the
+  /// blurred `url` there reads as a soft halo around the arc.
+  sharp?: { x: number; y: number; w: number; h: number; url: string };
+};
+
 /// The shell's design height, in CSS px — what `flyout_fit` is told when a
 /// panel wants the whole window instead of sizing itself.
 const FLYOUT_H = 460;
@@ -664,8 +910,36 @@ function Flyout() {
   // The mixer is as tall as its rows; a two-stream list in a 460px shell is
   // mostly empty glass. `rows` is the mixer telling the shell how many it drew.
   const [rows, setRows] = useState(0);
+  // Tray / mixer / IME read their contents from the shell, so the first layout
+  // pass has nothing to measure. Fitting the window to the placeholder and then
+  // again to the real list is a double height change the eye reads as the plate
+  // jumping; the fit effect below holds until a panel says it has its data.
+  const [ready, setReady] = useState(true);
   const [menu, setMenu] = useState<{ who: string; items: MenuItem[] }>({ who: "dock", items: [] });
+  const [behind, setBehind] = useState<Behind | null>(null);
+  // Bumped on every open: remounting the plate restarts its arrival animation
+  // (the window itself is reused) and gives each panel a fresh read.
+  const [seq, setSeq] = useState(0);
+  // Bumped when a *different* key is pressed while the plate is already up. The
+  // plate stays where it is (no arrival replay — that read as a blink) and only
+  // the panel body cross-fades.
+  const [swapSeq, setSwapSeq] = useState(0);
+  // The window outlives its own fade-out: Rust emits `flyout://hide`, waits for
+  // the exit to finish and only then hides the HWND.
+  const [closing, setClosing] = useState(false);
+  // True once Rust has shown the HWND. The plate mounts one IPC round earlier
+  // (it needs `kind` to lay the panel out), and its arrival animation is held
+  // paused until this flips — a hidden WebView2 composites nothing, so an
+  // animation started while hidden is already finished when the window appears.
+  const [go, setGo] = useState(false);
   const shell = useRef<HTMLDivElement | null>(null);
+  // Context menus keep the dark material whatever is behind them. The plate's
+  // tone follows the local wallpaper luma, which is right for the panels that
+  // sit over a wallpaper, and wrong for a menu: over a bright photo it opened
+  // as a milky grey slab with the dock's dark glass beside it. Menus belong to
+  // the chrome, not to the wallpaper.
+  const darkMenu = useRef(false);
+  const dpr = window.devicePixelRatio || 1;
 
   useEffect(() => {
     const el = shell.current;
@@ -673,31 +947,139 @@ function Flyout() {
     // The network panel keeps the full plate — its list scrolls, so the height is
     // doing useful work. The short panels size themselves to their content.
     const isMenu = kind === "menu";
-    const fit = isMenu || kind === "mixer" || kind === "tray";
-    const measured = Math.ceil(el.getBoundingClientRect().height);
-    const h = fit
-      ? Math.min(FLYOUT_H, isMenu ? measured : Math.max(150, measured))
-      : FLYOUT_H;
-    void invoke("flyout_fit", { height: h }).catch(() => undefined);
-  }, [kind, rows, menu]);
+    const fit = isMenu || kind === "mixer" || kind === "tray" || kind === "ime";
+    // A menu's items arrive with the open event, so it is always measurable. The
+    // other fitted panels are still showing their placeholder at this point.
+    const waiting = fit && !isMenu && !ready;
+    // Shortest a fitted panel may be. This used to be 150 and the tray — whose
+    // content is barely a hundred pixels — learned that 150 as its size, so it
+    // opened with dead glass under the last row and kept doing it on every open
+    // (`flyoutHeights.tray` in the config cached the floor, not the content).
+    const MIN_PANEL_H = isMenu ? 0 : 96;
+    // Coalesce the fit. The mixer's stream list lands in two or three IPC
+    // batches, and each batch used to send its own height immediately: measured
+    // 457 → placeholder 150 → partial 425 → 457, i.e. the window collapsed and
+    // re-inflated inside 60ms. Reported as "混音器展开像果冻跳一下" while the
+    // panels that measure once stayed smooth. One target, 140ms later, settles it.
+    let timer = 0;
+    let lastSent = -1;
+    const flush = () => {
+      const measured = Math.ceil(el.getBoundingClientRect().height);
+      const h = fit ? Math.min(FLYOUT_H, Math.max(MIN_PANEL_H, measured)) : FLYOUT_H;
+      if (Math.abs(h - lastSent) < 2) return;
+      lastSent = h;
+      // The kind travels with the number: a fit measured for one panel must
+      // never resize the window that is now showing another one.
+      void invoke("flyout_fit", { height: h, kind }).catch(() => undefined);
+    };
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(flush, 140);
+    };
+    if (waiting) return;
+    schedule();
+    if (!fit) return;
+    // `seq` is in the deps so this runs on EVERY open — reopening the same kind
+    // leaves `kind`/`rows` unchanged, and place_flyout_raw reset the window to the
+    // full 460px plate, so without this the panel would stay tall. The observer
+    // then follows the real content height as the async tray/mixer read settles.
+    let last = -1;
+    const ro = new ResizeObserver(() => {
+      const measured = Math.ceil(el.getBoundingClientRect().height);
+      if (measured === last) return;
+      last = measured;
+      schedule();
+    });
+    ro.observe(el);
+    return () => {
+      window.clearTimeout(timer);
+      ro.disconnect();
+    };
+  }, [kind, rows, menu, seq, ready]);
 
   useEffect(() => {
     document.documentElement.style.margin = "0";
     document.body.style.margin = "0";
     document.body.style.overflow = "hidden";
 
+    const applyTone = (l: number | null) => {
+      document.documentElement.dataset.tone = darkMenu.current ? "dark" : toneOfLuma(l);
+    };
     const pull = () =>
       void invoke<number | null>("theme_luma")
-        .then((l) => {
-          document.documentElement.dataset.tone = toneOfLuma(l);
-        })
+        .then(applyTone)
         .catch(() => undefined);
     pull();
 
     const unOpen = listen<string>("flyout://open", (e) => {
-      setKind(e.payload || "net");
+      const next = e.payload || "net";
+      darkMenu.current = next === "menu";
+      setKind(next);
+      // The fresh capture lands a beat later; the old one belongs to the
+      // previous rect and would flash in the wrong place.
+      setBehind(null);
+      setClosing(false);
+      // Re-arm: the plate below remounts on `seq` and must sit on its start
+      // frame until the window is actually on screen.
+      setGo(false);
+      setSeq((s) => s + 1);
+      // A new panel starts loading: hold the fit until it reports real content.
+      setReady(false);
+      pull();
+      // Belt and braces: if the reveal event is ever lost, the panel appears
+      // instead of staying at opacity 0. Costs nothing when the event arrives
+      // (it lands within a few ms of the show).
+      window.setTimeout(() => setGo(true), 600);
+    });
+    // Same plate, new panel: keep the backdrop (it is the same desktop) and let
+    // the body do the work.
+    const unSwap = listen<string>("flyout://swap", (e) => {
+      const next = e.payload || "net";
+      darkMenu.current = next === "menu";
+      setKind(next);
+      setClosing(false);
+      setSwapSeq((s) => s + 1);
+      setReady(false);
       pull();
     });
+    // The HWND is on screen: release the arrival animation.
+    const unReveal = listen("flyout://reveal", () => {
+      setGo(true);
+      // One line per open, with the viewport the page actually got. The plate
+      // is `inset:0`, so if the WebView child lagged a resize behind, this is
+      // where it shows up (a 150 here under a 460 window is the "panel opens
+      // half-styled / half-height" report). Rust logs `flyout fit` next to it.
+      void invoke("page_log", {
+        msg: `[flyout-page] reveal viewport ${window.innerWidth}x${window.innerHeight}`,
+      }).catch(() => undefined);
+    });
+    // Departure: mirror Rust's `FLYOUT_EXIT_MS` so the HWND disappears on the
+    // frame the glass has finished fading, not before.
+    const unHide = listen("flyout://hide", () => setClosing(true));
+    const unBehind = listen<Behind>("flyout://behind", (e) => {
+      if (!e.payload) return;
+      setBehind(e.payload);
+      // Tone from the local backdrop, not the whole wallpaper — the same
+      // crossover the launchpad uses. A menu ignores it (see `darkMenu`).
+      applyTone(e.payload.luma);
+    });
+    const unBehindPos = listen<{ x: number; y: number }>("flyout://behind-pos", (e) => {
+      setBehind((b) => {
+        if (!b) return b;
+        // The window moved under a fixed capture: both images shift by the
+        // same delta, or the corner crop stops lining up with the plate.
+        const dx = e.payload.x - b.x;
+        const dy = e.payload.y - b.y;
+        return {
+          ...b,
+          x: e.payload.x,
+          y: e.payload.y,
+          sharp: b.sharp
+            ? { ...b.sharp, x: b.sharp.x + dx, y: b.sharp.y + dy }
+            : b.sharp,
+        };
+      });
+    });    const unClose = listen("flyout://close", () => setBehind(null));
     const unMenu = listen<{ who: string; items: MenuItem[] }>("flyout://menu", (e) => {
       setMenu({ who: e.payload?.who ?? "dock", items: e.payload?.items ?? [] });
     });
@@ -717,24 +1099,92 @@ function Flyout() {
     return () => {
       window.removeEventListener("keydown", esc);
       void unOpen.then((f) => f());
+      void unSwap.then((f) => f());
+      void unReveal.then((f) => f());
+      void unHide.then((f) => f());
+      void unBehind.then((f) => f());
+      void unBehindPos.then((f) => f());
+      void unClose.then((f) => f());
       void unMenu.then((f) => f());
       void unWp.then((f) => f());
     };
   }, []);
 
-  const fit = kind === "mixer" || kind === "tray" || kind === "menu";
+  const fit = kind === "mixer" || kind === "tray" || kind === "menu" || kind === "ime";
+  // Rust holds the *bottom* edge for a panel and moves its top down (it hangs
+  // from the key that opened it), so the body has to sit on the bottom edge or
+  // every height change would shift the content instead of growing the plate.
+  // A menu is the opposite — pinned under the pointer, growing downward — and
+  // keeps the top-anchored `.fly--fit` layout it has always used.
+  const bottomAnchor = fit && kind !== "menu";
   return (
-    <div className="nx-glass fly__glass">
-      <div className={"fly" + (fit ? " fly--fit" : "")} ref={shell}>
+    <div className="fly__shell" data-kind={kind} key={seq}>
+      {behind?.sharp ? (
+        // Second copy of the same snapshot, deliberately OUTSIDE the rounded,
+        // overflow-hidden box and unfiltered. The WebView's own surface is
+        // black wherever the page leaves a pixel empty, and the four corner
+        // notches are exactly that — they used to be hidden by a 1-bit window
+        // region, which cut the plate's antialiased arc into a stair-step.
+        // It uses the sharp crop, not the plate's blurred one: at 1:1 the
+        // corner is the desktop pixel for pixel, so the arc blends into it.
+        <img
+          className="fly__behind fly__behind--open"
+          src={behind.sharp.url}
+          alt=""
+          draggable={false}
+          style={{
+            left: behind.sharp.x / dpr,
+            top: behind.sharp.y / dpr,
+            width: behind.sharp.w / dpr,
+            height: behind.sharp.h / dpr,
+          }}
+        />
+      ) : null}
+      <div
+        className={
+          "fly__glass" +
+          (go ? " fly__glass--go" : "") +
+          (closing ? " fly__glass--closing" : "")
+        }
+      >
+        {behind && kind !== "mixer" ? (
+          <img
+            className="fly__behind"
+            src={behind.url}
+            alt=""
+            draggable={false}
+            style={{
+              left: behind.x / dpr,
+              top: behind.y / dpr,
+              width: behind.w / dpr,
+              height: behind.h / dpr,
+            }}
+          />
+        ) : null}
+      <div className="fly__tint" />
+      <div
+        className={
+          "fly" +
+          (fit ? " fly--fit" : "") +
+          (bottomAnchor ? " fly--bottom" : "") +
+          (kind === "tray" ? " fly--tray" : "") +
+          (swapSeq > 0 ? " fly--swap" : "")
+        }
+        key={kind + ":" + swapSeq}
+        ref={shell}
+      >
         {kind === "net" ? (
           <NetPanel />
         ) : kind === "tray" ? (
-          <TrayPanel onRows={setRows} />
+          <TrayPanel onRows={setRows} onReady={setReady} />
         ) : kind === "mixer" ? (
-          <MixerPanel onRows={setRows} />
+          <MixerPanel onRows={setRows} onReady={setReady} />
+        ) : kind === "ime" ? (
+          <ImePanel onReady={setReady} />
         ) : kind === "menu" ? (
           <MenuPanel items={menu.items} who={menu.who} />
         ) : null}
+      </div>
       </div>
     </div>
   );
@@ -745,3 +1195,5 @@ window.onerror = (m, src, line) => {
 };
 
 createRoot(document.getElementById("root")!).render(<Flyout />);
+
+bootTheme();

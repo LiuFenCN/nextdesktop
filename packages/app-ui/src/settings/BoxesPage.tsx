@@ -1,7 +1,7 @@
 import { BoxesManager } from "../boxes-manager";
 
-type BoxTheme = { opacity: number; blur: number; showTitle: boolean };
-type Rule = { exts: string; boxId: string };
+type BoxTheme = { opacity: number; blur: number; showTitle: boolean; autoCollapse: boolean };
+type Rule = { exts: string; keywords: string; boxId: string };
 type BoxOption = { id: string; title: string };
 
 type Props = {
@@ -9,10 +9,12 @@ type Props = {
   boxTheme: BoxTheme;
   rules: Rule[];
   boxOptions: BoxOption[];
+  autoOrganize: boolean;
   onThemeField: (patch: Partial<BoxTheme>) => void;
   onSaveRules: (rules: Rule[]) => void;
   onFirstBoxId: () => string;
   onRunOrganize: () => void;
+  onAutoOrganize: (on: boolean) => void;
   onLog: (line: string) => void;
 };
 
@@ -83,11 +85,29 @@ export function BoxesPage(props: Props) {
           />
           显示盒子标题栏
         </label>
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12.5,
+            margin: "6px 0",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={boxTheme.autoCollapse}
+            onChange={(e) => props.onThemeField({ autoCollapse: e.target.checked })}
+          />
+          自动折叠(鼠标经过展开,离开折叠;锁定的盒子不受影响)
+        </label>
       </section>
       <section className="card">
         <h2>整理规则</h2>
         <p className="hint" style={{ marginTop: 0 }}>
-          按后缀把桌面文件自动归入对应盒子。逗号分隔多个后缀,例如 .jpg,.png。
+          按后缀或文件名关键词把桌面文件归入对应盒子,任一匹配即生效。逗号分隔多项,例如后缀
+          .jpg,.png 或关键词 截图,发票。
         </p>
         {props.rules.map((r, i) => (
           <div
@@ -96,12 +116,23 @@ export function BoxesPage(props: Props) {
           >
             <input
               className="input"
-              style={{ maxWidth: 220 }}
+              style={{ maxWidth: 150 }}
               value={r.exts}
               placeholder=".jpg,.png"
               onChange={(e) => {
                 const next = [...props.rules];
                 next[i] = { ...r, exts: e.target.value };
+                props.onSaveRules(next);
+              }}
+            />
+            <input
+              className="input"
+              style={{ maxWidth: 150 }}
+              value={r.keywords}
+              placeholder="关键词:截图,发票"
+              onChange={(e) => {
+                const next = [...props.rules];
+                next[i] = { ...r, keywords: e.target.value };
                 props.onSaveRules(next);
               }}
             />
@@ -133,7 +164,10 @@ export function BoxesPage(props: Props) {
         <div className="row" style={{ marginTop: 10 }}>
           <button
             onClick={() =>
-              props.onSaveRules([...props.rules, { exts: "", boxId: props.onFirstBoxId() }])
+              props.onSaveRules([
+                ...props.rules,
+                { exts: "", keywords: "", boxId: props.onFirstBoxId() },
+              ])
             }
           >
             ＋ 添加规则
@@ -146,6 +180,23 @@ export function BoxesPage(props: Props) {
             立即整理桌面
           </button>
         </div>
+        <label
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            fontSize: 12.5,
+            margin: "10px 0 0",
+            cursor: "pointer",
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={props.autoOrganize}
+            onChange={(e) => props.onAutoOrganize(e.target.checked)}
+          />
+          实时自动整理(桌面出现匹配文件时自动归入盒子)
+        </label>
       </section>
     </>
   );

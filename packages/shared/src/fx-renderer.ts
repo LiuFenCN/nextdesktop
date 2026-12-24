@@ -46,6 +46,7 @@ export type FxDrawState = {
   fishSpawned: boolean;
   drips: FxDrip[];
   splashT: number;
+  frost?: { w: number; h: number; count: number; path: Path2D };
 };
 
 export function createFxDrawState(): FxDrawState {
@@ -85,8 +86,8 @@ export function effectiveIntensity(cfg: FxConfig): number {
   if (p === "clear") return 0;
   if (p === "cloudy") return Math.max(cfg.intensity, 0.25);
   if (p === "fog" || p === "frost") return Math.max(cfg.intensity, 0.55);
-  if (p === "sandstorm" || p === "wind" || p === "leaves") return Math.max(cfg.intensity, 0.6);
-  if (p === "fireflies" || p === "aurora" || p === "rainbow") return Math.max(cfg.intensity, 0.55);
+  if (p === "sandstorm" || p === "wind") return Math.max(cfg.intensity, 0.6);
+  if (p === "fireflies" || p === "aurora") return Math.max(cfg.intensity, 0.55);
   return Math.max(cfg.intensity, 0.55);
 }
 
@@ -114,10 +115,6 @@ export function demoIntensityFor(preset: FxConfig["preset"]): number {
       return 0.7;
     case "wind":
       return 0.55;
-    case "rainbow":
-      return 0.4;
-    case "leaves":
-      return 0.5;
     case "fireflies":
     case "aurora":
       return 0.45;
@@ -223,41 +220,6 @@ function drawFish(
 // kirakira sparkles. All procedural — no external art, so there is nothing to
 // license and nothing to load at frame time.
 
-function sakuraPetal(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  s: number,
-  rot: number,
-  alpha: number,
-  deep: boolean,
-): void {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(rot);
-  // Two-tone teardrop: a pale face grading into a shaded edge is what makes it
-  // read as cel-shaded rather than a flat pink blob.
-  const g = ctx.createLinearGradient(-s, -s, s, s);
-  if (deep) {
-    g.addColorStop(0, `rgba(255, 186, 212, ${alpha})`);
-    g.addColorStop(1, `rgba(238, 126, 168, ${alpha})`);
-  } else {
-    g.addColorStop(0, `rgba(255, 228, 240, ${alpha})`);
-    g.addColorStop(1, `rgba(255, 176, 205, ${alpha})`);
-  }
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.moveTo(0, -s);
-  ctx.bezierCurveTo(s * 0.95, -s * 0.65, s * 0.78, s * 0.72, 0, s);
-  ctx.bezierCurveTo(-s * 0.78, s * 0.72, -s * 0.95, -s * 0.65, 0, -s);
-  ctx.fill();
-  // Soft highlight near the tip — the anime petal gloss.
-  ctx.fillStyle = `rgba(255, 255, 255, ${alpha * 0.5})`;
-  ctx.beginPath();
-  ctx.ellipse(-s * 0.26, -s * 0.3, s * 0.2, s * 0.11, -0.6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
 
 function raindrop(
   ctx: CanvasRenderingContext2D,
@@ -285,6 +247,29 @@ function raindrop(
   ctx.beginPath();
   ctx.arc(x, y, 1.3 + alpha, 0, Math.PI * 2);
   ctx.fill();
+}
+
+function frostPath(state: FxDrawState, w: number, h: number, count: number): Path2D {
+  const cached = state.frost;
+  if (cached && cached.w === w && cached.h === h && cached.count === count) return cached.path;
+
+  // 固定种子：密度变化时只增减末尾霜晶，调整画布大小时保留相对位置。
+  let seed = 0x672c;
+  const random = () => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 0x100000000);
+  const path = new Path2D();
+  for (let i = 0; i < count; i += 1) {
+    const x = random() * w;
+    const y = random() * h;
+    const radius = 4 + random() * 5;
+    const rotation = random() * Math.PI / 3;
+    for (let k = 0; k < 6; k += 1) {
+      const angle = rotation + k * Math.PI / 3;
+      path.moveTo(x, y);
+      path.lineTo(x + Math.cos(angle) * radius, y + Math.sin(angle) * radius);
+    }
+  }
+  state.frost = { w, h, count, path };
+  return path;
 }
 
 function snowflake(
@@ -600,10 +585,8 @@ export function drawFxFrame(
   const isSpecial =
     preset === "sandstorm" ||
     preset === "wind" ||
-    preset === "leaves" ||
     preset === "fireflies" ||
     preset === "aurora" ||
-    preset === "rainbow" ||
     preset === "frost";
 
   // Atmospheric / special FX — always visible enough on desktop
@@ -615,19 +598,9 @@ export function drawFxFrame(
       ctx.fillStyle = `rgba(200, 210, 220, ${a})`;
       ctx.fillRect(0, 0, w, h);
       const n = Math.floor(60 + intensity * 80);
-      for (let i = 0; i < n; i += 1) {
-        const x = Math.random() * w;
-        const y = Math.random() * h;
-        ctx.strokeStyle = "rgba(230,240,255,0.55)";
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        for (let k = 0; k < 6; k += 1) {
-          const ang = (k / 6) * Math.PI * 2;
-          ctx.moveTo(x, y);
-          ctx.lineTo(x + Math.cos(ang) * 7, y + Math.sin(ang) * 7);
-        }
-        ctx.stroke();
-      }
+      ctx.strokeStyle = "rgba(230,240,255,0.55)";
+      ctx.lineWidth = 1.4;
+      ctx.stroke(frostPath(state, w, h, n));
     } else {
       // Drifting translucent bands — reads as rolling fog instead of a
       // flat gray wash.
@@ -698,29 +671,9 @@ export function drawFxFrame(
     ctx.restore();
   }
 
-  if (preset === "rainbow") {
-    ctx.save();
-    if (windowRects.length > 0) clipOutWindows(ctx, w, h, windowRects);
-    const cx = w * 0.5;
-    const cy = h * 1.02;
-    const r0 = Math.min(w, h) * 0.5;
-    const colors = ["#f55", "#fc6", "#5d6", "#5cf", "#85f", "#c6f"];
-    colors.forEach((c, i) => {
-      ctx.beginPath();
-      ctx.strokeStyle = c;
-      ctx.globalAlpha = 0.45 + intensity * 0.35;
-      ctx.lineWidth = 12;
-      ctx.arc(cx, cy, r0 + i * 14, Math.PI * 1.05, Math.PI * 1.95);
-      ctx.stroke();
-    });
-    ctx.globalAlpha = 1;
-    ctx.restore();
-  }
-
   if (
     preset === "sandstorm" ||
     preset === "wind" ||
-    preset === "leaves" ||
     preset === "fireflies" ||
     preset === "hail"
   ) {
@@ -734,7 +687,7 @@ export function drawFxFrame(
       const y =
         preset === "fireflies"
           ? (((i * 53) % h) + Math.sin(t + i) * 30) % h
-          : (((i * 53) % h) + t * (preset === "leaves" ? 55 : 110) + i * 7) % (h + 20);
+          : (((i * 53) % h) + t * 110 + i * 7) % (h + 20);
       if (preset === "sandstorm") {
         ctx.fillStyle = `rgba(210, 155, 70, ${0.35 + intensity * 0.3})`;
         ctx.fillRect(x, y, 4 + (i % 8), 2 + (i % 3));
@@ -745,12 +698,6 @@ export function drawFxFrame(
         ctx.moveTo(x, y);
         ctx.lineTo(x + 36, y - 3);
         ctx.stroke();
-      } else if (preset === "leaves") {
-        // 二次元: cherry-blossom petals tumbling down, alternating a pale and
-        // a deeper pink so the drift has depth.
-        const rot = (t * 0.9 + i) % (Math.PI * 2);
-        const s = 4 + (i % 5);
-        sakuraPetal(ctx, x, y, s, rot, 0.9, i % 3 === 0);
       } else if (preset === "fireflies") {
         const a = 0.4 + 0.5 * Math.abs(Math.sin(t * 2 + i));
         sparkle(ctx, x, y, 2.2 + (i % 3) * 0.5, a);

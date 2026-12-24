@@ -20,6 +20,12 @@ export default defineConfig({
         wallpaper: resolve(root, "wallpaper.html"),
         start: resolve(root, "start.html"),
         flyout: resolve(root, "flyout.html"),
+        // One page per widget window (Rainmeter model), see widget_windows.rs.
+        widget: resolve(root, "widget.html"),
+        // One page per box window, see box_windows.rs.
+        box: resolve(root, "box.html"),
+        // The on-wallpaper control bar (bottom centre), see hud_window.rs.
+        hud: resolve(root, "hud.html"),
       },
     },
   },

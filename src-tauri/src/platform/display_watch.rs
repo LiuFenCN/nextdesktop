@@ -185,6 +185,17 @@ fn on_display_change(app: &AppHandle) {
         let _ = app.emit("boxes://changed", serde_json::json!({}));
     }
 
+    // Desktop widgets use the same absolute window coordinates and the same
+    // stranding failure.
+    let wmoved =
+        crate::widgets::clamp_to_desktop(vw as f64 / scale as f64, vh as f64 / scale as f64);
+    if wmoved > 0 {
+        crate::blog(&format!(
+            "display change: {wmoved} widgets pulled on-screen"
+        ));
+        let _ = app.emit("widgets://changed", serde_json::json!({}));
+    }
+
     // Frontend surfaces (FX canvas, boxes) measure from the webview, so they
     // need an explicit nudge to re-read the new size.
     let _ = app.emit(

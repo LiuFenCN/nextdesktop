@@ -1,0 +1,357 @@
+[
+  {
+    "i": 0,
+    "len": 77,
+    "head": " | varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.0,1.0);} | "
+  },
+  {
+    "i": 1,
+    "len": 2153,
+    "head": " | uniform sampler2D Q99x;uniform vec2 Qirl;varying vec2 vUv;float Qg7h(vec2 Q7wy){return dot(textureLod(Q99x,Q7wy,0.0).rgb,vec3(0.3,0.59,0.11));}float Qc0e(vec2 Q7wy,float x,float y){return Qg7h(Q7wy+Qirl*vec2(x,y));}float Qpx4(int i){return i==0?1.0:(i==1?1.5:(i<5?2.0:4.0));}vec2 Qe1w(vec2 Qull,vec2 Qzfr,float Qat0,float Qks4,float threshold,bool Qs82,vec2 Q2kn){vec2 Q7wy=Qull+Qat0*Qzfr*Qpx4(0);float Qovf=Qg7h(Q7wy)-Qks4;bool Qt78=abs(Qovf)>=threshold;for(int i=1;i<6&& !Qt78;i++){Q7wy+=Qat0*Qzfr*Qpx4(i);Qovf=Qg7h(Q7wy)-Qks4;Qt78=abs(Qovf)>=threshold;}if(!Qt78)Q7wy+=Qat0*Qzfr*8.0;float Qki4=Qat0*(Qs82?Q7wy.x-Q2kn.x:Q7wy.y-Q2kn.y);return vec2(Qki4,Qovf);}void main(){vec2 Q7wy=vUv;float m=Qg7h(Q7wy);float n=Qc0e(Q7wy,0.0,1.0);float e=Qc0e(Q7wy,1.0,0.0);float s=Qc0e(Q7wy,0.0,-1.0);float w=Qc0e(Q7wy,-1.0,0.0);float Qndy=Qc0e(Q7wy,1.0,1.0);float Qq4o=Qc0e(Q7wy,-1.0,1.0);float Q91x=Qc0e(Q7wy,1.0,-1.0);float Q576=Qc0e(Q7wy,-1.0,-1.0);float Q095=max(max(max(max(n,e),s),w),m);float Qo7v=min(min(min(min(n,e),s),w),m);float Qn7w=Q095-Qo7v;if(Qn7w<max(0.0312,0.063*Q095)){gl_FragColor=texture2D(Q99x,Q7wy);return;}float average=(2.0*(n+e+s+w)+Qndy+Qq4o+Q91x+Q576)/12.0;float Q0az=smoothstep(0.0,1.0,clamp(abs(average-m)/Qn7w,0.0,1.0));float Qvwx=Q0az*Q0az;float Qvxy=abs(n+s-2.0*m)*2.0+abs(Qndy+Q91x-2.0*e)+abs(Qq4o+Q576-2.0*w);float Qe42=abs(e+w-2.0*m)*2.0+abs(Qndy+Qq4o-2.0*n)+abs(Q91x+Q576-2.0*s);bool Qs82=Qvxy>=Qe42;float Qyra=Qs82?n:e;float Qhdo=Qs82?s:w;float Q3a3=abs(Qyra-m);float Qnoe=abs(Qhdo-m);float Qpvo=Qs82?Qirl.y:Qirl.x;float Qss0=Qyra;float Q3rw=Q3a3;if(Q3a3<Qnoe){Qpvo= -Qpvo;Qss0=Qhdo;Q3rw=Qnoe;}vec2 Qull=Q7wy;vec2 Qzfr=Qs82?vec2(Qirl.x,0.0):vec2(0.0,Qirl.y);if(Qs82)Qull.y+=Qpvo*0.5;else Qull.x+=Qpvo*0.5;float Qks4=(m+Qss0)*0.5;float threshold=Q3rw*0.25;vec2 Qjwo=Qe1w(Qull,Qzfr,1.0,Qks4,threshold,Qs82,Q7wy);vec2 Qj3b=Qe1w(Qull,Qzfr,-1.0,Qks4,threshold,Qs82,Q7wy);bool Qgtj=Qjwo.x<=Qj3b.x;float Q1ed=Qgtj?Qjwo.x:Qj3b.x;bool Qpad=(Qgtj?Qjwo.y:Qj3b.y)>=0.0;float Q6nc=Qpad==(m-Qks4>=0.0)?0.0:0.5-Q1ed/(Qjwo.x+Qj3b.x);float Qytw=max(Qvwx,Q6nc);if(Qs82)Q7wy.y+=Qpvo*Qytw;else Q7wy.x+=Qpvo*Qytw;gl_FragColor=texture2D(Q99x,Q7wy);} | "
+  },
+  {
+    "i": 2,
+    "len": 2113,
+    "head": " | #include <common> | uniform float Qof7;uniform vec3 Q3yz;uniform sampler2D Qm7u,Q956,Qqh3,Q1mr;uniform vec4 Qgc2,Q9dl,Qay2,Qjdw;uniform float Qdbs,Qqrc,Qkd3;uniform float Q3p6,Q1de,Qg9h;uniform float Qut1,Qrh7,Q9da,Qazn,Qucy;uniform float Qne0,Q6s0,Qmt0,Qvg8,Qmk8;varying vec2 vUv;varying vec3 Q67v;varying vec3 Qpyr;"
+  },
+  {
+    "i": 3,
+    "len": 340,
+    "head": " | #include <common> | uniform float Q5z3;uniform vec3 Qujc;uniform float Qxfi,Ql6x,Qmo8,Qs55;attribute vec3 Qqe4;attribute vec3 Q49b;attribute vec3 Qd5q;attribute vec3 Qpee;attribute vec4 Qwh9;attribute vec4 Qcqg;attribute vec4 Q6rf;varying vec2 vUv;varying vec2 Qcfa;varying vec4 Qnqy;varying vec3 Q67v;varying vec3 Qpyr;varying vec4 vColor;"
+  },
+  {
+    "i": 4,
+    "len": 2873,
+    "head": " | #ifdef Q2v7 | attribute vec4 tangent;varying vec4 Qrog;"
+  },
+  {
+    "i": 5,
+    "len": 3,
+    "head": " | } | "
+  },
+  {
+    "i": 6,
+    "len": 95,
+    "head": " | #ifdef Q93b | varying vec4 Qmll;varying vec3 Qigb;varying float Qq0y;varying float Qif4;"
+  },
+  {
+    "i": 7,
+    "len": 258,
+    "head": " | #ifdef Q93b | Qmll=gl_Position;Qigb=(modelMatrix*vec4(0.0,0.0,0.0,1.0)).xyz;Qq0y=projectionMatrix[1][1]/projectionMatrix[0][0];Qif4=isOrthographic?(projectionMatrix[3][2]+1.0)/projectionMatrix[2][2]:projectionMatrix[3][2]/(projectionMatrix[2][2]-1.0);"
+  },
+  {
+    "i": 8,
+    "len": 241,
+    "head": " | #include <common> | #include <skinning_pars_vertex>"
+  },
+  {
+    "i": 9,
+    "len": 2085,
+    "head": " | #ifdef Qmke | uniform float Qof7;uniform sampler2D Qzlo;uniform vec4 Qd8k;uniform vec4 Qhhp;uniform vec4 Q4z1;uniform float Q6zi;uniform float Quky;uniform float Qkf2;"
+  },
+  {
+    "i": 10,
+    "len": 734,
+    "head": " | #include <common> | uniform float Qof7;varying vec2 vUv;varying vec3 Q67v;varying vec3 Qpyr;varying vec4 vColor;"
+  },
+  {
+    "i": 11,
+    "len": 2291,
+    "head": " | #ifdef Q93b | uniform float Qnu4,Q8kc,Q5iw,Qf5d;"
+  },
+  {
+    "i": 12,
+    "len": 1450,
+    "head": " | uniform sampler2D Qjtb;uniform sampler2D Q2bk;uniform sampler2D Qhma;uniform sampler2D Qbnl;uniform vec4 Q6ax,Qypx,Qlvc,Qhz8;uniform vec4 Q8ft,Qcyk,Q6ny,Qta9;uniform vec4 Qw01,Qo47,Qkx4,Qmxo;uniform vec4 Q7a0,Q89p,Qory,Qt56;uniform vec4 Q1bs;uniform vec4 Q4qs;uniform vec4 Qk75;uniform float Qa0h,Qde6;uniform float Qj4y,Qm03;uniform float Qcho,Qc27;uniform float Qa1a,Qst8;uniform float Q08l;uniform float Qwlx,Qvpy,Q63w,Qmyf;uniform float Q6rq,Qhdr,Qk6c,Qox8;uniform float Qwyt;void main(){vec2 Qkno=Q1ko(); | #ifdef Qct5"
+  },
+  {
+    "i": 13,
+    "len": 3494,
+    "head": " | uniform sampler2D Qjtb;uniform vec4 Q6ax,Qypx,Qlvc,Qhz8;uniform float Q6z4; | #if Qhd2 > 0"
+  },
+  {
+    "i": 14,
+    "len": 406,
+    "head": " | uniform float Qnv2;uniform vec3 Qtky;uniform float Qvqb;uniform float Qs6l;uniform sampler2D Quxd;uniform vec4 Qbct;uniform float Qsbt;uniform float Qp9f;uniform vec3 Q9qv;float Q8z6(vec3 Qsfn,vec2 uv){if(Qnv2<0.5)return 0.0;float d=Qvqb-dot(Qsfn,Qtky);if(Qs6l>0.0){d+=Qs6l*texture2D(Quxd,vec2(uv.x,1.0-uv.y)*Qbct.xy+Qbct.zw).r;}if(clamp(d*Qsbt,0.0,1.0)<0.01)discard;return clamp((Qp9f-d)*Qsbt,0.0,1.0);} | "
+  },
+  {
+    "i": 15,
+    "len": 1638,
+    "head": " | uniform sampler2DShadow Qdk3;uniform mat4 Qkbm;uniform vec3 Qbz7;uniform vec2 Q5tw;uniform vec4 Qjd8;void Qrg1(float offset,out vec3 a,out vec3 b){float Qx2b=(offset+0.5)*(offset+0.5)*0.5;float Qt5i=min(offset,0.0);float Qfkw=max(offset,0.0);float Q89b=1.0-offset;float Qf11=1.0+offset;a=0.16*vec3(Qx2b-offset,Q89b,Q89b-Qt5i*Qt5i+1.0);b=0.16*vec3(Qf11-Qfkw*Qfkw+1.0,Qf11,Qx2b);}float Q7s9(vec3 P,vec3 N){vec3 Quh1=Qbz7;float Q75k=1.0-clamp(-dot(N,Quh1),0.0,0.9);vec3 Q44q=P+Quh1*(Q5tw.x*Q75k)+N*(Q5tw.y*Q75k);vec3 c=(Qkbm*vec4(Q44q,1.0)).xyz;if(c.x<=0.0||c.y<=0.0||c.x>=1.0||c.y>=1.0||c.z>=1.0)return 1.0;float z=max(c.z,0.0);vec2 t=c.xy*Qjd8.zw;vec2 Qn9u=floor(t+0.5);vec2 Quue=t-Qn9u;vec3 Qryd,Qz5z,Qrov,Q4cw;Qrg1(Quue.x,Qryd,Qz5z);Qrg1(Quue.y,Qrov,Q4cw);vec3 Qovg=vec3(Qryd.x+Qryd.y,Qryd.z+Qz5z.x,Qz5z.y+Qz5z.z);vec3 Qyxb=vec3(Qrov.x+Qrov.y,Qrov.z+Q4cw.x,Q4cw.y+Q4cw.z);vec3 Qfiz=(vec3(Qryd.y,Qz5z.x,Qz5z.z)/Qovg+vec3(-2.5,-0.5,1.5))*Qjd8.x;vec3 Qd4a=(vec3(Qrov.y,Q4cw.x,Q4cw.z)/Qyxb+vec3(-2.5,-0.5,1.5))*Qjd8.y;vec2 Qhue=Qn9u*Qjd8.xy;float s=0.0;s+=Qovg.x*Qyxb.x*texture(Qdk3,vec3(Qhue+vec2(Qfiz.x,Qd4a.x),z));s+=Qovg.y*Qyxb.x*texture(Qdk3,vec3(Qhue+vec2(Qfiz.y,Qd4a.x),z));s+=Qovg.z*Qyxb.x*texture(Qdk3,vec3(Qhue+vec2(Qfiz.z,Qd4a.x),z));s+=Qovg.x*Qyxb.y*texture(Qdk3,vec3(Qhue+vec2(Qfiz.x,Qd4a.y),z));s+=Qovg.y*Qyxb.y*texture(Qdk3,vec3(Qhue+vec2(Qfiz.y,Qd4a.y),z));s+=Qovg.z*Qyxb.y*texture(Qdk3,vec3(Qhue+vec2(Qfiz.z,Qd4a.y),z));s+=Qovg.x*Qyxb.z*texture(Qdk3,vec3(Qhue+vec2(Qfiz.x,Qd4a.z),z));s+=Qovg.y*Qyxb.z*texture(Qdk3,vec3(Qhue+vec2(Qfiz.y,Qd4a.z),z));s+=Qovg.z*Qyxb.z*texture(Qdk3,vec3(Qhue+vec2(Qfiz.z,Qd4a.z),z));return s;} | "
+  },
+  {
+    "i": 16,
+    "len": 353,
+    "head": " | #include <common> | #include <skinning_pars_vertex>"
+  },
+  {
+    "i": 17,
+    "len": 306,
+    "head": " | uniform sampler2D Qj7a;uniform float Qd76;uniform float Qjsh;varying vec2 vUv; | #ifdef Qubg"
+  },
+  {
+    "i": 18,
+    "len": 133,
+    "head": " | varying vec3 Q67v;void main(){vec4 Qapi=modelMatrix*vec4(position,1.0);Q67v=Qapi.xyz;gl_Position=projectionMatrix*viewMatrix*Qapi;} | "
+  },
+  {
+    "i": 19,
+    "len": 93,
+    "head": " | uniform vec3 Q8wz;uniform vec2 Q98r;uniform vec4 Qzl6;uniform float Qxk6;varying vec3 Q67v; | "
+  },
+  {
+    "i": 20,
+    "len": 327,
+    "head": " | void main(){float t=clamp((Q98r.x+Q98r.y-distance(Q67v,Q8wz))/Q98r.y,0.0,1.0);float Qzee=t*t*(3.0-2.0*t);if(Qzee<=0.0)discard;float v=clamp(0.95-Q7s9(Q67v,vec3(0.0,1.0,0.0)),0.0,1.0)*Qzl6.a*Qzee;gl_FragColor=vec4(mix(vec3(1.0),Qzl6.rgb,v),1.0); | #include <colorspace_fragment>"
+  },
+  {
+    "i": 21,
+    "len": 85,
+    "head": "#include <map_fragment> | #ifdef USE_MAP | diffuseColor=Q8gc(diffuseColor,vMapUv);"
+  },
+  {
+    "i": 22,
+    "len": 57,
+    "head": "diffuseColor.a=opacity*texture2D(alphaMap,vAlphaMapUv).a;"
+  },
+  {
+    "i": 23,
+    "len": 77,
+    "head": "#ifdef USE_ALPHAMAP | diffuseColor.a*=texture2D(alphaMap,vAlphaMapUv).r; | #endif"
+  },
+  {
+    "i": 24,
+    "len": 101,
+    "head": "gl_FragColor=vec4(mix(vec3(1.0),gl_FragColor.rgb,gl_FragColor.a),1.0); | #include <colorspace_fragment>"
+  },
+  {
+    "i": 25,
+    "len": 777,
+    "head": " | #include <common> | #include <skinning_pars_vertex>"
+  },
+  {
+    "i": 26,
+    "len": 1211,
+    "head": " | #include <common> | #include <clipping_planes_pars_fragment>"
+  },
+  {
+    "i": 27,
+    "len": 4100,
+    "head": " | vec3 Q7b4(vec3 N,vec3 Quh1,vec3 V,float Q7ao,vec3 Qdpm){vec3 Qt8q=normalize(Quh1+V);float Qq2p=max(dot(N,Quh1),0.0);float Qpzu=max(dot(N,Qt8q),0.0);float Qjax=max(dot(N,V),0.0);float Qrv2=max(dot(V,Qt8q),0.0);float a2=Q7ao*Q7ao*Q7ao*Q7ao;float d=(Qpzu*a2-Qpzu)*Qpzu+1.0;float D=a2/(d*d);float Qijb=0.5/(Qq2p*sqrt(Qjax*Qjax*(1.0-a2)+a2)+Qjax*sqrt(Qq2p*Qq2p*(1.0-a2)+a2)+1e-4);float Qknm=pow(1.0-Qrv2,5.0);vec3 F=Qdpm*(1.0-Qknm)+Qknm;return min(F*D*Qijb,vec3(2048.0));}vec2 Qb87(float Qjax,float Q7ao){float r2=Q7ao*Q7ao;float Q74t=r2*r2*r2;float v2=Qjax*Qjax;float v3=v2*Qjax;float a=(0.036546+3.32707*Qjax+(9.0632-9.04756*Qjax)*r2)/(1.0+3.59685*v2-1.36772*v3+(9.04401-16.3174*v2+9.22949*v3)*r2+(5.56589+19.7886*v2-20.2123*v3)*Q74t);float b=(0.99044-1.28514*Qjax+(1.29678-0.755907*Qjax)*r2)/(1.0+2.92338*Qjax+59.4188*v3+(20.3225-27.0302*Qjax+222.592*v3)*r2+(121.563+626.13*Qjax+316.627*v3)*Q74t);return vec2(a,b);}vec3 Q0ud(float Qjax,float Qq2p,float Q7ao,vec3 Qdpm){float x=1.0-Q7ao;float Qf2z=min(0.409255+x*(1.04997+x*(-0.076195-0.383026*x)),0.999);vec2 Q6la=Qb87(Qjax,Q7ao);vec2 Qzni=Qb87(Qq2p,Q7ao);float Qnox=(1.0-Q6la.x-Q6la.y)*(1.0-Qzni.x-Qzni.y);vec3 Qte8=Qdpm+(1.0-Qdpm)/21.0;return Qnox*Qf2z/(1.0-Qf2z)*Qte8*Qte8/(1.0-Qte8*(1.0-Qf2z));}vec3 Qz34(vec3 pos,out vec3 Quh1){vec3 Qx9s=Quxb-pos;float dist=length(Qx9s);Quh1=Qx9s/max(dist,1e-4);float r=dist/Q8qs;float Qfpe=pow(1.0-min(r*r,1.0),Q1zj);float Qvps=clamp((dot(-Quh1,Q3fh)-Qeh9.x)*Qeh9.y,0.0,1.0);return Qlfx*Qfpe*Qvps*Qvps;}vec3 Qzvk(vec3 N){vec4 n=vec4(N,1.0);return max(vec3(dot(Qw2t,n),dot(Q0kx,n),dot(Qzzs,n)),0.0)*Qx00;}float Qxzd(vec3 Qx7t,vec3 N){float Qbrb=dot(Qx7t,vec3(0.212673,0.715152,0.072175));float Qmo4=max(dot(Qb6l.xyz,N)+Qb6l.w,1e-4);float Q75k=(2.0*min(abs(Qbrb/Qmo4),1.0)+Qbrb)/(Qmo4+2.0);return mix(1.0,Q75k,Qlfo);} | #ifdef Qmm9"
+  },
+  {
+    "i": 28,
+    "len": 130,
+    "head": "uniform float Q9l1;uniform float Qmpm;uniform float Qk6p;uniform float Q11v;uniform vec3 Q55u;uniform vec3 Q477;uniform vec3 Qmhi;"
+  },
+  {
+    "i": 29,
+    "len": 96,
+    "head": "#include <map_fragment> | diffuseColor.rgb=mix(clamp(diffuseColor.rgb*Qmpm,0.0,1.0),diffuse,Qk6p);"
+  },
+  {
+    "i": 30,
+    "len": 303,
+    "head": "float Q6y3=mix(1.0,faceDirection,Q9l1); | #ifdef USE_NORMALMAP_TANGENTSPACE | vec3 mapN=vec3(texture2D(normalMap,vNormalMapUv).rg*2.0-1.0,0.0);mapN.z=sqrt(max(1.0-min(dot(mapN.xy,mapN.xy),1.0),0.0))*Q6y3;mapN.xy*=normalScale;normal=normalize(tbn*mapN)*faceDirection;"
+  },
+  {
+    "i": 31,
+    "len": 226,
+    "head": "#ifdef USE_EMISSIVEMAP | vec4 Q5sl=texture2D(emissiveMap,vEmissiveMapUv);totalEmissiveRadiance=Q5sl.r*totalEmissiveRadiance+Q5sl.g*Q55u+Q5sl.b*Q477+Q5sl.a*Qmhi; | #endif"
+  },
+  {
+    "i": 32,
+    "len": 223,
+    "head": " | uniform float Qtsk;float Q9k3(vec3 N,float a){if(Qtsk==0.0)return a;vec3 Qz35=dFdx(N);vec3 Qzb2=dFdy(N);float variance=0.15*(dot(Qz35,Qz35)+dot(Qzb2,Qzb2));float Qge1=min(2.0*variance,0.2);return sqrt(min(a*a+Qge1,1.0));} | "
+  },
+  {
+    "i": 33,
+    "len": 378,
+    "head": " | #ifndef Qsj5 | {const vec3 Qbfc=vec3(0.272229,0.674082,0.053689);vec3 Qudd=gl_FragColor.rgb;vec3 Qc1c=max(vec3(dot(vec3(0.613192,0.339512,0.047366),Qudd),dot(vec3(0.070206,0.916336,0.013450),Qudd),dot(vec3(0.020619,0.109568,0.869606),Qudd)),0.0);float Qkle=clamp(dot(Qbfc,Qc1c)/0.3,0.0,1.0);Qc1c*=1.0-0.105*(1.0-Qkle*Qkle*(3.0-2.0*Qkle));float Q8uz=dot(Qbfc,Qc1c);Qc1c=max(Q8uz+ "
+  },
+  {
+    "i": 34,
+    "len": 506,
+    "head": " *(Qc1c-Q8uz),0.0);vec3 Q4yz=min(Qc1c*(2.785085*Qc1c+0.107772)/max(Qc1c*(2.936045*Qc1c+0.887122)+0.806889,1e-4),1.0);float Q62x=dot(Qbfc,Q4yz);Q4yz=Q62x+0.93*(Q4yz-Q62x);vec3 Qmmc=vec3(dot(vec3(1.705052,-0.621791,-0.083259),Q4yz),dot(vec3(-0.130257,1.140803,-0.010548),Q4yz),dot(vec3(-0.024003,-0.128969,1.152972),Q4yz));float Qslr=clamp((dot(Qbfc,Qc1c)-0.5)/1.5,0.0,1.0);vec3 Q4t3=clamp(Qmmc/max(max(Qmmc.r,max(Qmmc.g,Qmmc.b)),1e-5),0.0,1.0);gl_FragColor.rgb=clamp(Qmmc+Qslr*(Q4t3-Qmmc),0.0,1.0);} | #endif | "
+  },
+  {
+    "i": 35,
+    "len": 402,
+    "head": " | #ifdef Qjs1 | uniform vec3 Qy4q;uniform vec3 Q814;uniform vec3 Q836;"
+  },
+  {
+    "i": 36,
+    "len": 250,
+    "head": " | vec3 Qxt8(vec3 c,float s){float l=dot(c,vec3(0.2126,0.7152,0.0722));return max(mix(vec3(l),c,s),0.0);}vec4 Q7b0(sampler2D map,vec3 color,float opacity,vec2 uv){vec4 Qtm4=vec4(color,opacity); | #ifdef Qhc6"
+  },
+  {
+    "i": 37,
+    "len": 871,
+    "head": " | #include <common> | #include <skinning_pars_vertex>"
+  },
+  {
+    "i": 38,
+    "len": 551,
+    "head": " | #if defined(Q8g4) && defined(Qczv) | uniform vec4 Q5kq;uniform vec4 Q7ek;uniform float Qzs4;uniform mat3 Qfpv;"
+  },
+  {
+    "i": 39,
+    "len": 14,
+    "head": " | #define Q9q9 "
+  },
+  {
+    "i": 40,
+    "len": 3928,
+    "head": " | #if defined(Qkjp) && defined(Qigr) | #define Q93t"
+  },
+  {
+    "i": 41,
+    "len": 283,
+    "head": " | float Qbl9(){vec3 Qu75=vec3(viewMatrix[0][2],viewMatrix[1][2],viewMatrix[2][2]);vec2 Q7su=vec2(dot(Qu75,Q5cn),dot(Qu75,Qwsf));return Q7su.y/max(length(Q7su),1e-4);}float Qv1s(vec4 Q23y){float Qmqd=mix(clamp(Qbl9()+0.5,0.0,1.0),1.0,Q23y.g);return mix(Qlgi,Qdc6,Q23y.b)*Q23y.r*Qmqd;} | "
+  },
+  {
+    "i": 42,
+    "len": 553,
+    "head": " | uniform sampler2D Qqej;uniform float Qfcs;vec3 Q24d(vec3 c){c=clamp(c,0.0,1.0);return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(0.0031308,c));}vec3 Qf6v(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(0.04045,c));}vec3 Q11p(vec3 Qf1u){float n=Qfcs;vec3 c=Q24d(Qf1u)*(n-1.0);float Qzqo=floor(c.b);float Q6fr=min(Qzqo+1.0,n-1.0);float v=1.0-(c.g+0.5)/n;vec3 Qwc7=texture2D(Qqej,vec2((Qzqo*n+c.r+0.5)/(n*n),v)).rgb;vec3 Q25w=texture2D(Qqej,vec2((Q6fr*n+c.r+0.5)/(n*n),v)).rgb;return Qf6v(mix(Qwc7,Q25w,c.b-Qzqo));}const float Qkxp= "
+  },
+  {
+    "i": 43,
+    "len": 19,
+    "head": ";const float Qyug= "
+  },
+  {
+    "i": 44,
+    "len": 69,
+    "head": ";float Q81c(vec3 c){return dot(c,vec3(0.212673,0.715152,0.072175));} | "
+  },
+  {
+    "i": 45,
+    "len": 884,
+    "head": " | #include <common> | uniform sampler2D Qj7a;uniform vec3 Q9dl;uniform float Qd76;uniform float Qjsh;uniform vec3 Qwtg;uniform vec3 Qjf5;uniform vec3 Ql7q;uniform float Q38g;uniform float Qrxm;uniform float Qukm;uniform float Qfuh;uniform sampler2D Q6s8;uniform sampler2D Qof2;uniform sampler2D Q514;uniform sampler2D Qgmp;uniform sampler2D Qqm5;uniform float Qg60;uniform float Qcd0;uniform vec3 Qrgw;uniform vec3 Qpg7;uniform float Qx57;uniform float Q5jt;uniform float Qbp1;uniform vec3 Qx3x;uniform float Qdc6;uniform float Qlgi;uniform sampler2D Qli6;uniform vec2 Qb5q;uniform vec3 Qwsf;uniform vec3 Q5cn;uniform vec3 Qeld;varying vec2 vUv;varying vec3 Qpyr;varying vec3 Q67v;"
+  },
+  {
+    "i": 46,
+    "len": 13,
+    "head": " | #ifdef Qf17 | "
+  },
+  {
+    "i": 47,
+    "len": 8,
+    "head": " | #endif | "
+  },
+  {
+    "i": 48,
+    "len": 562,
+    "head": " | #ifdef Qco9 | uniform vec3 Q0qz;uniform vec4 Qdh0;uniform vec3 Qmil;uniform float Qtoe;vec3 Qq1z(vec3 c,float Qf66,float Qezt){float Qfzg=Q81c(c);c=(mix(vec3(Qfzg),c,Q0qz.x)-0.5)*Q0qz.y+0.5;c=mix(c*Q0qz.z,Qdh0.rgb,Qdh0.a);float w=Qtoe;float t=clamp((w-Qf66)/w,0.0,1.0);return c+t*t*(3.0-2.0*t)*Qezt*Qmil;}"
+  },
+  {
+    "i": 49,
+    "len": 7,
+    "head": ",Qg9i+ "
+  },
+  {
+    "i": 50,
+    "len": 26,
+    "head": ",Qgwa);}const float Qb83= "
+  },
+  {
+    "i": 51,
+    "len": 779,
+    "head": ";float Qx14(vec3 Quh1){float f=dot(Quh1,Qwsf);float s=dot(Quh1,Q5cn);vec2 l=vec2(s,f)/max(length(vec2(s,f)),1e-4);float t=clamp(l.y+Qb83,-1.0,1.0);vec2 uv=s<0.0?vUv:vec2(1.0-vUv.x,vUv.y);vec4 m=texture2D(Qgmp,uv);Qk1t=m.a;float Q2py=0.5*(m.r+m.g);float e=clamp(0.5-0.5*t,0.001,0.999);float Q75k=smoothstep(max(2.0*e-1.0,0.0),min(2.0*e,1.0),Q2py);return 2.0*Q75k-1.0+max(t,0.0);}uniform vec4 Qhxe;uniform float Qt44;uniform float Q3od;uniform float Qeyn; | #ifdef Q0ap | uniform vec3 Qf1x;uniform vec4 Q35c;uniform vec2 Q1ae;"
+  },
+  {
+    "i": 52,
+    "len": 19,
+    "head": ";const float Qmxq= "
+  },
+  {
+    "i": 53,
+    "len": 19,
+    "head": ";const float Qkfu= "
+  },
+  {
+    "i": 54,
+    "len": 19,
+    "head": ";const float Q5ua= "
+  },
+  {
+    "i": 55,
+    "len": 17997,
+    "head": ";vec3 Qr0s(vec3 Qqmw,float Q7ao,vec3 Qt7f){float w=0.05+0.6*Q7ao*Q7ao;float Qf63=mix(Qz54,Qmxq,smoothstep(-0.5-w,0.5+w,Qqmw.y));vec3 Qwxf=normalize(vec3(Qt7f.x,max(Qt7f.y,0.3),Qt7f.z));float Qu4d=smoothstep(Q5ua-w,Q5ua+0.5*w,dot(Qqmw,Qwxf))*Qkfu/(1.0+6.0*Q7ao*Q7ao);return vec3(Qf63+Qu4d);} | #endif | #ifdef Q118"
+  },
+  {
+    "i": 56,
+    "len": 1518,
+    "head": " | #include <common> | #include <skinning_pars_vertex>"
+  },
+  {
+    "i": 57,
+    "len": 209,
+    "head": " | #include <common> | uniform sampler2D Qj7a;uniform vec3 Q9dl;uniform float Qd76;uniform float Qjsh;uniform float Qy82;uniform float Qbgh;uniform float Q3od;uniform vec3 Qh16;varying vec2 vUv;varying vec3 Q67v;"
+  },
+  {
+    "i": 58,
+    "len": 319,
+    "head": " | #ifdef Q3wj | uniform vec3 Qwtg;uniform vec3 Qjf5;uniform sampler2D Q6s8;uniform float Qg60;uniform float Qcd0;uniform vec3 Qrgw;uniform vec3 Qpg7;uniform float Qx57;uniform float Q5jt;uniform float Qbp1;uniform vec3 Qx3x;uniform float Qdc6;uniform float Qlgi;uniform sampler2D Qqm5;uniform vec2 Q0f4;varying vec3 Qpyr;"
+  },
+  {
+    "i": 59,
+    "len": 50,
+    "head": " | #ifdef Qacq | uniform vec3 Qwsf;uniform vec3 Q5cn;"
+  },
+  {
+    "i": 60,
+    "len": 2551,
+    "head": " | #endif | vec3 Qwz9(vec3 Qkl5,float Qagw){vec3 N=normalize(Qpyr);vec3 Quh1=normalize(Qwtg);vec3 V=normalize(cameraPosition-Q67v);float Qphj=1.0;"
+  },
+  {
+    "i": 61,
+    "len": 935,
+    "head": " | attribute vec3 Qg1s;uniform float Qlbl;uniform vec2 Qx4l;uniform vec4 Qhz8;varying vec2 vUv;varying float Qh9b;void main(){mat3 m=mat3(modelMatrix);vec3 Qnpl=vec3(m[0][0],m[1][0],m[2][0]);vec3 Qdkr=vec3(m[0][1],m[1][1],m[2][1]);vec3 r2=vec3(m[0][2],m[1][2],m[2][2]);vec3 Qi3u=1.0/vec3(dot(Qnpl,Qnpl),dot(Qdkr,Qdkr),dot(r2,r2));vec3 n=normalize(m*(normal*Qi3u));vec3 Qn9u=(modelMatrix*vec4(Qg1s,1.0)).xyz;vec3 v=normalize(cameraPosition-Qn9u);vec3 d=normalize(cross(n,v));vec2 s=normalize((projectionMatrix*viewMatrix*vec4(d,0.0)).xy);s*=vec2(Qx4l.y/Qx4l.x,1.0)*Qlbl;vec4 Qjf0=viewMatrix*modelMatrix*vec4(position,1.0);vec4 Qabf=projectionMatrix*Qjf0;float Q75k=0.75/min(Qx4l.x,Qx4l.y)*Qabf.w;vec2 Qoet=s*0.01;vec2 offset=vec2(abs(Qoet.x)<Q75k?sign(s.x)*Q75k:Qoet.x,abs(Qoet.y)<Q75k?sign(s.y)*Q75k:Qoet.y);gl_Position=vec4(Qabf.xy+offset,Qabf.zw);vec2 Q2op=vec2(uv.x,1.0-uv.y)*Qhz8.xy+Qhz8.zw;vUv=vec2(Q2op.x,1.0-Q2op.y);Qh9b=Qjf0.z;} | "
+  },
+  {
+    "i": 62,
+    "len": 623,
+    "head": " | uniform sampler2D Qjtb;uniform vec4 Qdq1;uniform float Qj4y,Qm03,Qc27;uniform float Qw81;uniform vec4 Qe8k;uniform float Qjud,Q00a,Q3lu;uniform float Qql9;varying vec2 vUv;varying float Qh9b;void main(){vec4 c=Qdq1*vec4(vec3(Qj4y),Qm03);vec4 t=texture2D(Qjtb,vUv);t=mix(t,vec4(1.0,1.0,1.0,t.r),Qc27);vec4 Qc7p=c*t;float z=abs(Qh9b);float Qzee=Qw81!=0.0?clamp((z-Qe8k.x)/(Qe8k.y-Qe8k.x),0.0,1.0)*clamp((z-Qe8k.z)/(Qe8k.w-Qe8k.z),0.0,1.0):1.0;float a=clamp(Qzee*Qc7p.a,0.0,1.0);if(a<Qjud)discard;vec3 rgb=clamp(max(Qc7p.rgb-Q00a,0.0)*Q3lu+Qc7p.rgb,0.0,1000.0);gl_FragColor=vec4(rgb*Qql9,a); | #include <colorspace_fragment>"
+  },
+  {
+    "i": 63,
+    "len": 37,
+    "head": "#include <common> | varying float Qdne;"
+  },
+  {
+    "i": 64,
+    "len": 46,
+    "head": "#include <project_vertex> | Qdne= -mvPosition.z;"
+  },
+  {
+    "i": 65,
+    "len": 380,
+    "head": " | {vec2 Q2op=vec2(vMapUv.x,1.0-vMapUv.y)*Ql2a.xy+Ql2a.zw;vec4 s=texture2D(Qgmp,vec2(Q2op.x,1.0-Q2op.y));float e=0.5-s.r;float Qou5=max(length(vec2(dFdx(e),dFdy(e))),1e-6);float Q75k=clamp((abs(Qdne)-Qt1n.x)/(Qt1n.y-Qt1n.x),0.0,1.0);float line=clamp(0.5-mix(e,e/Qou5,Q75k),0.0,1.0);float w=clamp((diffuseColor.a*Qm03+s.a)*Q4qs.a,0.0,1.0);diffuseColor.rgb+=line*Q4qs.rgb*w*s.a*Qql9;}"
+  },
+  {
+    "i": 66,
+    "len": 152,
+    "head": "#include <common> | varying float Qdne;uniform sampler2D Qgmp;uniform vec4 Ql2a;uniform vec4 Q4qs;uniform float Qm03;uniform vec2 Qt1n;uniform float Qql9;"
+  },
+  {
+    "i": 67,
+    "len": 115,
+    "head": " | uniform float Q4fi;void main(){gl_PointSize=Q4fi;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}"
+  },
+  {
+    "i": 68,
+    "len": 133,
+    "head": " | uniform vec3 Q855;void main(){if(length(gl_PointCoord-0.5)>0.5)discard;gl_FragColor=vec4(Q855,1.0); | #include <colorspace_fragment>"
+  },
+  {
+    "i": 69,
+    "len": 150,
+    "head": " | varying vec3 worldPosition;void main(){vec4 Qapi=modelMatrix*vec4(position,1.0);worldPosition=Qapi.xyz;gl_Position=projectionMatrix*viewMatrix*Qapi;}"
+  },
+  {
+    "i": 70,
+    "len": 1172,
+    "head": " | uniform vec4 Qusd;uniform vec4 Qjdr;uniform vec4 Qk7p;uniform vec4 Qa1p;uniform float Qmfr;uniform float Qkjx;varying vec3 worldPosition;float Qxi8(vec2 Qx3c,vec2 dx,vec2 dy,float Qzqa){vec2 uv=Qx3c/Qzqa;vec2 Qras=vec2(length(vec2(dx.x,dy.x)),length(vec2(dx.y,dy.y)))/Qzqa;vec2 Qcd6=min(Qras,vec2(0.5));vec2 Qi5y=Qras*1.5;vec2 Qi7y=1.0-abs(fract(uv)*2.0-1.0);vec2 lines=1.0-smoothstep(Qcd6-Qi5y,Qcd6+Qi5y,Qi7y);lines=mix(lines,min(Qras,vec2(1.0)),clamp(Qras*2.0-1.0,0.0,1.0));return mix(lines.x,1.0,lines.y);}float Qhfv(float Qcqs,float Qjx2){float Qcd6=1.5*Qjx2;float Qi5y=Qjx2*1.5;return 1.0-smoothstep(Qcd6-Qi5y,Qcd6+Qi5y,2.0*abs(Qcqs));}void main(){vec2 Qx3c=worldPosition.xz;vec2 dx=dFdx(Qx3c);vec2 dy=dFdy(Qx3c);vec4 Qqmt=Qusd;Qqmt.a*=Qxi8(Qx3c,dx,dy,1.0);Qqmt=mix(Qqmt,Qjdr,Qxi8(Qx3c,dx,dy,10.0));Qqmt=mix(Qqmt,Qa1p,Qhfv(Qx3c.x,length(vec2(dx.x,dy.x))));Qqmt=mix(Qqmt,Qk7p,Qhfv(Qx3c.y,length(vec2(dx.y,dy.y))));vec3 Qsb4=normalize(cameraPosition-worldPosition);float Qabg=1.0-pow(1.0-abs(Qsb4.y),4.0);float Qh8z=1.0-smoothstep(Qmfr,Qkjx,distance(Qx3c,cameraPosition.xz));Qqmt.a*=Qabg*Qh8z;if(Qqmt.a<0.003)discard;gl_FragColor=Qqmt; | #include <colorspace_fragment>"
+  }
+]

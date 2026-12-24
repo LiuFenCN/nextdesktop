@@ -35,6 +35,11 @@ const MAX_FOLDERS: usize = 60;
 const FALLBACK_REBUILD: Duration = Duration::from_millis(20_000);
 /// Copying 200 photos signals once per file; one refresh per second is enough.
 const EMIT_DEBOUNCE: Duration = Duration::from_millis(700);
+/// Realtime arrange: let a burst of desktop arrivals settle before tidying.
+const AUTO_DEBOUNCE: Duration = Duration::from_millis(1200);
+/// Idle re-check cadence for the auto-organize thread, so toggling the setting
+/// (or editing rules) takes effect without waiting for a file event.
+const AUTO_POLL: Duration = Duration::from_millis(2000);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -119,6 +124,7 @@ fn emit_refresh(last: &mut Instant) {
 }
 
 pub fn start() {
+    spawn_auto_organize();
     std::thread::spawn(|| {
         let wake = wake_handle();
         let wake_usable = !wake.is_null() && wake != INVALID;
@@ -159,6 +165,64 @@ pub fn start() {
             // The wake event outlives the round; only folder handles are closed.
             for h in handles.drain(..folders) {
                 unsafe { FindCloseChangeNotification(h) };
+            }
+        }
+    });
+}
+
+/// Coodesker-style realtime arrange. A separate thread (not the refresh loop
+/// above) watches the desktop itself: when a file lands and `auto_organize` is
+/// on, tidy the whole desktop once after a short debounce. `organize_by_rules`
+/// scans every desktop file, so a burst of arrivals is handled in one pass.
+/// The handle is closed before moving files, so our own move-out never
+/// re-triggers the watcher.
+fn spawn_auto_organize() {
+    std::thread::spawn(|| loop {
+        let file = crate::desktop_boxes::load_boxes();
+        if !file.auto_organize || file.organize_rules.is_empty() {
+            std::thread::sleep(AUTO_POLL);
+            continue;
+        }
+        let desktop = crate::shell_ops::known_desktop_dir();
+        let name = wide(&desktop);
+        let h = unsafe {
+            FindFirstChangeNotificationW(
+                name.as_ptr(),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_CREATION,
+            )
+        };
+        if h == INVALID {
+            std::thread::sleep(AUTO_POLL);
+            continue;
+        }
+        let mut triggered = false;
+        loop {
+            let w = unsafe { WaitForSingleObject(h, AUTO_POLL.as_millis() as u32) };
+            if w == WAIT_OBJECT_0 {
+                unsafe { FindNextChangeNotification(h) };
+                triggered = true;
+                break;
+            }
+            // Timeout: re-read config so a toggle-off stops us promptly.
+            // WAIT_FAILED: drop the handle and rebuild next round.
+            if w != WAIT_TIMEOUT {
+                break;
+            }
+            let cur = crate::desktop_boxes::load_boxes();
+            if !cur.auto_organize || cur.organize_rules.is_empty() {
+                break;
+            }
+        }
+        unsafe { FindCloseChangeNotification(h) };
+        if triggered {
+            std::thread::sleep(AUTO_DEBOUNCE);
+            match crate::desktop_boxes::organize_by_rules() {
+                Ok((moved, _, failed)) if moved > 0 || failed > 0 => {
+                    crate::blog(&format!("auto-organize: moved {moved}, failed {failed}"));
+                }
+                Err(e) => crate::blog(&format!("auto-organize: {e}")),
+                _ => {}
             }
         }
     });

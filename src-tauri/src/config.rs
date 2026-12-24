@@ -51,7 +51,11 @@ pub fn thumb_want(paths: &[String]) -> usize {
             if !IMG_EXT.iter().any(|e| *e == ext) {
                 continue;
             }
-            if !thumb_path_for(p).is_file() || q.iter().any(|w| w == p) {
+            // Skip what already has a cover, and skip what is already queued.
+            // (This used to be inverted — `!is_file()` — so the queue only ever
+            // held sources that were *already* cached and no box picture beyond
+            // the Oct cache ever got a preview; the grid fell back to shell icons.)
+            if thumb_path_for(p).is_file() || q.iter().any(|w| w == p) || thumb_gave_up(p) {
                 continue;
             }
             // A box caps its list at 300 rows; anything past a generous ceiling
@@ -97,6 +101,8 @@ pub fn thumb_wants_pending() -> usize {
 
 const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const VID_EXT: &[&str] = &["mp4", "webm", "mov", "mkv", "avi"];
+/// 程序壁纸：本地 WebGL 渲染的 3D 场景（GLB 模型 / 场景包）。
+const PROGRAM_EXT: &[&str] = &["glb"];
 
 fn ext_of(p: &Path) -> String {
     p.extension()
@@ -123,12 +129,24 @@ pub fn thumb_path_for(src: &str) -> PathBuf {
 
 /// Why a source produced no cover, logged once per file per process. The backfill
 /// re-attempts a dead decode on every wake, so an unguarded log line grows the
-/// debug file forever over a source that will never make a thumbnail.
+/// debug file forever over a source that will never make a thumbnail. The same
+/// set doubles as the give-up list: a file that failed once is not re-queued by
+/// the next folder re-list.
+fn complained() -> &'static Mutex<std::collections::HashSet<String>> {
+    static COMPLAINED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    COMPLAINED.get_or_init(Default::default)
+}
+
+/// Has this source already failed a cover attempt in this process?
+pub fn thumb_gave_up(src: &str) -> bool {
+    complained()
+        .lock()
+        .map(|s| s.contains(src))
+        .unwrap_or(false)
+}
+
 fn thumb_complain(src: &str, why: &str) {
-    static COMPLAINED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    let seen = COMPLAINED.get_or_init(Default::default);
-    if !seen
+    if !complained()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(src.to_string())
@@ -162,19 +180,21 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
 
     if kind == "video" {
         let tmp = thumb_dir().join(format!("tmp_{}", hash_name(src)));
-        let out = std::process::Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                src,
-                "-vframes",
-                "1",
-                "-vf",
-                "scale=256:-2",
-                "-q:v",
-                "5",
-                &tmp.to_string_lossy(),
-            ])
+        let mut ff = std::process::Command::new("ffmpeg");
+        ff.args([
+            "-y",
+            "-i",
+            src,
+            "-vframes",
+            "1",
+            "-vf",
+            "scale=256:-2",
+            "-q:v",
+            "5",
+            &tmp.to_string_lossy(),
+        ]);
+        crate::hide_console(&mut ff);
+        let out = ff
             .output()
             .map_err(|e| {
                 thumb_complain(src, &format!("cannot run ffmpeg ({e})"));
@@ -194,15 +214,67 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
         return Some(dest.to_string_lossy().to_string());
     }
 
+    // Shell first. Explorer's own thumbnail provider scales with the codec
+    // (JPEG DCT scaling, WIC, video frames) instead of decoding the full frame
+    // in software, so a 4096×4096 albedo map costs milliseconds here and
+    // seconds through `image`. It also covers formats this crate cannot read.
+    #[cfg(windows)]
+    if let Some(img) = crate::thumb_win::shell_thumbnail(src, 256, 256) {
+        let thumb = image::DynamicImage::ImageRgba8(img).resize(256, 512, FilterType::Triangle);
+        let crop_h = (thumb.width() * 9 / 16).min(thumb.height());
+        let thumb = image::imageops::crop_imm(&thumb, 0, 0, thumb.width(), crop_h).to_image();
+        // JPEG has no alpha channel — hand the encoder RGB or it refuses.
+        let thumb = image::DynamicImage::ImageRgba8(thumb).to_rgb8();
+        return match thumb.save_with_format(&dest, ImageFormat::Jpeg) {
+            Ok(()) => Some(dest.to_string_lossy().to_string()),
+            Err(e) => {
+                thumb_complain(src, &format!("cannot write cover ({e})"));
+                None
+            }
+        };
+    }
+
     // Fast-ish: open, resize to 192w, jpeg q72.
     // `image::open` picks the decoder from the file *extension*, and wallpaper
     // dumps lie about theirs — here eleven ".png" covers hold JPEG bytes and the
     // ".jpg" one holds a PNG, so every one of them failed to decode and the grid
     // showed placeholders forever. Sniffing the magic bytes decodes them all.
+    let t0 = std::time::Instant::now();
+    if std::env::var_os("NEXDESK_THUMB_LOG").is_some() {
+        crate::blog(&format!("thumb: begin {src}"));
+    }
     let reader = match image::ImageReader::open(src) {
         Ok(r) => r,
         Err(e) => {
             thumb_complain(src, &format!("cannot open ({e})"));
+            return None;
+        }
+    };
+    let guessed = match reader.with_guessed_format() {
+        Ok(r) => r,
+        Err(e) => {
+            thumb_complain(src, &format!("cannot read header ({e})"));
+            return None;
+        }
+    };
+    // A 20480x9904 render is 200 megapixels: decoding it allocates ~800 MB, hits
+    // the crate's memory ceiling, and on slower files can wedge the backfill
+    // thread for minutes. The header knows the size for free, so refuse the
+    // monster before touching the pixels — a 256px cover of it would be useless
+    // anyway.
+    let dims = guessed.into_dimensions().unwrap_or((0, 0));
+    if dims.0 == 0 || dims.1 == 0 {
+        thumb_complain(src, "cannot read dimensions");
+        return None;
+    }
+    if (dims.0 as u64) * (dims.1 as u64) > 60_000_000 {
+        thumb_complain(src, &format!("too large to preview ({}x{})", dims.0, dims.1));
+        return None;
+    }
+    let reader = match image::ImageReader::open(src) {
+        Ok(r) => r,
+        Err(e) => {
+            thumb_complain(src, &format!("cannot reopen ({e})"));
             return None;
         }
     };
@@ -219,12 +291,24 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
             return None;
         }
     };
+    if std::env::var_os("NEXDESK_THUMB_LOG").is_some() {
+        crate::blog(&format!(
+            "thumb: {}ms {}x{} {}",
+            t0.elapsed().as_millis(),
+            dims.0,
+            dims.1,
+            src
+        ));
+    }
     let thumb = img.resize(256, 512, FilterType::Triangle);
     // A panorama resized to 256x60 has no 144 rows to crop — `crop_imm` panics on
     // out-of-bounds, and `panic = "abort"` in release means that panic takes the
     // whole app down, not just this thread. The video branch already clamps.
     let crop_h = (thumb.width() * 9 / 16).min(thumb.height());
     let thumb = thumb.crop_imm(0, 0, thumb.width(), crop_h);
+    // Same alpha problem as the shell branch: a PNG cover arrives RGBA8 and the
+    // JPEG encoder rejects it outright.
+    let thumb = thumb.to_rgb8();
     match thumb.save_with_format(&dest, ImageFormat::Jpeg) {
         Ok(()) => Some(dest.to_string_lossy().to_string()),
         Err(e) => {
@@ -235,13 +319,47 @@ pub fn generate_thumb_blocking(src: &str, kind: &str) -> Option<String> {
 }
 
 /// If thumb already exists, return it; else None (don't decode).
+///
+/// Two shapes live in the cache: JPEG covers produced by the shell/ffmpeg path
+/// (`<hash>.jpg`) and transparent PNGs rendered for 3D program wallpapers
+/// (`<hash>.png` — JPEG has no alpha, and a character cut-out is the whole
+/// point of that preview).
 pub fn existing_thumb(src: &str) -> Option<String> {
     let dest = thumb_path_for(src);
     if dest.is_file() {
-        Some(dest.to_string_lossy().to_string())
-    } else {
-        None
+        return Some(dest.to_string_lossy().to_string());
     }
+    let png = program_preview_path(src);
+    if png.is_file() {
+        return Some(png.to_string_lossy().to_string());
+    }
+    None
+}
+
+/// Cache path for a rendered program-wallpaper preview (transparent PNG).
+pub fn program_preview_path(src: &str) -> PathBuf {
+    thumb_dir().join(hash_name(src).replace(".jpg", ".png"))
+}
+
+/// Write a rendered preview (raw PNG bytes) for a program wallpaper and hang it
+/// on the sequence item, so the settings grid shows the character instead of a
+/// "3D" placeholder. Called by the settings page after it renders the model
+/// offscreen, and again by the wallpaper page with its real NPR frame.
+pub fn save_program_preview(src: &str, png: &[u8]) -> Result<String, String> {
+    std::fs::create_dir_all(thumb_dir()).map_err(|e| e.to_string())?;
+    let dest = program_preview_path(src);
+    std::fs::write(&dest, png).map_err(|e| format!("写入预览失败: {e}"))?;
+    let shown = dest.to_string_lossy().to_string();
+    // Best effort: the file is the deliverable; the config field only caches
+    // which file the grid should point at.
+    let mut cfg = load();
+    for item in cfg.sequence.iter_mut() {
+        if item.path == src {
+            item.thumb = shown.clone();
+        }
+    }
+    let _ = save(&cfg);
+    Ok(shown)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,7 +380,10 @@ impl Default for WeatherConfig {
     /// (Null Island) with an empty city, and the fetch still reported success.
     fn default() -> Self {
         Self {
-            enabled: false,
+            // On by default: the weather layer is part of the desktop look, and
+            // a switch that has to be found in settings before the desktop does
+            // anything at all reads as "it's broken".
+            enabled: true,
             // Beijing here is only the pre-first-launch placeholder: a stored
             // "auto" makes the startup resolver replace it with the real city.
             // Someone who picks a city by hand gets "manual" and is never
@@ -284,6 +405,9 @@ pub struct SequenceItem {
     pub path: String,
     pub name: String,
     pub thumb: String,
+    /// Program packages carry their display name / rarity in manifest.json.
+    #[serde(default)]
+    pub rarity: u8,
 }
 
 impl Default for SequenceItem {
@@ -294,6 +418,7 @@ impl Default for SequenceItem {
             path: String::new(),
             name: String::new(),
             thumb: String::new(),
+            rarity: 0,
         }
     }
 }
@@ -303,6 +428,8 @@ impl Default for SequenceItem {
 pub struct AppConfig {
     pub image_dir: String,
     pub video_dir: String,
+    /// 程序壁纸目录：本地 WebGL 渲染的 3D 场景（GLB）所在位置。
+    pub program_dir: String,
     pub weather: WeatherConfig,
     pub sequence: Vec<SequenceItem>,
     pub sequence_index: usize,
@@ -335,6 +462,30 @@ pub struct AppConfig {
     pub pause_on_fullscreen: bool,
     /// Same pause on battery power (no AC), to save laptop runtime.
     pub pause_on_battery: bool,
+    /// Learned flyout heights in device pixels, keyed by panel kind ("tray",
+    /// "mixer", "ime"). The dock's side panels size themselves to their content;
+    /// opening at the size the panel settled on last time is what keeps the plate
+    /// from visibly growing into place on every open. A hint, not a rule — the
+    /// page still measures and the window follows.
+    pub flyout_heights: Vec<(String, u32)>,
+    /// Appearance presets (material / motion / radius). Lives here rather than
+    /// in `nexdesk-boxes.json` because it governs the dock, the flyout and the
+    /// settings window too — not just the desktop content.
+    #[serde(default)]
+    pub theme: crate::theme::Prefs,
+    /// Which theme document is live (`themes/<id>.json`). Separate from the
+    /// presets above: the doc says what the glass/ink *are*, the presets say how
+    /// much of them to show, and the user changes the two independently.
+    #[serde(default = "default_theme_id")]
+    pub theme_id: String,
+    /// 每个程序壁纸（GLB 路径 → 位置/旋转/缩放）的模型摆放，桌面 HUD 里改的
+    /// 变换记在这里，切换壁纸或重启后原样恢复。
+    #[serde(default)]
+    pub program_transforms: std::collections::HashMap<String, crate::wallpaper::ProgramTransform>,
+}
+
+fn default_theme_id() -> String {
+    "graphite".to_string()
 }
 
 impl Default for AppConfig {
@@ -342,6 +493,7 @@ impl Default for AppConfig {
         Self {
             image_dir: String::new(),
             video_dir: String::new(),
+            program_dir: String::new(),
             weather: WeatherConfig::default(),
             sequence: Vec::new(),
             sequence_index: 0,
@@ -357,6 +509,10 @@ impl Default for AppConfig {
             taskbar_autohide_forced: false,
             pause_on_fullscreen: true,
             pause_on_battery: false,
+            flyout_heights: Vec::new(),
+            theme: crate::theme::Prefs::default(),
+            theme_id: default_theme_id(),
+            program_transforms: std::collections::HashMap::new(),
         }
     }
 }
@@ -365,20 +521,36 @@ pub fn config_path() -> PathBuf {
     crate::paths::config_path()
 }
 
+/// Drop a leading UTF-8 BOM. `serde_json` rejects it at byte 0, and a Windows
+/// editor or `Set-Content -Encoding utf8` writes one.
+fn strip_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
 pub fn load() -> AppConfig {
     let p = config_path();
     match std::fs::read_to_string(&p) {
-        Ok(s) => match serde_json::from_str(&s) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                crate::blog(&format!("config load: parse error in {}: {e}", p.display()));
-                // Preserve the bad file so the user can inspect it, but
-                // never let a corrupt config take the app down.
-                let backup = p.with_extension("json.corrupt");
-                let _ = std::fs::rename(&p, &backup);
-                AppConfig::default()
+        Ok(s) => {
+            // A UTF-8 BOM is legal on disk and fatal to serde_json. Anything
+            // that rewrites the file with a Windows editor or PowerShell adds
+            // one, and the old loader answered with `default()` — measured
+            // 2026-11-17: a 141-picture wallpaper sequence plus every setting
+            // silently vanished into `nexdesk-config.json.corrupt`, and the
+            // desktop came back as a bare gradient ("壁纸怎么不见了"). Strip it
+            // instead of throwing the file away.
+            let s = strip_bom(&s).to_string();
+            match serde_json::from_str(&s) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    crate::blog(&format!("config load: parse error in {}: {e}", p.display()));
+                    // Preserve the bad file so the user can inspect it, but
+                    // never let a corrupt config take the app down.
+                    let backup = p.with_extension("json.corrupt");
+                    let _ = std::fs::rename(&p, &backup);
+                    AppConfig::default()
+                }
             }
-        },
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
         Err(e) => {
             crate::blog(&format!("config load: read error in {}: {e}", p.display()));
@@ -402,6 +574,31 @@ pub fn save(cfg: &AppConfig) -> Result<(), String> {
         thumb_wake();
     }
     Ok(())
+}
+
+/// 程序壁纸的模型摆放（位置/旋转/缩放）。按 GLB 路径单独记，切换回来时还原。
+pub fn load_program_transform(path: &str) -> crate::wallpaper::ProgramTransform {
+    if path.is_empty() {
+        return Default::default();
+    }
+    load()
+        .program_transforms
+        .get(path)
+        .copied()
+        .unwrap_or_default()
+        .clamped()
+}
+
+pub fn save_program_transform(path: &str, transform: crate::wallpaper::ProgramTransform) {
+    if path.is_empty() {
+        return;
+    }
+    let mut cfg = load();
+    cfg.program_transforms
+        .insert(path.to_string(), transform.clamped());
+    if let Err(e) = save(&cfg) {
+        crate::blog(&format!("program transform save failed: {e}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -443,13 +640,36 @@ pub fn clear_run_marker() {
     let _ = std::fs::remove_file(crate::paths::run_marker_path());
 }
 
+/// Read `displayName` / `rarity` from `<package>/manifest.json` for a model GLB.
+fn program_manifest_meta(glb: &Path) -> Option<(String, u8)> {
+    let package = glb.parent()?.parent()?;
+    let raw = std::fs::read_to_string(package.join("manifest.json")).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let display = v
+        .get("displayName")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    let rarity = v.get("rarity").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+    match (display, rarity) {
+        (Some(n), r) => Some((n, r)),
+        (None, r) if r > 0 => Some((String::new(), r)),
+        _ => None,
+    }
+}
+
 pub fn scan_dir(dir: &str, kind: &str) -> Vec<SequenceItem> {
     let mut out = Vec::new();
     let d = Path::new(dir);
     if dir.trim().is_empty() || !d.is_dir() {
         return out;
     }
-    let allowed = if kind == "image" { IMG_EXT } else { VID_EXT };
+    let allowed = match kind {
+        "image" => IMG_EXT,
+        "video" => VID_EXT,
+        "program" => PROGRAM_EXT,
+        _ => IMG_EXT,
+    };
     // Wallpaper albums live in sub-folders, and the old one-level scan silently
     // dropped every file inside them — those pictures could then never be
     // picked by the rotation. Walk down, but bounded: a wallpaper directory must
@@ -483,12 +703,24 @@ pub fn scan_dir(dir: &str, kind: &str) -> Vec<SequenceItem> {
             let full = path.to_string_lossy().to_string();
             // reuse cached thumb if present — NEVER decode here
             let thumb = existing_thumb(&full).unwrap_or_default();
+            let (display_name, rarity) = if kind == "program" {
+                match program_manifest_meta(&path) {
+                    Some((meta_name, r)) => (
+                        if meta_name.is_empty() { name.clone() } else { meta_name },
+                        r,
+                    ),
+                    None => (name.clone(), 0),
+                }
+            } else {
+                (name.clone(), 0)
+            };
             out.push(SequenceItem {
                 id: format!("{kind}:{full}"),
                 kind: kind.to_string(),
                 path: full,
-                name,
+                name: display_name,
                 thumb,
+                rarity,
             });
             if out.len() >= MAX_ITEMS {
                 break;
@@ -574,6 +806,7 @@ mod scan_tests {
                 path: format!("c{i}"),
                 name: format!("c{i}"),
                 thumb: String::new(),
+                rarity: 0,
             })
             .collect();
         cfg.sequence_random = true;
@@ -607,6 +840,7 @@ mod scan_tests {
 pub fn rebuild_sequence(cfg: &mut AppConfig) {
     let mut items = scan_dir(&cfg.image_dir, "image");
     items.extend(scan_dir(&cfg.video_dir, "video"));
+    items.extend(scan_dir(&cfg.program_dir, "program"));
     if cfg.sequence.is_empty() {
         cfg.sequence = items;
         cfg.sequence_index = 0;
@@ -615,6 +849,12 @@ pub fn rebuild_sequence(cfg: &mut AppConfig) {
     }
     let existing: std::collections::HashSet<String> =
         cfg.sequence.iter().map(|i| i.path.clone()).collect();
+    // Keep display metadata fresh for entries already in the sequence (e.g. a
+    // manifest gained a localized name after the first scan).
+    let fresh: std::collections::HashMap<String, (String, u8)> = items
+        .iter()
+        .map(|i| (i.path.clone(), (i.name.clone(), i.rarity)))
+        .collect();
     for it in items {
         if !existing.contains(&it.path) {
             cfg.sequence.push(it);
@@ -628,6 +868,10 @@ pub fn rebuild_sequence(cfg: &mut AppConfig) {
             let mut c = i.clone();
             if c.thumb.is_empty() {
                 c.thumb = existing_thumb(&c.path).unwrap_or_default();
+            }
+            if let Some((name, rarity)) = fresh.get(&c.path) {
+                c.name = name.clone();
+                c.rarity = *rarity;
             }
             c
         })
@@ -729,14 +973,16 @@ pub fn import_file(src: &str) -> Result<SequenceItem, String> {
         "image"
     } else if VID_EXT.contains(&ext.as_str()) {
         "video"
+    } else if PROGRAM_EXT.contains(&ext.as_str()) {
+        "program"
     } else {
         return Err(format!("不支持的类型: .{ext}"));
     };
     let mut cfg = load();
-    let dest_dir = if kind == "image" {
-        cfg.image_dir.clone()
-    } else {
-        cfg.video_dir.clone()
+    let dest_dir = match kind {
+        "image" => cfg.image_dir.clone(),
+        "video" => cfg.video_dir.clone(),
+        _ => cfg.program_dir.clone(),
     };
     if dest_dir.trim().is_empty() {
         return Err("请先设置对应目录".into());
@@ -767,29 +1013,52 @@ pub fn import_file(src: &str) -> Result<SequenceItem, String> {
         path: dest_str,
         name: fname,
         thumb: String::new(),
+        rarity: 0,
     })
 }
 
-pub fn delete_to_recycle(path: &str) -> Result<String, String> {
+/// What a delete actually did, so the UI can tell the user and repaint.
+pub struct DeleteOutcome {
+    pub message: String,
+    /// Index of the item that is on the desktop after the delete (−1 = none).
+    pub current_index: i64,
+    /// True when the deleted item was the one being shown, i.e. the wallpaper
+    /// has to be re-applied.
+    pub was_current: bool,
+}
+
+/// Move an item to the Recycle Bin and drop it from the sequence.
+///
+/// Two things made this feel "stuck" before:
+/// * it shelled out to `powershell -Command … Shell.Application.MoveHere`, which
+///   costs a PowerShell start (1–3 s) per click and can hang on the COM object;
+///   `SHFileOperationW(FOF_ALLOWUNDO)` does the same thing natively in
+///   milliseconds, so that is what runs now;
+/// * a program wallpaper is a whole folder (`<name>/models/<file>.glb` +
+///   `textures/` + `clips/`). Recycling one 40-byte file left the folder behind
+///   and the next scan looked like nothing had happened — so the package folder
+///   goes with it.
+///
+/// Blocking: callers must not run this on the UI thread.
+pub fn delete_to_recycle(path: &str) -> Result<DeleteOutcome, String> {
     let p = Path::new(path);
+    let before = load();
+    let was_current = before
+        .sequence
+        .get(before.current_index)
+        .map(|i| i.path == path)
+        .unwrap_or(false);
+
     if p.exists() {
-        let abs = p.canonicalize().map_err(|e| e.to_string())?;
-        let mut abs_str = abs.to_string_lossy().replace('/', "\\");
-        if let Some(s) = abs_str.strip_prefix(r"\\?\") {
-            abs_str = s.to_string();
-        }
-        let ps = format!(
-            "$p='{}'; $sh=New-Object -ComObject Shell.Application; $sh.Namespace(0).MoveHere($p)",
-            abs_str.replace('\'', "''")
-        );
-        let st = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if !st.success() {
-            return Err("回收站操作失败".into());
-        }
+        let target = package_root_for(path).unwrap_or_else(|| p.to_path_buf());
+        #[cfg(windows)]
+        crate::shell_ops::delete_to_recycle(&[target.to_string_lossy().to_string()])?;
+        #[cfg(not(windows))]
+        std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        // A package folder shows up in the sequence through its `.glb`, which is
+        // gone with it — nothing else to unlink.
     }
+
     let mut cfg = load();
     cfg.sequence.retain(|i| i.path != path);
     if cfg.sequence_index >= cfg.sequence.len() {
@@ -799,7 +1068,51 @@ pub fn delete_to_recycle(path: &str) -> Result<String, String> {
         cfg.current_index = 0;
     }
     save(&cfg)?;
-    Ok("已处理".into())
+    let current_index = if cfg.sequence.is_empty() {
+        -1
+    } else {
+        cfg.current_index as i64
+    };
+    Ok(DeleteOutcome {
+        message: "已移到回收站".into(),
+        current_index,
+        was_current,
+    })
+}
+
+/// The package folder a program wallpaper belongs to, if the path has the
+/// `<package>/models/<file>.glb` shape. Anything else returns None so a random
+/// GLB is deleted on its own.
+fn package_root_for(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path);
+    if p.extension().map(|e| !e.eq_ignore_ascii_case("glb")) != Some(false) {
+        return None;
+    }
+    let models = p.parent()?;
+    if !models.file_name()?.eq_ignore_ascii_case("models") {
+        return None;
+    }
+    let package = models.parent()?;
+    // Never recycle the configured program directory itself.
+    let cfg = load();
+    let dir = cfg.program_dir.trim();
+    if !dir.is_empty() {
+        let same = |a: &Path, b: &str| -> bool {
+            a.to_string_lossy()
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+        };
+        if same(package, dir) {
+            return None;
+        }
+    }
+    // Only considered a package when it actually carries siblings.
+    let is_package = package.join("textures").is_dir() || package.join("clips").is_dir();
+    if is_package {
+        Some(package.to_path_buf())
+    } else {
+        None
+    }
 }
 
 /// Remember that *we* hid the system taskbar, so the restore undoes exactly
@@ -975,6 +1288,27 @@ mod tests {
         assert!(!marker.exists());
     }
 
+    /// A UTF-8 BOM in front of the JSON must be ignored, not reset the app.
+    ///
+    /// Measured 2026-11-17: a BOM at byte 0 made the loader answer `default()`
+    /// and rename the real config to `.corrupt` — 141 wallpapers and every
+    /// preference gone, desktop back to a bare gradient. Pure-string form on
+    /// purpose: the file-based version raced with the other config tests, which
+    /// all write the same sandbox path.
+    #[test]
+    fn config_with_a_byte_order_mark_still_loads() {
+        let json = r#"{"imageDir":"C:/pics","currentIndex":9}"#;
+        let with_bom = format!("\u{feff}{json}");
+        let cfg: AppConfig = serde_json::from_str(strip_bom(&with_bom)).unwrap();
+        assert_eq!(cfg.image_dir, "C:/pics");
+        assert_eq!(cfg.current_index, 9);
+        let plain: AppConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.image_dir, plain.image_dir,
+            "a BOM profile must read the same as the file `save()` writes"
+        );
+    }
+
     #[test]
     fn old_configs_still_load_with_new_fields_defaulted() {
         let _dir = sandbox_root();
@@ -1024,7 +1358,7 @@ mod tests {
         );
 
         let empty: WeatherConfig = serde_json::from_str("{}").unwrap();
-        assert!(!empty.enabled);
+        assert!(empty.enabled);
         assert_eq!(empty.city, WeatherConfig::default().city);
     }
 

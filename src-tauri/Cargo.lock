@@ -2011,7 +2011,9 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "webview2-com",
+ "windows",
  "windows-core 0.61.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

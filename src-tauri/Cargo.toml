@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "NexDesk wallpaper engine — Phase 0 spike"
 authors = ["NexDesk"]
 edition = "2021"
-license = "SEE LICENSE IN LICENSE"
+license = "AGPL-3.0-only"
 
 [lib]
 name = "nexdesk_lib"
@@ -29,6 +29,36 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # windows-crate version conflicts with Tauri's transitive dependencies.
 webview2-com = "0.38"
 windows-core = "0.61"
+# `windows-sys` is pure FFI bindings (no COM wrappers), already in the tree at
+# 0.61 via Tauri — enabling these features unifies with that copy rather than
+# adding the `windows` crate the comment above warns about. Used for the
+# 440-byte IP_ADAPTER_ADDRESSES_LH layout in netinfo.rs, which is too easy to
+# get wrong by hand.
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Devices_HumanInterfaceDevice"] }
+# The full `windows` crate is ALREADY in the tree at 0.61.3 (webview2-com pulls
+# it), so requesting 0.61 here unifies with that single copy instead of adding
+# the conflicting second version the shell_ops.rs comment warns about. Used for
+# the COM IContextMenu/IShellFolder wrappers in shell_menu.rs — the real shell
+# verb tree (Open with / Send to / Properties / shell extensions), which is far
+# safer than hand-rolled vtable FFI. shell_ops.rs itself stays raw-FFI.
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_TextServices",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_WinRT",
+    "Foundation",
+    "Foundation_Collections",
+    "Devices",
+    "Devices_Enumeration",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Storage_Streams",
+] }
 
 [features]
 default = ["custom-protocol"]

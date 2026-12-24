@@ -1,0 +1,2 @@
+
+uniform sampler2D Qqej;uniform float Qfcs;vec3 Q24d(vec3 c){c=clamp(c,0.0,1.0);return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(0.0031308,c));}vec3 Qf6v(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(0.04045,c));}vec3 Q11p(vec3 Qf1u){float n=Qfcs;vec3 c=Q24d(Qf1u)*(n-1.0);float Qzqo=floor(c.b);float Q6fr=min(Qzqo+1.0,n-1.0);float v=1.0-(c.g+0.5)/n;vec3 Qwc7=texture2D(Qqej,vec2((Qzqo*n+c.r+0.5)/(n*n),v)).rgb;vec3 Q25w=texture2D(Qqej,vec2((Q6fr*n+c.r+0.5)/(n*n),v)).rgb;return Qf6v(mix(Qwc7,Q25w,c.b-Qzqo));}const float Qkxp= 

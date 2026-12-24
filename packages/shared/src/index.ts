@@ -13,8 +13,6 @@ export type FxPreset =
   | "sandstorm"
   | "frost"
   | "wind"
-  | "rainbow"
-  | "leaves"
   | "fireflies"
   | "aurora";
 
@@ -63,8 +61,6 @@ export const FX_PRESET_OPTIONS: { value: FxPreset; label: string }[] = [
   { value: "frost", label: "霜冻" },
   { value: "sandstorm", label: "沙尘" },
   { value: "wind", label: "大风" },
-  { value: "rainbow", label: "雨后彩虹" },
-  { value: "leaves", label: "落叶" },
   { value: "fireflies", label: "萤火虫" },
   { value: "aurora", label: "极光" },
 ];
@@ -88,8 +84,6 @@ export const FX_WEATHER_PRESETS: FxPreset[] = [
 /** Ambient special effects — user scheduled, not weather-driven. */
 export const FX_SPECIAL_PRESETS: FxPreset[] = [
   "wind",
-  "rainbow",
-  "leaves",
   "fireflies",
   "aurora",
 ];
@@ -132,8 +126,6 @@ export function computeIntensity(input: {
   if (fx === "thunder" || fx === "hail") return 0.85;
   if (fx === "fog" || fx === "frost" || fx === "sandstorm") return 0.5;
   if (fx === "wind") return 0.4;
-  if (fx === "rainbow") return 0.35;
-  if (fx === "leaves") return 0.45;
   if (fx === "fireflies" || fx === "aurora") return 0.4;
   if (fx === "clear" || fx === "cloudy") return 0;
 
@@ -205,7 +197,7 @@ export const DEFAULT_FX_CONFIG: FxConfig = {
   taskbarHeight: 48,
 };
 
-export type WallpaperKind = "image" | "video" | "web";
+export type WallpaperKind = "image" | "video" | "web" | "program";
 
 export type WallpaperItem = {
   id: string;
@@ -277,6 +269,8 @@ export type SequenceItemDto = {
   path: string;
   name: string;
   thumb?: string;
+  /** Program packages: star rarity from manifest.json (0 = unknown). */
+  rarity?: number;
 };
 
 /** Alias used by UI */

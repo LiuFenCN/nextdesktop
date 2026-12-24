@@ -37,12 +37,6 @@ export function useWallpaperUrl(): string {
   return url;
 }
 
-const LIGHTS: Array<{ cls: string; dir: string; title: string; act: "close" | "min" | "max" }> = [
-  { cls: "tl-close", dir: "l", title: "关闭", act: "close" },
-  { cls: "tl-min", dir: "m", title: "最小化", act: "min" },
-  { cls: "tl-max", dir: "r", title: "最大化", act: "max" },
-];
-
 const EDGES: Array<[string, string]> = [
   ["n", "North"],
   ["s", "South"],
@@ -61,25 +55,60 @@ function TitleBar({ maxed }: { maxed: boolean }) {
     else if (act === "min") void win.minimize().catch(() => undefined);
     else void win.toggleMaximize().catch(() => undefined);
   };
+  // macOS-style traffic lights on the left, title centred — Apple System
+  // Settings language. Glyphs stay hidden until the group is hovered.
   return (
     <div className="tb" data-tauri-drag-region>
-      <div className="tb-lights">
-        {LIGHTS.map((b) => (
-          <button
-            key={b.cls}
-            type="button"
-            className={`tl ${b.cls}`}
-            title={b.title}
-            aria-label={b.title}
-            onClick={(e) => {
-              e.stopPropagation();
-              run(b.act);
-            }}
-          />
-        ))}
+      <div className="tb-captions" data-tauri-drag-region>
+        <button
+          type="button"
+          className="cp cp-close"
+          title="关闭"
+          aria-label="关闭"
+          onClick={(e) => {
+            e.stopPropagation();
+            run("close");
+          }}
+        >
+          <svg width="7" height="7" viewBox="0 0 8 8" aria-hidden="true">
+            <path d="M1.5 1.5l5 5M6.5 1.5l-5 5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="cp cp-min"
+          title="最小化"
+          aria-label="最小化"
+          onClick={(e) => {
+            e.stopPropagation();
+            run("min");
+          }}
+        >
+          <svg width="7" height="7" viewBox="0 0 8 8" aria-hidden="true">
+            <path d="M1.5 4h5" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="cp cp-max"
+          title={maxed ? "还原" : "最大化"}
+          aria-label={maxed ? "还原" : "最大化"}
+          onClick={(e) => {
+            e.stopPropagation();
+            run("max");
+          }}
+        >
+          <svg width="7" height="7" viewBox="0 0 8 8" aria-hidden="true">
+            {maxed ? (
+              <path d="M2 4.5h3.5V2M6 3.5H2.5V6" fill="none" stroke="currentColor" strokeWidth="1.1" strokeLinejoin="round" />
+            ) : (
+              <path d="M1.8 4.2h4.4M4 1.8v4.4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+            )}
+          </svg>
+        </button>
       </div>
       <div className="tb-title" data-tauri-drag-region>
-        NexDesk{maxed ? " · 设置" : ""}
+        NexDesk 设置
       </div>
     </div>
   );

@@ -20,9 +20,11 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 const WLAN_API_VERSION: u32 = 2;
-/// `wlan_connection_mode_profile` — join using a stored profile.
-const MODE_PROFILE: u32 = 1;
-/// `DOT11_BSS_TYPE_ANY`
+/// `wlan_connection_mode_profile` — join using a stored profile. The enum is
+/// 0-based: 1 is `temporary_profile`, which wants an inline SSID + XML instead
+/// of a profile name and fails with ERROR_INVALID_PARAMETER for our use.
+const MODE_PROFILE: u32 = 0;
+/// `dot11_BSS_type_any`
 const BSS_ANY: u32 = 3;
 /// `WLAN_AVAILABLE_NETWORK_CONNECTED`
 const FLAG_CONNECTED: u32 = 0x0000_0001;
@@ -91,17 +93,21 @@ struct AvailableNetworkList {
     first: AvailableNetwork,
 }
 
-/// `WLAN_CONNECTION_PARAMETERS` on x64: the 8-aligned `strProfile` forces four
-/// bytes of padding after `mode`, and `pBssIdList` lands on 56 with none.
+/// `WLAN_CONNECTION_PARAMETERS`, field for field from wlanapi.h. On x64 the
+/// 8-aligned `strProfile` forces four bytes of padding after `mode`; the SSID
+/// and BSSID list are *pointers* (null in profile mode), not inline arrays.
+/// `dot11BssType` lands at 32 and `dwFlags` at 36 — 40 bytes total. An earlier
+/// inline-SSID layout pushed `bss_type` to 56, so WlanConnect read 0 from
+/// offset 32 as an invalid BSS type and returned ERROR_INVALID_PARAMETER (0x57).
 #[repr(C)]
 struct ConnectionParameters {
     mode: u32,
     _pad0: u32,
     profile: *const u16,
-    ssid_len: u32,
-    ssid: [u8; 32],
-    bss_type: u32,
+    ssid: *const c_void,
     bss_list: *const c_void,
+    bss_type: u32,
+    flags: u32,
 }
 
 #[link(name = "wlanapi")]
@@ -378,10 +384,10 @@ pub fn connect(profile: &str) -> Result<(), String> {
         mode: MODE_PROFILE,
         _pad0: 0,
         profile: name.as_ptr(),
-        ssid_len: 0,
-        ssid: [0u8; 32],
-        bss_type: BSS_ANY,
+        ssid: std::ptr::null(),
         bss_list: std::ptr::null(),
+        bss_type: BSS_ANY,
+        flags: 0,
     };
     let r = unsafe { WlanConnect(client, &guid, &params, std::ptr::null()) };
     close(client);
@@ -435,10 +441,10 @@ pub fn join_new(ssid: &str, passphrase: &str) -> Result<(), String> {
         mode: MODE_PROFILE,
         _pad0: 0,
         profile: name.as_ptr(),
-        ssid_len: 0,
-        ssid: [0u8; 32],
-        bss_type: BSS_ANY,
+        ssid: std::ptr::null(),
         bss_list: std::ptr::null(),
+        bss_type: BSS_ANY,
+        flags: 0,
     };
     let r = unsafe { WlanConnect(client, &guid, &params, std::ptr::null()) };
     close(client);
@@ -531,4 +537,6 @@ fn close(client: Handle) {
 //       + 8 flags/reserved.
 const _: () = assert!(size_of::<AvailableNetwork>() == 628);
 const _: () = assert!(size_of::<InterfaceInfo>() == 532);
-const _: () = assert!(size_of::<ConnectionParameters>() == 64);
+// 40 = mode(4) + pad(4) + strProfile(8) + pDot11Ssid(8) + pDesiredBssidList(8)
+//      + dot11BssType(4) + dwFlags(4).
+const _: () = assert!(size_of::<ConnectionParameters>() == 40);

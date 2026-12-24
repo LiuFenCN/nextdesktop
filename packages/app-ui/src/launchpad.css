@@ -15,7 +15,7 @@
      photo is invisible, where a 2px sliver of flat black would not be. */
   background: transparent;
   user-select: none;
-  font-family: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  font-family: "MiSans", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 /* The desktop under the launchpad's four rounded corners.
@@ -68,19 +68,33 @@
   /* Plate under everything; visible on its own only before a snapshot exists.
      It used to be opaque `#14171c` — that was the "看不到启动台背后的东西"
      complaint, an opaque plate flattens the glass no matter what sits on top. */
-  background-color: rgba(15, 17, 22, 0.26);
-  /* Lighter tint than the shared `--glass-tint`: the launchpad now sits on
-     the captured desktop snapshot, and the old alpha (.42-.64) buried it.
-     Scoped here so the settings panel keeps its more opaque material.
-     These alphas are the ONLY darkener now — the snapshot keeps the
-     desktop's true brightness — so they sit between the old buried-it
-     values and the see-through ones: bright wallpapers still read as glass,
-     white labels stay legible over them. */
+  /* 发白 pass: the plate used to be the capsule's own graphite (26-41 / 255),
+     which at 96% over a dark desktop read as a black sheet — "背景不能发白一
+     点吗". These three stops are the same dock tone lifted ~25% toward white
+     (26,29,34 → 83,86,90 etc.), so the sheet stays in the capsule's family
+     but sits as a mid-grey glass instead of a hole in the screen.
+     Alphas stay tied to `--dock-plate-a`, so 更透 still works. */
+  background-color: rgba(88, 91, 95, calc(var(--dock-plate-a) * 1.2));
+  /* Chip material for everything that is a control on this plate: search,
+     tabs, page arrows, the 添加 button.
+     The plate is *not* a fixed tone: it is `--dock-plate-a` over whatever the
+     desktop happens to be, so with a透 dock it lands near 37 luminance just as
+     often as near 88. A chip defined as `rgba(14,18,24,.30)` therefore
+     disappears on the dark end — the "这几个按钮根本看不出来" report. These
+     values are a scrim *above* the plate instead of below it, so the control
+     always reads as lighter than the sheet it sits on, and the hairline does
+     the separation on the sheet's own tone. */
+  --lp-chip: rgba(var(--fg-rgb), 0.13);
+  --lp-chip-hover: rgba(var(--fg-rgb), 0.21);
+  --lp-hair: rgba(var(--fg-rgb), 0.24);
+  /* Scoped here so the settings panel keeps its own material. */
+  /* Same lift as the plate above: a white sheen plus a slightly deeper foot,
+     so the sheet has direction without turning grey-blue. */
   --glass-tint: linear-gradient(
-    150deg,
-    rgba(58, 62, 70, 0.20) 0%,
-    rgba(26, 29, 36, 0.28) 46%,
-    rgba(8, 10, 14, 0.40) 100%
+    180deg,
+    rgba(255, 255, 255, calc(var(--dock-plate-a) * 0.10)) 0%,
+    rgba(255, 255, 255, calc(var(--dock-plate-a) * 0.04)) 46%,
+    rgba(58, 62, 70, calc(var(--dock-plate-a) * 0.10)) 100%
   );
   /* `--glass-sheen` deliberately not used: its 1px top highlight stacked on
      top of the 1px rim (89 vs 38 luminance, measured) and read as a fat top
@@ -151,6 +165,10 @@
   z-index: 0;
   pointer-events: none;
   user-select: none;
+  /* The blurred desktop is a texture under the plate now, not a surface:
+     the panel is ~0.96 solid, so this only keeps the very faint light of
+     what sits behind from reading as flat paint. */
+  opacity: 0.45;
 }
 /* The material on top of the snapshot: the tint, the 115deg sheen and the two
    soft radials — the same stack the panel used to carry itself. */
@@ -160,8 +178,8 @@
   z-index: 1;
   pointer-events: none;
   background-image: var(--glass-tint),
-    linear-gradient(115deg, rgba(255,255,255,.10) 0%, transparent 26%, transparent 68%, rgba(255,255,255,.045) 100%),
-    radial-gradient(80% 55% at 50% 0%, rgba(255,255,255,.06), transparent 64%),
+    linear-gradient(115deg, rgba(var(--fg-rgb),.10) 0%, transparent 26%, transparent 68%, rgba(var(--fg-rgb),.045) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(var(--fg-rgb),.06), transparent 64%),
     radial-gradient(70% 50% at 6% 100%, rgba(150,185,255,.06), transparent 70%);
 }
 @keyframes lpPanelIn {
@@ -172,13 +190,21 @@
   from { opacity: 0; transform: translateY(8px) scale(.97); }
   to { opacity: 1; transform: none; }
 }
-@keyframes lpMenuPop {
-  from { opacity: 0; transform: translateY(-6px) scale(.96); }
-  to { opacity: 1; transform: none; }
-}
 @keyframes lpFadeIn {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+/* Page / tab switch. The grid is re-keyed by (tab, page, mode) so the sheet's
+   contents cross over as one surface: the old page is replaced in the same
+   frame, and this is what keeps that from reading as a flicker. */
+@keyframes lpPageIn {
+  from { opacity: 0; transform: translateY(10px) scale(.995); }
+  to { opacity: 1; transform: none; }
+}
+/* A box is a page inside the panel, so it may travel: the panel clips it. */
+@keyframes lpSheetIn {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: none; }
 }
 /* Arrival cascade. The window is prewarmed and merely toggled visible, so this
    is re-armed by adding `lp-in` on each `nexdesk://start-refresh` — a bare
@@ -196,7 +222,7 @@
    never touch the window edge. */
 .lp-in .lp-panel { animation: lpFadeIn 180ms var(--ease-mac-out) both; }
 .lp-in .lp-boxtile,
-.lp-in .lp-tile { animation: lpTileIn .3s var(--ease-mac-out) both; }
+.lp-in .lp-tile { animation: var(--ui-animation, lpTileIn) var(--dur-slow) var(--ease-mac-out) backwards; }
 .lp-in .lp-boxtile:nth-child(1), .lp-in .lp-tile:nth-child(1) { animation-delay: 24ms; }
 .lp-in .lp-boxtile:nth-child(2), .lp-in .lp-tile:nth-child(2) { animation-delay: 42ms; }
 .lp-in .lp-boxtile:nth-child(3), .lp-in .lp-tile:nth-child(3) { animation-delay: 60ms; }
@@ -208,6 +234,7 @@
 .lp-in .lp-boxtile:nth-child(n+9), .lp-in .lp-tile:nth-child(n+9) { animation-delay: 168ms; }
 @media (prefers-reduced-motion: reduce) {
   .lp-in .lp-panel, .lp-in .lp-tile, .lp-in .lp-boxtile { animation: none; }
+  .lp-grid, .lp-boxview { animation: none; }
 }
 
 .lp-head {
@@ -229,35 +256,36 @@
   height: 54px;
   padding: 0 20px;
   border-radius: 17px;
-  border: 1px solid rgba(255,255,255,.16);
+  border: 1px solid var(--lp-hair);
   background:
-    linear-gradient(180deg, rgba(255,255,255,.11), rgba(255,255,255,.025)),
-    rgba(8,10,14,.12);
+    linear-gradient(180deg, rgba(var(--fg-rgb),.05), rgba(var(--fg-rgb),.0)),
+    var(--lp-chip);
   box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.18),
+    inset 0 1px 0 rgba(var(--fg-rgb),.22),
     0 8px 24px rgba(0,0,0,.12);
-  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease;
+  transition: border-color .16s ease, background .16s ease, box-shadow .16s ease, transform .16s ease;
 }
 .lp-search:focus-within {
-  border-color: rgba(190,215,255,.50);
+  border-color: rgba(190,215,255,.62);
+  transform: translateY(-1px);
   background:
-    linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.035)),
-    rgba(8,10,14,.10);
-  box-shadow: 0 0 0 3px rgba(140,180,255,.10), inset 0 1px 0 rgba(255,255,255,.22);
+    linear-gradient(180deg, rgba(var(--fg-rgb),.08), rgba(var(--fg-rgb),.01)),
+    var(--lp-chip-hover);
+  box-shadow: 0 0 0 3px rgba(120,170,255,.24), inset 0 1px 0 rgba(var(--fg-rgb),.26);
 }
-.lp-search svg { flex: none; opacity: .58; }
+.lp-search svg { flex: none; opacity: .78; }
 .lp-search input {
   flex: 1;
   min-width: 0;
   border: 0;
   outline: none;
   background: transparent;
-  color: #f3f6fb;
+  color: var(--fg);
   font: inherit;
   font-size: 15px;
   letter-spacing: .01em;
 }
-.lp-search input::placeholder { color: rgba(232,238,250,.42); }
+.lp-search input::placeholder { color: rgba(var(--fg-rgb),.56); }
 .lp-clear {
   flex: none;
   width: 24px;
@@ -265,13 +293,13 @@
   padding: 0;
   border: 0;
   border-radius: 50%;
-  background: rgba(255,255,255,.14);
+  background: rgba(var(--fg-rgb),.14);
   color: #eaf0fa;
   font-size: 15px;
   line-height: 24px;
   cursor: pointer;
 }
-.lp-clear:hover { background: rgba(255,255,255,.24); }
+.lp-clear:hover { background: rgba(var(--fg-rgb),.24); }
 
 .lp-tools {
   position: absolute;
@@ -286,31 +314,47 @@
 .lp-tools > .lp-btn { display: none; }
 .lp-addwrap { position: relative; }
 .lp-btn {
-  height: 50px;
-  padding: 0 20px;
-  border-radius: 15px;
-  border: 1px solid rgba(255,255,255,.16);
+  height: 46px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid var(--lp-hair);
   background:
-    linear-gradient(180deg, rgba(255,255,255,.13), rgba(255,255,255,.02)),
-    rgba(255,255,255,.02);
-  color: #eef3fb;
-  font-size: 13.5px;
+    linear-gradient(180deg, rgba(var(--fg-rgb),.04), rgba(var(--fg-rgb),.0)),
+    var(--lp-chip);
+  color: #f2f6fc;
+  font-size: 13px;
+  font-weight: 500;
   letter-spacing: .02em;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.18);
-  transition: background .15s ease, border-color .15s ease, transform .12s ease;
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb),.18), 0 2px 8px rgba(0,0,0,.10);
+  transition: background-color var(--ui-feedback), border-color var(--ui-feedback), transform var(--ui-feedback);
   white-space: nowrap;
 }
-.lp-btn:hover { background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.27); }
-.lp-btn:active { transform: scale(.97); transition-duration: 90ms; }
-.lp-btn-add {
-  border-color: rgba(255,255,255,.18);
+.lp-btn:hover {
   background:
-    linear-gradient(180deg, rgba(255,255,255,.09), rgba(255,255,255,.018)),
-    rgba(255,255,255,.025);
+    linear-gradient(180deg, rgba(var(--fg-rgb),.06), rgba(var(--fg-rgb),.0)),
+    var(--lp-chip-hover);
+  border-color: rgba(var(--fg-rgb),.38);
 }
-.lp-btn-add:hover { background: rgba(255,255,255,.13); }
-.lp-btn-add.on { border-color: rgba(255,255,255,.38); background: rgba(255,255,255,.14); }
+.lp-btn:active,
+.lp-boxtile:active,
+.lp-tile:active {
+  transform: var(--ui-press);
+  opacity: .82;
+}
+.lp-btn-add {
+  border-color: rgba(var(--fg-rgb),.28);
+  background:
+    linear-gradient(180deg, rgba(var(--fg-rgb),.05), rgba(var(--fg-rgb),.0)),
+    var(--lp-chip);
+}
+.lp-btn-add:hover { background: var(--lp-chip-hover); }
+.lp-btn-add.on {
+  border-color: rgba(var(--fg-rgb),.46);
+  background:
+    linear-gradient(180deg, rgba(var(--fg-rgb),.08), rgba(var(--fg-rgb),.01)),
+    var(--lp-chip-hover);
+}
 .lp-plus { font-size: 16px; margin-right: 6px; opacity: .9; }
 
 .lp-menu {
@@ -323,12 +367,11 @@
   border-radius: var(--glass-radius-sm, 14px);
   border: 0;
   background:
-    linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.02)),
+    linear-gradient(180deg, rgba(var(--fg-rgb),.10), rgba(var(--fg-rgb),.02)),
     rgba(14,17,22,.94);
   transform-origin: top right;
-  animation: lpMenuPop var(--dur-fast) var(--ease-mac-out) both;
-  box-shadow: 0 26px 60px rgba(0,0,0,.48), var(--glass-rim), inset 0 1px 0 rgba(255,255,255,.14);
-  animation: lpFadeIn .12s ease;
+  animation: var(--ui-animation, nx-menu-in) var(--ui-feedback) both;
+  box-shadow: 0 26px 60px rgba(0,0,0,.48), var(--glass-rim), inset 0 1px 0 rgba(var(--fg-rgb),.14);
 }
 .lp-menu button {
   display: flex;
@@ -345,8 +388,8 @@
   text-align: left;
   cursor: pointer;
 }
-.lp-menu button:hover { background: rgba(255,255,255,.09); }
-.lp-menu .sep { height: 1px; margin: 5px 8px; background: rgba(255,255,255,.09); }
+.lp-menu button:hover { background: rgba(var(--fg-rgb),.09); }
+.lp-menu .sep { height: 1px; margin: 5px 8px; background: rgba(var(--fg-rgb),.09); }
 .lp-menu small { opacity: .45; font-size: 11px; margin-left: auto; }
 
 .lp-body {
@@ -384,16 +427,15 @@
   gap: 3px;
   padding: 7px 6px 6px;
   border-radius: 16px;
-  border: 1px solid rgba(255,255,255,.09);
-  background: linear-gradient(180deg, rgba(255,255,255,.055), rgba(255,255,255,.015));
+  border: 1px solid rgba(var(--fg-rgb),.09);
+  background: linear-gradient(180deg, rgba(var(--fg-rgb),.055), rgba(var(--fg-rgb),.015));
   cursor: pointer;
-  transition: background .14s ease, border-color .14s ease, transform .12s ease;
+  transition: background-color var(--ui-feedback), border-color var(--ui-feedback), transform var(--ui-feedback);
 }
 .lp-boxtile:hover {
-  background: rgba(255,255,255,.09);
+  background: rgba(var(--fg-rgb),.09);
   border-color: rgba(160,195,255,.32);
 }
-.lp-boxtile:active { transform: scale(.96); }
 .lp-boxico {
   width: 46px;
   height: 46px;
@@ -429,17 +471,23 @@
      the "多层圆角" report. One element, one arc: the panel. */
   border-radius: 0;
   border: 0;
+  animation: lpSheetIn var(--dur, 220ms) var(--ease-mac-out) both;
   background:
-    radial-gradient(120% 80% at 14% -12%, rgba(255,255,255,.17), transparent 44%),
+    radial-gradient(120% 80% at 14% -12%, rgba(var(--fg-rgb),.17), transparent 44%),
     radial-gradient(90% 70% at 100% 108%, rgba(125,165,235,.10), transparent 60%),
-    /* Same alpha ramp as the panel's `--glass-tint`: the box view IS what the
-       user normally sees (a box is auto-opened whenever boxes exist), so it
-       gets the identical material over the `.lp-behind` snapshot. The old
-       .40/.50/.62 stacked on top of the snapshot buried it — "根本不是液态玻璃". */
-    linear-gradient(150deg, rgba(58,62,70,.20) 0%, rgba(26,29,36,.28) 46%, rgba(8,10,14,.40) 100%);
+    /* Compounds with the panel's plate into a touch more depth toward the
+       foot of the sheet, in the plate's own lifted grey. Box mode has no
+       `.lp-glass`, so this ramp is the only thing separating head from foot
+       there. */
+    linear-gradient(
+      180deg,
+      rgba(255, 255, 255, calc(var(--dock-plate-a) * 0.06)) 0%,
+      rgba(120, 126, 136, calc(var(--dock-plate-a) * 0.06)) 46%,
+      rgba(58, 62, 70, calc(var(--dock-plate-a) * 0.12)) 100%
+    );
   box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.16),
-    inset 0 -1px 0 rgba(255,255,255,.03);
+    inset 0 1px 0 rgba(var(--fg-rgb),.16),
+    inset 0 -1px 0 rgba(var(--fg-rgb),.03);
 }
 .lp-boxhead {
   position: relative;
@@ -486,14 +534,16 @@
   height: 30px;
   padding: 0;
   border-radius: 50%;
-  border: 1px solid rgba(255,255,255,.12);
-  background: rgba(255,255,255,.06);
+  border: 1px solid var(--lp-hair);
+  background: var(--lp-chip);
   color: #e9eff9;
   font-size: 20px;
   line-height: 26px;
   cursor: pointer;
+  transition: background .14s ease, transform .12s ease;
 }
-.lp-boxback:hover { background: rgba(255,255,255,.16); }
+.lp-boxback:hover { background: var(--lp-chip-hover); }
+.lp-boxback:active { transform: scale(.92); }
 .lp-boxpath {
   flex: none;
   padding: 0 20px 10px;
@@ -506,41 +556,71 @@
 .lp-boxtabs {
   flex: none;
   display: flex;
-  gap: 6px;
-  padding: 0 20px 9px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 20px 10px;
   overflow-x: auto;
   overflow-y: hidden;
 }
 .lp-boxtabs::-webkit-scrollbar { height: 0; }
+/* Dock chip scale: the capsule's system area uses 999px pills with a
+   hairline; the tab strip was 9px/11px and read as a caption, not as
+   navigation. */
 .lp-boxtab {
   all: unset;
   box-sizing: border-box;
   flex: none;
-  max-width: 180px;
+  max-width: 190px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 5px 11px;
-  border-radius: 9px;
-  border: 1px solid rgba(255,255,255,.1);
-  background: rgba(255,255,255,.04);
-  color: rgba(226,236,250,.6);
-  font-size: 11px;
+  padding: 7px 15px;
+  border-radius: 999px;
+  border: 1px solid var(--lp-hair);
+  background: var(--lp-chip);
+  color: rgba(var(--fg-rgb),.88);
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
+  transition: background .14s ease, color .14s ease, border-color .14s ease, box-shadow .14s ease;
 }
-.lp-boxtab:hover { background: rgba(255,255,255,.1); color: #eef4ff; }
+.lp-boxtab:hover {
+  background: var(--lp-chip-hover);
+  border-color: rgba(var(--fg-rgb),.38);
+  color: var(--fg);
+}
+.lp-boxtab:active { transform: scale(.96); }
+.lp-boxtab:focus-visible {
+  outline: 2px solid rgba(120,170,255,.75);
+  outline-offset: 2px;
+}
+/* The selected tab has to be readable at a glance without hovering, and it
+   cannot lean on `--accent-rgb` alone: a theme that fails to define it left the
+   active pill transparent, i.e. "根本看不出来选择到了谁". A solid fill with
+   literal stops is the state; the var is only a fallback-free accent on top. */
 .lp-boxtab.on {
-  border-color: rgba(150,185,255,.42);
-  background: rgba(96,140,230,.24);
-  color: #f1f6ff;
+  border-color: rgba(255,255,255,.42);
+  background: linear-gradient(180deg, #5B9BFF 0%, #2F6FE4 100%);
+  color: #fff;
+  font-weight: 600;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.45),
+    0 0 0 2px rgba(76,141,255,.30),
+    0 8px 18px rgba(16,52,124,.45);
+}
+.lp-boxtab.on:hover {
+  border-color: rgba(255,255,255,.6);
+  background: linear-gradient(180deg, #6AA4FF 0%, #3578EE 100%);
+  color: #fff;
 }
 .lp-boxtab-add {
-  width: 30px;
+  width: 32px;
   padding: 0;
   text-align: center;
   font-size: 15px;
-  color: rgba(200,218,245,.65);
+  color: rgba(var(--fg-rgb),.72);
 }
+.lp-boxtab-add:hover { color: var(--fg); }
 .lp-childrow {
   flex: none;
   display: flex;
@@ -562,7 +642,7 @@
   padding: 7px 6px 6px;
   border-radius: 13px;
   border: 1px solid rgba(160,195,255,.22);
-  background: linear-gradient(180deg, rgba(96,140,230,.16), rgba(255,255,255,.02));
+  background: linear-gradient(180deg, rgba(96,140,230,.16), rgba(var(--fg-rgb),.02));
   cursor: pointer;
 }
 .lp-childbox:hover {
@@ -618,9 +698,15 @@
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   grid-template-rows: repeat(5, minmax(0, 1fr));
-  gap: 2px 4px;
+  /* Spacing is what made the sheet read as a loose pile: 2px between rows put
+     every label against the next row's icon. Cells are now square-ish and the
+     gaps are visible, so the grid reads as a grid. */
+  gap: 10px 8px;
+  padding: 0 18px;
   align-content: stretch;
-  animation: lpFadeIn .18s ease;
+  /* Re-keyed by (tab, page, mode) in start-main.tsx, so this plays exactly
+     once per page turn — the whole sheet moves, not thirty tiles. */
+  animation: lpPageIn var(--dur, 220ms) var(--ease-mac-out) both;
 }
 .lp-edge {
   position: absolute;
@@ -633,9 +719,9 @@
   justify-content: center;
   font-size: 30px;
   line-height: 1;
-  color: rgba(240, 246, 255, .92);
-  background: rgba(18, 24, 38, .55);
-  border: 1px solid rgba(255, 255, 255, .16);
+  color: rgba(var(--fg-rgb), .92);
+  background: var(--lp-chip);
+  border: 1px solid var(--lp-hair);
   border-radius: 18px;
   box-shadow: 0 10px 26px rgba(0, 0, 0, .34);
   backdrop-filter: blur(10px);
@@ -650,41 +736,52 @@
   box-sizing: border-box;
   width: 100%;
   height: 100%;
-  max-width: 156px;
+  max-width: 132px;
   justify-self: center;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 6px 4px;
-  border-radius: 17px;
+  gap: 9px;
+  padding: 10px 6px;
+  border-radius: 18px;
   cursor: pointer;
-  animation: lpTileIn .26s both;
-  transition: background .14s ease, box-shadow .14s ease, transform .12s ease;
+  /* No per-tile animation here any more: a page switch re-mounts every tile,
+     and animating each one made the grid look like it was rebuilding itself.
+     The grid element carries the transition (`lpPageIn`); the arrival cascade
+     on first open still lives on `.lp-in .lp-tile`. */
+  transition: background-color var(--ui-feedback), box-shadow var(--ui-feedback), transform var(--ui-feedback);
 }
 .lp-tile:hover {
-  background: rgba(255,255,255,.085);
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,.07);
+  background: rgba(var(--fg-rgb),.085);
+  box-shadow: inset 0 0 0 1px rgba(var(--fg-rgb),.07);
 }
-.lp-tile:active { transform: scale(.955); transition-duration: 90ms; }
-.lp-tile.dragging { opacity: .32; transform: scale(.94); }
+.lp-tile.dragging { opacity: .32; transform: var(--ui-press); }
 .lp-tile.over {
-  background: rgba(104,156,255,.18);
-  box-shadow: inset 0 0 0 1.5px rgba(132,178,255,.55), 0 6px 18px rgba(40,90,190,.18);
+  background: rgba(var(--accent-rgb), .18);
+  box-shadow: inset 0 0 0 1.5px var(--accent-soft), 0 6px 18px rgba(var(--accent-rgb), .22);
 }
+/* Keyboard cursor of a launcher search (↓/↑ move it, Enter launches it). It
+   reads as a focused tile without stealing the hover look. */
+.lp-tile.sel {
+  background: rgba(var(--accent-rgb), .20);
+  box-shadow:
+    inset 0 0 0 1.5px var(--accent-soft),
+    0 6px 18px rgba(var(--accent-rgb), .22);
+}
+.lp-tile.sel .lp-label { color: var(--fg); }
 .lp-ico {
-  width: 56px;
-  height: 56px;
+  width: 60px;
+  height: 60px;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: center;
   pointer-events: none;
   filter: drop-shadow(0 4px 7px rgba(0,0,0,.36));
-  transition: transform .16s cubic-bezier(.2,.9,.3,1.3);
+  transition: transform var(--dur-fast) var(--ease-mac-spring);
 }
-.lp-tile:hover .lp-ico { transform: translateY(-2px) scale(1.06); }
+.lp-tile:hover .lp-ico { transform: var(--ui-icon-hover); }
 .lp-ico img { width: 100%; height: 100%; object-fit: contain; }
 .lp-label {
   display: block;
@@ -694,9 +791,15 @@
   white-space: nowrap;
   text-align: center;
   font-size: 12.5px;
-  line-height: 1.2;
-  color: rgba(240,245,252,.92);
-  text-shadow: 0 1px 3px rgba(0,0,0,.55);
+  line-height: 1.3;
+  font-weight: 500;
+  /* Full-ink labels: .92 white on a snapshot read as grey "看不清"; the plate
+     is opaque now, so the text can carry its own weight. */
+  color: rgba(var(--fg-rgb),.97);
+  /* One soft pass instead of the old 3px shadow, which smeared long Chinese
+     names into a halo on bright wallpapers. */
+  text-shadow: 0 1px 2px rgba(0,0,0,.62);
+  letter-spacing: .005em;
   pointer-events: none;
 }
 .lp-tile:hover .lp-label { color: #fff; }
@@ -733,28 +836,46 @@
 .lp-count {
   display: none;
 }
-.lp-pager { display: flex; align-items: center; gap: 14px; }
+/* One dock-style pill instead of three floating parts: two 40px circles plus
+   a loose "1 / 2" read as stray controls under the grid. Chip material is the
+   capsule's (plate tone + hairline + 999 radius). */
+.lp-pager {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 42px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--lp-hair);
+  background: var(--lp-chip);
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb),.10), 0 6px 18px rgba(0,0,0,.16);
+}
 .lp-pager button {
-  width: 40px;
-  height: 40px;
+  width: 30px;
+  height: 30px;
   padding: 0;
+  border: 0;
   border-radius: 50%;
-  border: 1px solid rgba(255,255,255,.12);
-  background:
-    linear-gradient(180deg, rgba(255,255,255,.075), rgba(255,255,255,.015)),
-    rgba(255,255,255,.02);
-  color: #eef3fb;
-  font-size: 22px;
+  background: transparent;
+  color: rgba(var(--fg-rgb),.82);
+  font-size: 18px;
   line-height: 1;
   display: grid;
   place-items: center;
   cursor: pointer;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.12);
-  transition: background .14s ease, border-color .14s ease;
+  transition: background .14s ease, color .14s ease, transform .12s ease;
 }
-.lp-pager button:hover:not(:disabled) { background: rgba(255,255,255,.15); border-color: rgba(255,255,255,.3); }
-.lp-pager button:disabled { opacity: .2; cursor: default; }
-.lp-pages { min-width: 58px; text-align: center; font-size: 13px; letter-spacing: .12em; color: rgba(236,243,253,.68); }
+.lp-pager button:hover:not(:disabled) { background: rgba(var(--fg-rgb),.14); color: var(--fg); }
+.lp-pager button:active:not(:disabled) { transform: scale(.92); }
+.lp-pager button:disabled { opacity: .28; cursor: default; }
+.lp-pages {
+  min-width: 44px;
+  text-align: center;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: .04em;
+  color: rgba(var(--fg-rgb),.76);
+}
 
 .lp-scrim {
   position: fixed;
@@ -781,11 +902,6 @@
   border-radius: var(--glass-radius);
   border: 0;
   animation: none;
-}
-.lp-panel.boxopen .lp-head,
-.lp-panel.boxopen .lp-body,
-.lp-panel.boxopen .lp-foot {
-  display: none;
 }
 /* The box is a launchpad page, not a modal — so it must not travel with the
    picker scrim's dark film. `.lp-boxscrim` used to carry `lp-scrim` too, and
@@ -814,9 +930,9 @@
   flex-direction: column;
   overflow: hidden;
   border-radius: 20px;
-  border: 1px solid rgba(255,255,255,.15);
+  border: 1px solid rgba(var(--fg-rgb),.15);
   background: linear-gradient(160deg, rgba(42,46,54,.98), rgba(19,21,27,.99));
-  box-shadow: 0 40px 90px rgba(0,0,0,.6), inset 0 1px 0 rgba(255,255,255,.1);
+  box-shadow: 0 40px 90px rgba(0,0,0,.6), inset 0 1px 0 rgba(var(--fg-rgb),.1);
 }
 .lp-picker-head {
   display: flex;
@@ -832,13 +948,13 @@
   height: 30px;
   padding: 0;
   border-radius: 50%;
-  border: 1px solid rgba(255,255,255,.12);
-  background: rgba(255,255,255,.06);
+  border: 1px solid rgba(var(--fg-rgb),.12);
+  background: rgba(var(--fg-rgb),.06);
   color: #e9eff9;
   font-size: 17px;
   cursor: pointer;
 }
-.lp-x:hover { background: rgba(255,255,255,.16); }
+.lp-x:hover { background: rgba(var(--fg-rgb),.16); }
 .lp-picker .lp-search { flex: none; margin: 0 18px 10px; height: 42px; }
 .lp-picker-list { flex: 1; overflow-y: auto; padding: 0 12px 14px; }
 .lp-pick-row {
@@ -848,7 +964,7 @@
   padding: 7px 8px;
   border-radius: 10px;
 }
-.lp-pick-row:hover { background: rgba(255,255,255,.06); }
+.lp-pick-row:hover { background: rgba(var(--fg-rgb),.06); }
 .lp-pick-row .lp-letter {
   width: 30px;
   height: 30px;
@@ -859,7 +975,7 @@
   font-size: 13px;
   font-weight: 600;
   color: #fff;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.24);
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb),.24);
 }
 .lp-pick-name { flex: 1; min-width: 0; }
 .lp-pick-name b { display: block; font-size: 12.5px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -869,25 +985,29 @@
   height: 28px;
   padding: 0 13px;
   border-radius: 999px;
-  border: 1px solid rgba(255,255,255,.14);
-  background: rgba(255,255,255,.06);
+  border: 1px solid rgba(var(--fg-rgb),.14);
+  background: rgba(var(--fg-rgb),.06);
   color: #eaf0f9;
   font-size: 11.5px;
   cursor: pointer;
 }
-.lp-pick-act:hover:not(:disabled) { background: rgba(255,255,255,.14); }
+.lp-pick-act:hover:not(:disabled) { background: rgba(var(--fg-rgb),.14); }
 .lp-pick-act:disabled { opacity: .38; cursor: default; }
 .lp-pick-empty { padding: 40px; text-align: center; font-size: 12.5px; opacity: .45; }
 
 .lp-ctx {
   position: fixed;
   z-index: 100;
+  /* Shell labels can be long ("使用 7-Zip 打开压缩文件"), so the plate takes the
+     widest row instead of clipping it at a fixed 196px. */
+  width: max-content;
   min-width: 196px;
+  max-width: 288px;
   padding: 6px;
   border-radius: 13px;
-  border: 1px solid rgba(255,255,255,.15);
+  border: 1px solid rgba(var(--fg-rgb),.15);
   background: rgba(22,25,32,.98);
-  box-shadow: 0 22px 48px rgba(0,0,0,.58), inset 0 1px 0 rgba(255,255,255,.08);
+  box-shadow: 0 22px 48px rgba(0,0,0,.58), inset 0 1px 0 rgba(var(--fg-rgb),.08);
   animation: lpFadeIn .1s ease;
 }
 .lp-ctx button {
@@ -903,9 +1023,50 @@
   text-align: left;
   cursor: pointer;
 }
-.lp-ctx button:hover { background: rgba(255,255,255,.09); }
+.lp-ctx button:hover { background: rgba(var(--fg-rgb),.09); }
 .lp-ctx button.danger { color: #ff9c9c; }
-.lp-ctx .sep { height: 1px; margin: 5px 8px; background: rgba(255,255,255,.09); }
+.lp-ctx .sep { height: 1px; margin: 5px 8px; background: rgba(var(--fg-rgb),.09); }
+
+/* Native shell verbs (the real Windows menu) merged into the glass menu.
+   `.lp-ctx__row` is a positioning context so a verb with children can open its
+   submenu to the right, the way Explorer's own "打开方式 / 发送到" do. */
+.lp-ctx__group {
+  padding: 6px 11px 4px;
+  color: rgba(231,237,247,.55);
+  font-size: 11px;
+  letter-spacing: .04em;
+}
+.lp-ctx__row { position: relative; }
+.lp-ctx__chev {
+  float: right;
+  margin-left: 18px;
+  opacity: .65;
+}
+.lp-ctx button:disabled {
+  color: rgba(231,237,247,.38);
+  cursor: default;
+}
+.lp-ctx button:disabled:hover { background: transparent; }
+.lp-ctx__sub {
+  position: absolute;
+  top: -6px;
+  left: calc(100% - 6px);
+  z-index: 1;
+  min-width: 190px;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 13px;
+  border: 1px solid rgba(var(--fg-rgb),.15);
+  background: rgba(22,25,32,.98);
+  box-shadow: 0 22px 48px rgba(0,0,0,.58), inset 0 1px 0 rgba(var(--fg-rgb),.08);
+}
+/* "打开方式 / 发送到" flip to the left when the plate is already against the
+   right edge, the way Explorer's own submenus do, instead of being cut off. */
+.lp-ctx__sub--left {
+  left: auto;
+  right: calc(100% - 6px);
+}
 
 .lp-drop {
   position: fixed;
@@ -932,7 +1093,7 @@
   max-width: 70vw;
   padding: 9px 18px;
   border-radius: 999px;
-  border: 1px solid rgba(255,255,255,.16);
+  border: 1px solid rgba(var(--fg-rgb),.16);
   background: rgba(18,21,28,.94);
   color: #eef3fb;
   font-size: 12.5px;
@@ -961,13 +1122,23 @@
 }
 
 .lp-root[data-tone="light"] .lp-panel {
+  /* Same rule as the dark branch: the plate carries the contrast, the
+     wallpaper is only a hint. 0.34-0.52 white left pale wallpapers with dark
+     labels on a hazy grey wash; 0.82 still let a window behind show through.
+     The white sheet is now ~0.95, sheen only above it. */
   --glass-tint: linear-gradient(
-    150deg,
-    rgba(255, 255, 255, 0.52) 0%,
-    rgba(247, 250, 254, 0.40) 46%,
-    rgba(226, 233, 243, 0.44) 100%
+    180deg,
+    rgba(var(--fg-rgb), 0.06) 0%,
+    rgba(226, 234, 246, 0.08) 50%,
+    rgba(214, 224, 238, 0.10) 100%
   );
-  background-color: rgba(248, 250, 253, 0.34);
+  background-color: rgba(248, 250, 254, 0.95);
+  /* Same control grammar, inverted: on a white sheet the control is a
+     *lighter-grey* slab with a visible hairline. Pure white fills (the old
+     0.62/0.86) were indistinguishable from the 0.95 sheet — "看不出来按钮". */
+  --lp-chip: rgba(20, 30, 45, 0.075);
+  --lp-chip-hover: rgba(20, 30, 45, 0.125);
+  --lp-hair: rgba(20, 30, 45, 0.18);
 }
 
 .lp-root[data-tone="light"] .lp-boxview {
@@ -975,16 +1146,16 @@
      panel's `--glass-tint`, and two half-white layers compound into a flat
      white plate. Keeping this one low leaves the wallpaper readable. */
   background:
-    radial-gradient(120% 80% at 14% -12%, rgba(255,255,255,.30), transparent 44%),
+    radial-gradient(120% 80% at 14% -12%, rgba(var(--fg-rgb),.30), transparent 44%),
     radial-gradient(90% 70% at 100% 108%, rgba(150,180,235,.12), transparent 60%),
     linear-gradient(
       150deg,
-      rgba(255, 255, 255, 0.20) 0%,
+      rgba(var(--fg-rgb), 0.20) 0%,
       rgba(247, 250, 254, 0.14) 46%,
       rgba(224, 231, 242, 0.18) 100%
     );
   box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.75),
+    inset 0 1px 0 rgba(var(--fg-rgb),.75),
     inset 0 -1px 0 rgba(20,30,45,.06);
 }
 
@@ -993,16 +1164,16 @@
 .lp-root[data-tone="light"] .lp-boxhead .lp-search {
   border-color: rgba(20,30,45,.14);
   background:
-    linear-gradient(180deg, rgba(255,255,255,.58), rgba(255,255,255,.30)),
-    rgba(255,255,255,.22);
+    linear-gradient(180deg, rgba(var(--fg-rgb),.58), rgba(var(--fg-rgb),.30)),
+    rgba(var(--fg-rgb),.22);
   box-shadow:
-    inset 0 1px 0 rgba(255,255,255,.8),
+    inset 0 1px 0 rgba(var(--fg-rgb),.8),
     0 8px 24px rgba(20,30,50,.10);
 }
 .lp-root[data-tone="light"] .lp-head .lp-search:focus-within,
 .lp-root[data-tone="light"] .lp-boxhead .lp-search:focus-within {
   border-color: rgba(70,125,215,.55);
-  box-shadow: 0 0 0 3px rgba(70,125,215,.14), inset 0 1px 0 rgba(255,255,255,.85);
+  box-shadow: 0 0 0 3px rgba(70,125,215,.14), inset 0 1px 0 rgba(var(--fg-rgb),.85);
 }
 .lp-root[data-tone="light"] .lp-search input { color: #131a24; }
 .lp-root[data-tone="light"] .lp-search input::placeholder { color: rgba(22,32,46,.46); }
@@ -1016,22 +1187,22 @@
 .lp-root[data-tone="light"] .lp-btn {
   border-color: rgba(20,30,45,.14);
   background:
-    linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,.22)),
-    rgba(255,255,255,.16);
+    linear-gradient(180deg, rgba(var(--fg-rgb),.55), rgba(var(--fg-rgb),.22)),
+    rgba(var(--fg-rgb),.16);
   color: #131a24;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.85);
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb),.85);
 }
 .lp-root[data-tone="light"] .lp-btn:hover {
-  background: rgba(255,255,255,.65);
+  background: rgba(var(--fg-rgb),.65);
   border-color: rgba(20,30,45,.24);
 }
 .lp-root[data-tone="light"] .lp-btn-add {
   border-color: rgba(20,30,45,.16);
   background:
-    linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,.2)),
-    rgba(255,255,255,.14);
+    linear-gradient(180deg, rgba(var(--fg-rgb),.5), rgba(var(--fg-rgb),.2)),
+    rgba(var(--fg-rgb),.14);
 }
-.lp-root[data-tone="light"] .lp-btn-add:hover { background: rgba(255,255,255,.66); }
+.lp-root[data-tone="light"] .lp-btn-add:hover { background: rgba(var(--fg-rgb),.66); }
 .lp-root[data-tone="light"] .lp-btn-add.on {
   border-color: rgba(70,125,215,.45);
   background: rgba(90,140,230,.18);
@@ -1040,10 +1211,10 @@
 /* Box row (main page) */
 .lp-root[data-tone="light"] .lp-boxtile {
   border-color: rgba(20,30,45,.10);
-  background: linear-gradient(180deg, rgba(255,255,255,.5), rgba(255,255,255,.2));
+  background: linear-gradient(180deg, rgba(var(--fg-rgb),.5), rgba(var(--fg-rgb),.2));
 }
 .lp-root[data-tone="light"] .lp-boxtile:hover {
-  background: rgba(255,255,255,.66);
+  background: rgba(var(--fg-rgb),.66);
   border-color: rgba(70,125,215,.35);
 }
 .lp-root[data-tone="light"] .lp-boxmeta { color: rgba(22,32,46,.52); }
@@ -1055,30 +1226,35 @@
   color: rgba(18,44,88,.88);
 }
 .lp-root[data-tone="light"] .lp-boxback {
-  border-color: rgba(20,30,45,.14);
-  background: rgba(255,255,255,.45);
+  border-color: rgba(20,30,45,.18);
+  background: var(--lp-chip);
   color: #16202e;
 }
-.lp-root[data-tone="light"] .lp-boxback:hover { background: rgba(255,255,255,.72); }
+.lp-root[data-tone="light"] .lp-boxback:hover { background: var(--lp-chip-hover); }
 .lp-root[data-tone="light"] .lp-boxpath { color: rgba(22,32,46,.52); }
 .lp-root[data-tone="light"] .lp-boxtab {
-  border-color: rgba(20,30,45,.12);
-  background: rgba(255,255,255,.42);
-  color: rgba(22,32,46,.66);
+  border-color: rgba(20,30,45,.20);
+  background: var(--lp-chip);
+  color: rgba(22,32,46,.78);
 }
 .lp-root[data-tone="light"] .lp-boxtab:hover {
-  background: rgba(255,255,255,.68);
-  color: #0d1725;
+  background: var(--lp-chip-hover);
+  border-color: rgba(20,30,45,.34);
+  color: #0b1420;
 }
 .lp-root[data-tone="light"] .lp-boxtab.on {
-  border-color: rgba(70,125,215,.42);
-  background: rgba(90,140,230,.20);
-  color: #0b1a33;
+  border-color: rgba(255,255,255,.5);
+  background: linear-gradient(180deg, #4E90FF 0%, #2765D8 100%);
+  color: #fff;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.5),
+    0 0 0 2px rgba(76,141,255,.24),
+    0 6px 14px rgba(20,60,140,.28);
 }
 .lp-root[data-tone="light"] .lp-boxtab-add { color: rgba(28,48,80,.62); }
 .lp-root[data-tone="light"] .lp-childbox {
   border-color: rgba(70,125,215,.26);
-  background: linear-gradient(180deg, rgba(90,140,230,.14), rgba(255,255,255,.35));
+  background: linear-gradient(180deg, rgba(90,140,230,.14), rgba(var(--fg-rgb),.35));
 }
 .lp-root[data-tone="light"] .lp-childbox:hover {
   border-color: rgba(70,125,215,.5);
@@ -1089,8 +1265,8 @@
 
 /* Tiles */
 .lp-root[data-tone="light"] .lp-tile:hover {
-  background: rgba(255,255,255,.44);
-  box-shadow: inset 0 0 0 1px rgba(255,255,255,.62);
+  background: rgba(var(--fg-rgb),.44);
+  box-shadow: inset 0 0 0 1px rgba(var(--fg-rgb),.62);
 }
 .lp-root[data-tone="light"] .lp-tile.over {
   background: rgba(70,130,230,.20);
@@ -1098,7 +1274,7 @@
 }
 .lp-root[data-tone="light"] .lp-label {
   color: rgba(15,22,33,.94);
-  text-shadow: 0 1px 2px rgba(255,255,255,.8);
+  text-shadow: 0 1px 2px rgba(var(--fg-rgb),.8);
 }
 .lp-root[data-tone="light"] .lp-tile:hover .lp-label { color: #000; }
 .lp-root[data-tone="light"] .lp-edge {
@@ -1107,25 +1283,25 @@
   border-color: rgba(20,30,45,.14);
   box-shadow: 0 10px 26px rgba(20,30,50,.22);
 }
-.lp-root[data-tone="light"] .lp-edge:hover { background: rgba(255,255,255,.9); }
+.lp-root[data-tone="light"] .lp-edge:hover { background: rgba(var(--fg-rgb),.9); }
 
-/* Empty state + pager */
+/* Empty state + pager. The light-tone pager now styles the pill (the buttons
+   inside it are transparent), otherwise each arrow painted its own white
+   circle inside the capsule. */
 .lp-root[data-tone="light"] .lp-empty .dots span { background: rgba(20,30,45,.38); }
 .lp-root[data-tone="light"] .lp-empty p { color: rgba(22,32,46,.6); }
-.lp-root[data-tone="light"] .lp-pager button {
+.lp-root[data-tone="light"] .lp-pager {
   border-color: rgba(20,30,45,.14);
-  background:
-    linear-gradient(180deg, rgba(255,255,255,.55), rgba(255,255,255,.22)),
-    rgba(255,255,255,.16);
-  color: #16202e;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.85);
+  background: rgba(252,253,255,.74);
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb),.9), 0 6px 18px rgba(20,30,45,.10);
 }
+.lp-root[data-tone="light"] .lp-pager button { background: transparent; color: rgba(22,32,46,.72); }
 .lp-root[data-tone="light"] .lp-pager button:hover:not(:disabled) {
-  background: rgba(255,255,255,.68);
-  border-color: rgba(20,30,45,.26);
+  background: rgba(20,30,45,.10);
+  color: #0d1725;
 }
 .lp-root[data-tone="light"] .lp-pager button:disabled { opacity: .32; }
-.lp-root[data-tone="light"] .lp-pages { color: rgba(22,32,46,.62); }
+.lp-root[data-tone="light"] .lp-pages { color: rgba(22,32,46,.66); }
 
 /* The picker's dimming film: a dark film over a light panel just looks dirty. */
 .lp-root[data-tone="light"] .lp-scrim { background: rgba(28,36,50,.30); }

@@ -1,23 +1,26 @@
 //! Notification area — the tray is where a hidden-by-design IM client signals
 //! a new message, and it is also the only place the "hidden icons" live.
 //!
-//! Both jobs run into the same wall: Windows 11 draws the notification area as
-//! a XAML island. The icons have no child windows and no `ToolbarWindow32` to
-//! message, so `System.Windows.Automation` (UIA) is the only reader — and
-//! PowerShell is the only UIA client on every box that this project does not
-//! have to compile. So one persistent helper does all the UIA work and talks
-//! to us over two one-line protocols:
+//! The two jobs need different readers, because Windows 11 draws the
+//! notification area as a XAML island: its icons have no child windows and no
+//! `ToolbarWindow32` to message (that Win32 route is what Windows 10 shells
+//! like Cairo and RetroBar use, and it simply does not exist here).
 //!
-//! * `hit <name>` — a taskbar tray icon's pixels changed, i.e. an app that has
-//!   no dock icon of its own wants attention. [`crate::dock_native`] decides
-//!   which key carries the dot.
-//! * `panel <json>` — the overflow list (name, PNG icon, executable) that
-//!   [`crate::platform::open_flyout`] renders as our own tray panel.
-//! * `acted <result> <name>` — the answer to a tile click: the helper pressed
-//!   that icon's own button in the shell.
+//! * Watching the *visible* icons still needs UI Automation: a pixel hash of
+//!   each button is the only way to see a badge change. `hit <name>` reports it
+//!   and [`crate::dock_native`] decides which dock key carries the dot.
+//! * Listing the *hidden* ones does not, and must not: the shell keeps one key
+//!   per icon under `HKCU\Control Panel\NotifyIconSettings`, with `IsPromoted`
+//!   as the real switch and `InitialTooltip` / `IconSnapshot` as the name and
+//!   picture. `panel <json>` is read straight from there — nothing is opened,
+//!   parked or pressed, so no shell flyout can ever appear by itself.
+//! * `acted <result> <name>` answers a tile click; the overflow is only pressed
+//!   when it is already on screen, otherwise the program is started instead.
 //!
-//! Commands go the other way through `%TEMP%\nexdesk-tray-cmd.txt`, because a
-//! piped stdin would block the helper's scan loop on `ReadLine`.
+//! PowerShell is the UIA client because it is on every box this project does
+//! not have to compile for. Commands go the other way through the command file
+//! named by `NEXDESK_TRAY_CMD`, because a piped stdin would block the helper's
+//! scan loop on `ReadLine`.
 //!
 //! Two things the helper must not do: report the overflow's own icons as
 //! notifications, and die silently. See `IN-THE-TRAY` and the respawn loop in
@@ -25,7 +28,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -39,6 +42,10 @@ static READ_BEGAN_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// it again - the shell's window is topmost and holds the foreground for that
 /// whole span, see the `trip open`/`trip end` records on the helper's stdout.
 static TRIP: AtomicBool = AtomicBool::new(false);
+/// Bounded background retries after a read that could not happen (typically the
+/// first one after a boot, while the shell is still settling). Without these the
+/// panel stays empty until the tray set happens to change, which can be minutes.
+static READ_RETRIES: AtomicUsize = AtomicUsize::new(0);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -278,153 +285,50 @@ function Tray-Root($refresh) {
   } catch { $script:trayRoot = $null; return $null }
 }
 
-# The island paints its buttons whether or not anyone can see them, and
-# PrintWindow asks the window for those pixels directly - so a parked island
-# still hands over every icon, including the ones from programs that never
-# registered a tooltip and have no snapshot in the shell's settings to fall back
-# on. One capture per read, cropped per row.
-function Island-Shot {
-  $h = Overflow-Hwnd
-  if ($h -eq [IntPtr]::Zero) { return $false }
-  $r = New-Object 'NexTWns.NexTW+RECT'
-  if (-not [NexTWns.NexTW]::GetWindowRect($h, [ref]$r)) { return $false }
-  $w = [int]($r.Right - $r.Left); $ht = [int]($r.Bottom - $r.Top)
-  if ($w -le 0 -or $ht -le 0 -or $w -gt 4000 -or $ht -gt 4000) { return $false }
-  $bmp = New-Object System.Drawing.Bitmap($w, $ht, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
-  try {
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $hdc = $g.GetHdc()
-    # PW_RENDERFULLCONTENT: without it a XAML island, which composes through the
-    # DWM rather than painting into the DC, comes back as a black rectangle.
-    $ok = [NexTWns.NexTW]::PrintWindow($h, $hdc, 2)
-    $g.ReleaseHdc($hdc)
-    $g.Dispose()
-    if (-not $ok) { $bmp.Dispose(); return $false }
-    if ($script:islBmp -ne $null) { $script:islBmp.Dispose() }
-    $script:islBmp = $bmp
-    $script:islL = [int]$r.Left
-    $script:islT = [int]$r.Top
-    return $true
-  } catch { $bmp.Dispose(); return $false }
-}
-
-function Crop-Island($x, $y, $w, $h) {
-  if ($script:islBmp -eq $null) { return $null }
-  $rw = [int]$w; $rh = [int]$h
-  $ox = [int]($x - $script:islL); $oy = [int]($y - $script:islT)
-  if ($rw -le 0 -or $rh -le 0) { return $null }
-  if ($ox -lt 0 -or $oy -lt 0) { return $null }
-  if (($ox + $rw) -gt $script:islBmp.Width -or ($oy + $rh) -gt $script:islBmp.Height) { return $null }
-  $out = New-Object System.Drawing.Bitmap($rw, $rh, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-  try {
-    $g = [System.Drawing.Graphics]::FromImage($out)
-    $g.DrawImage($script:islBmp, (New-Object System.Drawing.Rectangle(0, 0, $rw, $rh)), $ox, $oy, $rw, $rh, [System.Drawing.GraphicsUnit]::Pixel)
-    $g.Dispose()
-    return Bitmap-Out $out
-  } catch { return $null } finally { $out.Dispose() }
-}
-
-# Reading the hidden list costs one trip through the shell's own flyout: the
-# island has no icons in its UIA tree until the shell has opened it. The trip is
-# what the user sees as "our tray button opens the taskbar tray" - the shell's
-# panel is topmost, so it paints over ours.
-#
-# So the flyout is *opened* and then parked 32000px off every monitor for the
-# length of the trip. The shell still believes it is showing its panel, and its
-# buttons stay invokable through UIA at a parked position - only the pixels move
-# somewhere nobody can see them. The position the shell chose is remembered and
-# put back once the flyout is closed again, so a real chevron click by the user
-# still lands exactly where the shell wants it.
-$script:parkH = [IntPtr]::Zero
-$script:parkR = $null
-$script:ghostH = [IntPtr]::Zero
-$script:ghostEx = 0
+# State for the two island windows (the overflow itself and the taskbar root),
+# looked up on demand because both can be replaced under us by an explorer
+# restart. The old "open the flyout, park it off screen, ghost it invisible"
+# machinery is gone: the hidden list is read from the registry now, so nothing
+# here ever presses, moves or hides a shell window.
 $script:island = [IntPtr]::Zero
 $script:ovRoot = $null
 $script:ovH = [IntPtr]::Zero
 $script:trayRoot = $null
 $script:trayH = [IntPtr]::Zero
 
-function Park-Overflow {
-  $h = Overflow-Hwnd
-  if ($h -eq [IntPtr]::Zero) { return $false }
-  $script:parkH = $h
-  if ($script:parkR -eq $null) {
-    $r = New-Object 'NexTWns.NexTW+RECT'
-    if ([NexTWns.NexTW]::GetWindowRect($h, [ref]$r)) {
-      if ($r.Left -ne -32000) { $script:parkR = $r }
-    }
-  }
-  [void](Ghost-Overflow $h)
-  [void][NexTWns.NexTW]::Move($h, -32000, -32000)
-  return $true
-}
-
-# Moving the window out of the way is not enough on its own: the shell gives the
-# flyout its normal position back as part of showing it, and that lands roughly
-# 20 ms before our next move - one frame of the system panel on the user's
-# screen, which is the whole complaint about the tray key. Making the window
-# transparent covers that gap, because a reposition cannot make it paint.
-#
-# The style is remembered per handle and put back exactly, so a shell that was
-# already layered, or one that is restarted mid-trip, is not left with our bits.
-function Ghost-Overflow($h) {
-  if ($script:ghostH -ne $h) {
-    $script:ghostH = $h
-    $script:ghostEx = [NexTWns.NexTW]::ExStyle($h)
-  }
-  return [NexTWns.NexTW]::Ghost($h, $script:ghostEx)
-}
-
-function Unghost-Overflow {
-  if ($script:ghostH -eq [IntPtr]::Zero) { return }
-  if ([NexTWns.NexTW]::IsWindow($script:ghostH)) {
-    [NexTWns.NexTW]::Unghost($script:ghostH, $script:ghostEx)
-  }
-  $script:ghostH = [IntPtr]::Zero
-}
-
-# Put the flyout back exactly as the shell left it, whether or not it still
-# thinks it is open. The panel's "show them in the taskbar" link is the one place
-# the shell's own flyout is the answer the user asked for, so the hiding this
-# file otherwise does has to be off completely first - position and transparency.
-function Reveal-Overflow {
-  if ($script:parkH -ne [IntPtr]::Zero -and $script:parkR -ne $null) {
-    [void][NexTWns.NexTW]::Move($script:parkH, $script:parkR.Left, $script:parkR.Top)
-  }
-  $script:parkH = [IntPtr]::Zero
-  $script:parkR = $null
-  $script:parkDue = $false
-  Unghost-Overflow
-}
-
-$script:parkDue = $false
-
-function Unpark-Overflow {
-  if ($script:parkH -eq [IntPtr]::Zero) { $script:parkDue = $false; Unghost-Overflow; return }
-  # Only once the shell itself has closed it: restoring the position of a flyout
-  # the shell still considers open would put the panel back on screen. The rest
-  # of the loop keeps asking (see the tick below) - leaving the island parked
-  # forever means the next time the *user* opens it there is nothing to see.
-  if (Overflow-Visible) {
-    [void](Ghost-Overflow $script:parkH)
-    [void][NexTWns.NexTW]::Move($script:parkH, -32000, -32000)
-    $script:parkDue = $true
-    return
-  }
-  if ($script:parkR -ne $null) {
-    [void][NexTWns.NexTW]::Move($script:parkH, $script:parkR.Left, $script:parkR.Top)
-  }
-  Unghost-Overflow
-  $script:parkH = [IntPtr]::Zero
-  $script:parkR = $null
-  $script:parkDue = $false
-}
-
 # The chevron that opens the overflow. While the overflow is up the shell moves
 # every button into the island, so the in-tray search comes back empty and the
 # caller falls back to the leftmost one anywhere - that is the island's copy of
 # the same button, and invoking it is what closes the panel again.
+#
+# Every tray button shares AutomationId `SystemTrayIcon`, so "furthest left" was
+# standing in for "the chevron" - and that is only true on a machine that has
+# one. A laptop with every icon shown has no chevron at all, and the leftmost
+# button is then the *network* one: pressing it opens Windows' own quick
+# settings panel, which is what kept popping up on laptops on every tray read.
+# The chevron is therefore matched by name and nothing else may ever be pressed.
+$script:chevNames = @(
+  'show hidden icons',
+  '顯示隱藏的圖示',
+  'versteckte symbole anzeigen',
+  'afficher les icônes cachées',
+  'mostrar iconos ocultos',
+  'mostra icone nascoste',
+  '隠れているインジケーターを表示する',
+  '숨겨진 아이콘 표시',
+  'показать скрытые значки',
+  'exibir ícones ocultos'
+)
+
+function Is-Chevron($e) {
+  $n = "$($e.Current.Name)".Trim().ToLower()
+  if ($n -eq '') { return $false }
+  foreach ($c in $script:chevNames) { if ($n -eq $c) { return $true } }
+  # Locale variants we have not spelled out: the chevron's own name always says
+  # "hidden"; network says a network, volume says a level, the clock says a time.
+  return ($n.Contains('hidden') -or $n.Contains('隐藏') -or $n.Contains('隱藏'))
+}
+
 function Search-Chevron($src, $t, $inTrayOnly) {
   if ($src -eq $null) { return $null }
   $all = $null
@@ -434,6 +338,7 @@ function Search-Chevron($src, $t, $inTrayOnly) {
   $best = $null; $left = [double]::MaxValue
   for ($i = 0; $i -lt $all.Count; $i++) {
     if ($all[$i].Current.AutomationId -ne 'SystemTrayIcon') { continue }
+    if (-not (Is-Chevron $all[$i])) { continue }
     $r = $all[$i].Current.BoundingRectangle
     if ($inTrayOnly -and -not (In-Tray $r $t)) { continue }
     if ($r.Left -lt $left) { $left = $r.Left; $best = $all[$i] }
@@ -471,147 +376,6 @@ function Invoke-Chevron($btn) {
   try { $btn.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {}
 }
 
-# ToolTip -> the program behind it and the picture the shell saved for it, from
-# the shell's own per-icon settings. Stale entries linger here for every app
-# that ever ran, so this is only ever a lookup table for names the live tree
-# just handed us - never a list in its own right.
-#
-# `IconSnapshot` is the icon as the app registered it (a PNG, 16-256px) and it
-# is what the taskbar paints, so it is a better tile picture than a photograph
-# of the flyout ever was - and unlike the photograph it needs the flyout open
-# for no part of the read.
-function Exe-Map {
-  $m = @{}
-  # One tooltip can belong to several entries - every build of an app that ever
-  # ran from a different path registers its own, and the shell keeps them all.
-  # The tile's picture comes from whichever path we name here, so a first-wins
-  # walk over the keys let NexDesk's own row render an old dev build's icon
-  # while the taskbar showed the current one. A live process settles it.
-  $live = @{}
-  try {
-    foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
-      try { if ($p.Path) { $live[$p.Path.ToLower()] = $true } } catch {}
-    }
-  } catch {}
-  try {
-    foreach ($k in Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction Stop) {
-      $v = Get-ItemProperty "HKCU:\Control Panel\NotifyIconSettings\$($k.PSChildName)" -ErrorAction SilentlyContinue
-      if (-not $v.ExecutablePath) { continue }
-      # An app re-states its tooltip on every status change ("Steam -
-      # synchronizing"), but the shell remembers the one it first saw, and half
-      # the entries on a real machine never recorded one at all. So the keys are
-      # the tooltip's first line, the whole tooltip, and the program's own file
-      # name - the last is the only one an app that never set a tooltip has.
-      $path = $v.ExecutablePath
-      $lines = @()
-      if ($v.InitialTooltip) {
-        $lines = @("$($v.InitialTooltip)".Trim() -split '[\r\n]+' | Where-Object { "$_".Trim() -ne '' } | ForEach-Object { $_.Trim() })
-      }
-      $png = ''
-      if ($v.IconSnapshot -ne $null) {
-        $snap = [byte[]]$v.IconSnapshot
-        # Only real PNGs: everything the shell has ever stored here is one, but a
-        # future build could change the format and a blob that is not an image
-        # would give the page a broken tile.
-        if ($snap.Length -gt 8 -and $snap[0] -eq 0x89 -and $snap[1] -eq 0x50 -and $snap[2] -eq 0x4E -and $snap[3] -eq 0x47) {
-          $png = [Convert]::ToBase64String($snap)
-        }
-      }
-      $on = $live.ContainsKey($path.ToLower())
-      $keys = @()
-      if ($lines.Count -gt 0) {
-        $keys = @(,$lines[0].ToLower())
-        if ($lines.Count -gt 1) { $keys += (@($lines -join [char]10).ToLower()) }
-      }
-      # The file name the shell recorded for the icon's owner. The known-folder
-      # GUID prefixes (Program Files, Windows) are part of the path, not the
-      # name, so take what is left of the last backslash.
-      $leaf = "$path".ToLower()
-      $leaf = $leaf.Substring($leaf.LastIndexOf('\') + 1)
-      if ($leaf.EndsWith('.exe')) { $leaf = $leaf.Substring(0, $leaf.Length - 4) }
-      if ($leaf -ne '') { $keys += $leaf }
-      if ($keys.Count -eq 0) { continue }
-      foreach ($key in $keys) {
-        if (-not $m.ContainsKey($key)) { $m[$key] = @{ exe = $path; png = $png; on = $on }; continue }
-        $old = $m[$key]
-        $better = ($on -and -not $old.on) -or ($old.png -eq '' -and $png -ne '')
-        if ($better) { $m[$key] = @{ exe = $path; png = $png; on = $on } }
-      }
-    }
-  } catch {}
-  return $m
-}
-
-# What a program puts between its name and its latest thought in a tooltip. The
-# full-width colon and the two dashes are written as codes because this script
-# has to stay pure ASCII for the pipe it writes into.
-$seps = @(':', [char]0xFF1A, '|', '-', [char]0x2013, [char]0x2014)
-
-function Read-Island($exe) {
-  $items = @()
-  if (-not (Overflow-Visible)) { return ,$items }
-  $src = Overflow-Root $false
-  if ($src -eq $null) { return ,$items }
-  $shot = Island-Shot
-  $all = Search-Icons $src
-  # Nothing in the tree of a flyout that is demonstrably on screen is the stale
-  # root, not an empty tray - retry against a handle looked up again.
-  if ($null -eq $all -or $all.Count -eq 0) { $all = Search-Icons (Overflow-Root $true) }
-  if ($null -eq $all) { return ,$items }
-  for ($i = 0; $i -lt $all.Count; $i++) {
-    $e = $all[$i]
-    $r = $e.Current.BoundingRectangle
-    if ($r.Width -le 0 -or $r.Height -le 0) { continue }
-    $raw = $e.Current.Name
-    if ([string]::IsNullOrWhiteSpace($raw)) { continue }
-    $raw = $raw.Trim()
-    # A tooltip carries its whole status text on separate lines; the panel has
-    # one label per icon, so show the first line and match the executable
-    # against both the full tooltip and that label.
-    $name = ($raw.Split([char]10)[0]).Trim()
-    $pic = $e.FindFirst($SCOPE, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, [System.Windows.Automation.ControlType]::Image)))
-    $b = $null
-    # The island's own pixels come first and are the only source that survives
-    # the park - while the flyout is parked for the length of the trip its
-    # buttons sit 32000px off every monitor, so a photograph of those
-    # coordinates would return whatever is really on screen, which is how our
-    # own panel once became a tray icon's picture. A screen grab is only ever a
-    # stand-in for the rare pass where the capture itself fails.
-    if ($shot) {
-      if ($pic -ne $null) { $ir = $pic.Current.BoundingRectangle; $b = Crop-Island $ir.Left $ir.Top $ir.Width $ir.Height }
-      if ($null -eq $b) { $b = Crop-Island ($r.Left + 3) ($r.Top + 3) ($r.Width - 6) ($r.Height - 6) }
-    }
-    if ($null -eq $b -and $r.Left -gt -30000) {
-      if ($pic -ne $null) { $b = Grab $pic.Current.BoundingRectangle.Left $pic.Current.BoundingRectangle.Top $pic.Current.BoundingRectangle.Width $pic.Current.BoundingRectangle.Height }
-      if ($null -eq $b) { $b = Grab ($r.Left + 3) ($r.Top + 3) ($r.Width - 6) ($r.Height - 6) }
-      if ($null -eq $b) { continue }
-    }
-    $path = ''
-    $snap = ''
-    $png = ''
-    if ($null -ne $b) { $png = $b.png }
-    # The island's elements all report Explorer as their process, so the shell's
-    # own per-icon settings are the only way to name the program behind one.
-    $k = (@($raw -split '[\r\n]+' | Where-Object { "$_".Trim() -ne '' } | ForEach-Object { $_.Trim() }) -join [char]10).ToLower()
-    $k2 = $name.ToLower()
-    # An app re-states its tooltip as it works ("Steam - synchronizing",
-    # "WeGame: something"), so the label the island shows is often the shell's
-    # first sentence plus the app's latest afterthought. The part before the
-    # first separator is what the program is called.
-    $cut = $name
-    foreach ($sp in $seps) {
-      $spAt = $cut.IndexOf($sp)
-      if ($spAt -gt 0) { $cut = $cut.Substring(0, $spAt) }
-    }
-    $cut = $cut.Trim().ToLower()
-    $hit = $null
-    if ($exe.ContainsKey($k2)) { $hit = $exe[$k2] } elseif ($exe.ContainsKey($k)) { $hit = $exe[$k] } elseif ($cut -ne '' -and $exe.ContainsKey($cut)) { $hit = $exe[$cut] }
-    if ($hit -ne $null) { $path = $hit.exe; $snap = $hit.png }
-    if ($png -eq '') { $png = $snap }
-    $items += [ordered]@{ name = $name; png = $png; exe = $path }
-  }
-  return ,$items
-}
 
 function Click-Icon($src, $want) {
   $all = Search-Icons $src
@@ -640,122 +404,93 @@ function Invoke-ByName($want) {
   return (Click-Icon (Overflow-Root $true) $want)
 }
 
+# The hidden list, read straight out of the registry — no shell flyout, no
+# button press, nothing to see on screen.
+#
+# Windows 11 keeps one key per registered tray icon under
+# `HKCU\Control Panel\NotifyIconSettings`, and `IsPromoted` is the real switch
+# behind the "Other system tray icons" page: 1 = shown in the tray corner,
+# anything else = living in the overflow. The same key carries the tooltip the
+# app registered (`InitialTooltip`) and the exact PNG the taskbar paints
+# (`IconSnapshot`), which is a better tile picture than a screenshot ever was.
+#
+# This is the answer to the whole class of "read the overflow" bugs: the old
+# route had to press the tray's chevron to make the island render its buttons,
+# and on a tray without a chevron that press landed on the network/volume
+# cluster — Windows' quick settings panel, popping up on every read. Reading the
+# registry cannot press anything at all.
+function Live-Exes {
+  $live = @{}
+  try {
+    foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
+      try { if ($p.Path) { $live[$p.Path.ToLower()] = $true } } catch {}
+    }
+  } catch {}
+  return $live
+}
+
+function Read-Hidden-From-Registry {
+  $map = @{}
+  $live = Live-Exes
+  try {
+    foreach ($k in Get-ChildItem 'HKCU:\Control Panel\NotifyIconSettings' -ErrorAction Stop) {
+      $v = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+      if ($null -eq $v -or -not $v.ExecutablePath) { continue }
+      # Promoted = it is in the tray already; the panel lists what is not.
+      if ("$($v.IsPromoted)" -eq '1') { continue }
+      $path = "$($v.ExecutablePath)"
+      # The shell keeps every program that ever registered an icon, including the
+      # ones that are gone. A key whose program is not running is not an icon on
+      # the tray, it is a leftover.
+      if (-not $live.ContainsKey($path.ToLower())) { continue }
+      $name = ''
+      if ($v.InitialTooltip) {
+        $lines = @("$($v.InitialTooltip)" -split '[\r\n]+' | Where-Object { "$_".Trim() -ne '' } | ForEach-Object { $_.Trim() })
+        if ($lines.Count -gt 0) { $name = $lines[0] }
+      }
+      if ($name -eq '') { $name = [System.IO.Path]::GetFileNameWithoutExtension($path) }
+      $png = ''
+      if ($null -ne $v.IconSnapshot) {
+        $snap = [byte[]]$v.IconSnapshot
+        # Only real PNGs - a blob that is not an image would give the page a
+        # broken tile, and the shell has only ever stored PNGs here.
+        if ($snap.Length -gt 8 -and $snap[0] -eq 0x89 -and $snap[1] -eq 0x50 -and $snap[2] -eq 0x4E -and $snap[3] -eq 0x47) {
+          $png = [Convert]::ToBase64String($snap)
+        }
+      }
+      # One row per program: every build or path it ever ran from leaves its own
+      # key, and rows for the same exe would be a wall of duplicates.
+      $key = $path.ToLower()
+      if ($map.ContainsKey($key)) {
+        $old = $map[$key]
+        if ($old['png'] -eq '' -and $png -ne '') { $old['png'] = $png }
+        $map[$key] = $old
+        continue
+      }
+      $map[$key] = @{ name = $name; png = $png; exe = $path }
+    }
+  } catch {}
+  $items = @()
+  foreach ($key in ($map.Keys | Sort-Object)) {
+    $m = $map[$key]
+    $items += [ordered]@{ name = $m['name']; png = $m['png']; exe = $m['exe'] }
+  }
+  return ,$items
+}
+
 function Refresh-Panel {
-  $why = @()
-  $tripped = $false
-  $exe = Exe-Map
-  # The island has nothing to read unless the shell's own flyout is up, so every
-  # read of the hidden list costs one trip through it - the trip steals the
-  # foreground and paints the shell's panel over ours. Everything below is about
-  # taking that trip without the user seeing it.
-  $items = Read-Island $exe
-  $why += ('up=' + $items.Count)
-  $ok = $true
-  if ($items.Count -eq 0) {
-    $t = Tray-Rect
-    $btn = Find-Chevron $t $true
-    if ($btn -eq $null) { $btn = Find-Chevron $t $false }
-    if ($btn -eq $null) {
-      # Nothing to open the flyout with: the list we would report is not the
-      # list, it is the absence of a reader. Say so and let the caller keep the
-      # last real answer instead of painting an empty panel.
-      $why += 'no-chevron'
-      $ok = $false
-    } else {
-      $tripped = $true
-      # Get the island out of the way before the shell even starts to show it.
-      [void](Park-Overflow)
-      # The whole trip is the window in which the shell's flyout has the
-      # foreground, and it now ends *after* the panel is reported (the close is
-      # slower than the read). Rust keeps the panel alive for exactly this span.
-      Say 'trip open'
-      Invoke-Chevron $btn
-      # The shell positions and shows the island itself as it opens, which undoes
-      # that move - so chase it for the first moments at a frame rate, then settle
-      # into the slower read loop. Measured: without the chase one frame of the
-      # shell's panel lands on screen; with it none does.
-      for ($quick = 0; $quick -lt 30; $quick++) {
-        if (Overflow-Visible) { [void](Park-Overflow) }
-        Start-Sleep -Milliseconds 5
-      }
-      for ($try = 0; $try -lt 25 -and $items.Count -eq 0; $try++) {
-        Start-Sleep -Milliseconds 60
-        [void](Park-Overflow)
-        $items = Read-Island $exe
-      }
-      $why += ('opened=' + $items.Count)
-      # A trip that opened the flyout and still found nothing is not an empty
-      # overflow - it is a read that could not happen. Reported as the real
-      # answer it would replace the last good list with "[]", and the next tray
-      # click would show a blank panel until the tray set changed again.
-      if ($items.Count -eq 0) { $ok = $false }
-    }
-  }
-  Say ('note ' + ($why -join ' '))
-  Say ('panel ' + [int]$ok + ' ' + (ConvertTo-Json -Compress -InputObject @($items)))
-  # Tidying the trip away is up to a few seconds of waiting on the shell's close
-  # animation; the panel above is already the answer and does not wait for it.
-  if ($tripped) {
-    $tidy = @()
-    # Whatever happens to the close, the trip has to end in Rust's eyes: a read
-    # it believes is still in flight keeps the panel from ever auto-hiding.
-    try {
-      if (-not (Close-Overflow $t)) { $tidy += 'stuck-open' }
-    } finally {
-      Unpark-Overflow
-      Say 'trip end'
-    }
-    if ($tidy.Count) { Say ('note ' + ($tidy -join ' ')) }
-  }
+  # A registry read is always the whole truth, empty list included - it is not a
+  # read that failed, so it is reported as authoritative and replaces the last
+  # answer even when there is nothing hidden at all.
+  $items = Read-Hidden-From-Registry
+  Say ('note reg=' + $items.Count)
+  Say ('panel 1 ' + (ConvertTo-Json -Compress -InputObject @($items)))
 }
 
-# The shell's flyout is topmost and sits over everything, our panel included,
-# so the read has to leave it exactly as it found it. Pressing the chevron's own
-# button is the clean close; Escape covers the pass where the button moved out
-# from under the search while the flyout was up.
-# The shell does not drop the flyout the instant its button is pressed - it
-# animates the window away, and a fixed nap shorter than that animation reads as
-# "still open", so the next press re-opened what was already on its way out and
-# the trip ended stuck. Wait for the window itself instead of for a timer.
-function Wait-Closed($ms) {
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  while ($sw.ElapsedMilliseconds -lt $ms) {
-    if (-not (Overflow-Visible)) { return $true }
-    Start-Sleep -Milliseconds 30
-  }
-  return (-not (Overflow-Visible))
-}
-
-function Close-Overflow($t) {
-  for ($i = 0; $i -lt 3; $i++) {
-    if (Wait-Closed 1200) { return $true }
-    # The close is part of the same trip: keep the island off screen while the
-    # shell animates it away, or the panel flashes on the way out.
-    [void](Park-Overflow)
-    Invoke-Chevron (Find-Chevron $t $false)
-    [void](Wait-Closed 1200)
-  }
-  if (Overflow-Visible) {
-    [void](Park-Overflow)
-    try { [NexTWns.NexTW]::Escape() } catch {}
-    [void](Wait-Closed 1200)
-  }
-  return (-not (Overflow-Visible))
-}
 
 $script:shell = [NexTWns.NexTW]::FindWindowW('Shell_TrayWnd', $null)
 if ($script:shell -eq [IntPtr]::Zero) { Say 'dead no-shell'; exit }
 [void](Tray-Root $false)
-# A helper killed mid-trip leaves the island transparent and the next instance
-# has no way of knowing it did, so the first thing any helper does is give the
-# flyout its normal appearance back. Nothing here depends on the shell being
-# asked politely: the style is read and written back as it already is.
-$h0 = Overflow-Hwnd
-if ($h0 -ne [IntPtr]::Zero) {
-  $script:ghostH = $h0
-  $script:ghostEx = [NexTWns.NexTW]::ExStyle($h0)
-  Unghost-Overflow
-}
 
 $prev = @{}
 $prevPx = @{}
@@ -803,53 +538,41 @@ while ($true) {
         $prev = @{}; $prevPx = @{}; $prevKeys = ''; $primed = $false
       } elseif ($verb -eq 'system') {
         # Leave the shell's own flyout open: it is where per-icon context menus
-        # live, and our panel cannot draw them. Undo every trace of the hiding
-        # first, or the user asks to see them and gets an empty patch of desktop.
-        Reveal-Overflow
+        # live, and our panel cannot draw them. This one is only ever asked for
+        # by a user click, never by a background read.
         $t = Tray-Rect
         $btn = Find-Chevron $t $true
         if ($btn -eq $null) { $btn = Find-Chevron $t $false }
-        Invoke-Chevron $btn
+        if ($btn -ne $null) {
+          Invoke-Chevron $btn
+        } else {
+          # No overflow chevron on this tray: the per-icon switches live on the
+          # taskbar settings page, which is the closest thing to it.
+          try { Start-Process 'ms-settings:taskbar' | Out-Null } catch {}
+        }
       } elseif ($verb -eq 'ping') {
         Say 'hit nexdesk-ping'
       } elseif ($verb.StartsWith('activate|')) {
-        $want = $verb.Substring(9)
-        $r = Invoke-ByName $want
-        if ($r -ne 'ok') {
-          # A hidden flyout leaves the island with no clickable buttons, so borrow
-          # the shell's own open/close for one invoke - the same trip the panel
-          # read makes, hidden exactly the same way.
-          $t = Tray-Rect
-          $btn = Find-Chevron $t $true
-          if ($btn -eq $null) { $btn = Find-Chevron $t $false }
-          if ($btn -ne $null) {
-            Say 'trip open'
-            [void](Park-Overflow)
-            Invoke-Chevron $btn
-            try {
-              for ($quick = 0; $quick -lt 30; $quick++) {
-                if (Overflow-Visible) { [void](Park-Overflow) }
-                Start-Sleep -Milliseconds 5
-              }
-              for ($try = 0; $try -lt 10 -and ($r -ne 'ok'); $try++) {
-                Start-Sleep -Milliseconds 60
-                [void](Park-Overflow)
-                $r = Invoke-ByName $want
-              }
-              [void](Close-Overflow $t)
-            } finally {
-              Unpark-Overflow
-              Say 'trip end'
-            }
-          }
+        # `activate|<exe>|<name>`. The tray itself is only pressed when the
+        # overflow is already up; otherwise the program is started (a running
+        # single-instance app answers that by raising its own window), which is
+        # what the icon's click does for everything that has a window at all.
+        # Nothing here opens, parks or presses the tray on its own.
+        $rest = $verb.Substring(9)
+        $bar = $rest.IndexOf('|')
+        $exePath = if ($bar -ge 0) { $rest.Substring(0, $bar) } else { '' }
+        $want = if ($bar -ge 0) { $rest.Substring($bar + 1) } else { $rest }
+        $r = 'no-island'
+        if (Overflow-Visible) { $r = Invoke-ByName $want }
+        if ($r -ne 'ok' -and $exePath -ne '' -and (Test-Path -LiteralPath $exePath)) {
+          try {
+            Start-Process -FilePath $exePath | Out-Null
+            $r = 'launched'
+          } catch { $r = 'launch-failed' }
         }
         Say ('acted ' + $r + ' ' + $want)
       }
     }
-    # A flyout that outlived the close wait is still parked 32000px out; the
-    # user's own chevron click would then open an empty patch of desktop. Ask
-    # again every tick, and only the shell's answer can say when it is safe.
-    if ($script:parkDue) { Unpark-Overflow }
     if ($tick % 7 -eq 0) {
       $t = Tray-Rect
       # Bare taskbar acrylic, one strip above the icon row: it has no button of
@@ -970,12 +693,22 @@ pub fn start() {
             crate::blog("tray watch: script write failed");
             return;
         }
+        // A helper that dies immediately is a bug, not a blip: relaunching it on
+        // a flat 5 s timer would reopen a console every 5 s for as long as the
+        // bug lasts. Back off while it keeps dying young, reset once one survives.
+        let mut backoff = Duration::from_secs(5);
         loop {
+            let began = std::time::Instant::now();
             match run(&path) {
                 Ok(why) => crate::blog(&format!("tray watch: helper exited ({why})")),
                 Err(e) => crate::blog(&format!("tray watch: helper failed: {e}")),
             }
-            std::thread::sleep(Duration::from_secs(5));
+            if began.elapsed() < Duration::from_secs(30) {
+                backoff = (backoff * 2).min(Duration::from_secs(120));
+            } else {
+                backoff = Duration::from_secs(5);
+            }
+            std::thread::sleep(backoff);
         }
     });
 }
@@ -993,11 +726,14 @@ pub fn start() {
 fn shell_exe() -> &'static str {
     static EXE: OnceLock<&'static str> = OnceLock::new();
     *EXE.get_or_init(|| {
-        let ok = Command::new("pwsh.exe")
+        let mut probe = Command::new("pwsh.exe");
+        probe
             .args(["-NoProfile", "-Command", "exit 0"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        crate::hide_console(&mut probe);
+        let ok = probe
             .spawn()
             .map(|mut c| c.wait().is_ok())
             .unwrap_or(false);
@@ -1014,7 +750,8 @@ fn shell_exe() -> &'static str {
 /// describes why it stopped.
 fn run(script: &std::path::Path) -> std::io::Result<String> {
     let cmd = cmd_file();
-    let mut child = Command::new(shell_exe())
+    let mut helper = Command::new(shell_exe());
+    helper
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1032,8 +769,13 @@ fn run(script: &std::path::Path) -> std::io::Result<String> {
         .env("NEXDESK_TRAY_CMD", &cmd)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
+        .stdout(Stdio::piped());
+    // `-WindowStyle Hidden` only applies once the console host exists; on a
+    // Windows 11 machine whose default terminal is Windows Terminal, the window
+    // is already on screen by then. This helper is restarted whenever it stops,
+    // so that flash used to repeat every few minutes.
+    crate::hide_console(&mut helper);
+    let mut child = helper.spawn()?;
     let out = child.stdout.take();
     let mut reason = "eof".to_string();
     if let Some(out) = out {
@@ -1132,15 +874,26 @@ fn store_panel(authoritative: bool, json: &str) {
     };
     let items = fixed.matches("\"name\":").count();
     if !authoritative && items == 0 {
-        // A read that could not happen is not an empty overflow. Keep whatever
-        // the last real read found, and do not stamp the cache as fresh - the
-        // next click asks again instead of showing a stale list for two minutes.
+        // A read that could not happen is not an empty overflow. Never store an
+        // empty list over a good one, and never store it as the first answer
+        // either: an empty first answer paints "no hidden icons" until the tray
+        // set changes, which is exactly the blank panel users saw after a boot.
         let had = panel().lock().map(|p| p.is_some()).unwrap_or(false);
-        if had {
-            crate::blog("tray watch: read failed, keeping the last list");
-            return;
+        crate::blog(if had {
+            "tray watch: read failed, keeping the last list"
+        } else {
+            "tray watch: read failed, no list yet - retrying"
+        });
+        if READ_RETRIES.load(Ordering::SeqCst) < 6 {
+            READ_RETRIES.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(4));
+                refresh();
+            });
         }
+        return;
     }
+    READ_RETRIES.store(0, Ordering::SeqCst);
     if let Ok(mut p) = panel().lock() {
         *p = Some(fixed);
     }
@@ -1221,7 +974,9 @@ pub fn json() -> String {
 /// fallback for a panel row that arrived without a name.
 pub fn activate(exe: &str, name: &str) -> bool {
     if !name.is_empty() {
-        send_cmd(&format!("activate|{name}"));
+        // The helper gets both: the shell's own button for that tooltip when the
+        // overflow happens to be up, and the executable to start when it is not.
+        send_cmd(&format!("activate|{exe}|{name}"));
         return true;
     }
     if exe.is_empty() || !std::path::Path::new(exe).exists() {
@@ -1251,7 +1006,7 @@ pub fn activate(exe: &str, name: &str) -> bool {
 /// Reuses the dock's own enumeration so the panel and the strip agree about
 /// what counts as "the app is already running".
 fn window_of_exe(exe_lower: &str) -> Option<isize> {
-    crate::dock::running_apps()
+    crate::dock::running_apps_loose()
         .into_iter()
         .find(|r| {
             r.exe

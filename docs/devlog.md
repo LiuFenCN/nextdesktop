@@ -1,5 +1,599 @@
 # NexDesk 开发日志
 
+# 2026-11-20 · 七件事：圆角、沉浸模式、连续预览、五类特效、设置窗、任务栏
+
+1. **圆角直角残留** — 盒子在自己的透明窗口里，`plateShadow()` 带外阴影
+   `0 10px 32px rgba(0,0,0,.35)`，外阴影画不出窗口边界、被窗口矩形裁掉，就在圆角旁边留下
+   淡方块。新增 `plateShadowInner()`（rim + 顶高光 + 底暗线 + 内上/下柔影，全部 inset），
+   plate / light 两种表面都换成它。另一层：折叠时 Rust 立刻把窗口压到 `CAPSULE_H=36`，而
+   CSS 高度还在 240ms 过渡中，动画被窗口裁掉也会留方角。`box_windows` 加 `defer_shrink()`：
+   折叠首次 sync 只登记，260ms 后再 set_size，撤出的像素随动画一起走完。
+   圆角也从硬编码改回 token：`calc(10px * var(--radius-scale, 1))`，胶囊态是
+   `calc(CAPSULE_H/2 * var(--radius-scale,1))`，不再因为窗口变矮而显得"圆角变大"。
+   另外 `border-radius + overflow:hidden` 在 WebView2 里挡不住**自带合成层**的子元素
+   （blur / backdrop-filter / transform），那些子元素会从圆角处溢出成淡方块；加
+   `clip-path: inset(0 round <同上半径>)`，裁的是合成树本身。`glass.css` 里
+   `.nx-glass--box` 的外阴影 `0 6px 24px` 也是同一类（画到窗外被裁成直边），改成 inset。
+
+2. **沉浸模式无效、不自动保存** — `onOverlayMode` 只 `setState`，既不 invoke 也不落盘；
+   真源是 Rust 的 `fx.overlay_mode`（`rain_params_from_fx` 逐帧读 `cfg.immersive`）。
+   新增 `changeOverlayMode()`：setState + `fx_get_config` 读回整份 + `fx_set_config({...cur,
+   overlayMode})`，持久化与热生效一次搞定。启动时 `fx_get_config` 的 then 里补回
+   `setOverlayMode` / `setFxPreset` —— 之前重启就退回默认值，才有"没自动保存"的错觉。
+   更根本的一刀：雨层是 `HWND_TOP` 的**普通层**，而沉浸模式唯一新增的东西恰好都是画在
+   "别人窗口的边沿"（顶边溅射、底边滴水）—— 层在窗口后面，那些水滴画在了没人看的像素上，
+   所以沉浸和壁纸层看起来一模一样。现在沉浸态每 450ms 把雨层重新提到普通层最顶
+   （仍不用 TOPMOST，任务栏照旧在上面），并且当前台窗口属于自己时不动，避免配置面板
+   被雨盖住。
+
+3. **预览要重开按钮才生效** — 新增 `changeFxPreset()`：`previewing` 为真时切换即
+   `fx_set_config({...cur, preset, intensity: max(demoIntensityFor(p), .45), paused:false,
+   followWeather:false})`，连续预览不用再关一次按钮。
+
+4. **五类定制特效** — `Mood` 加 Thunder/Rainbow/Leaves/Fireflies/Aurora/Frost，
+   `clouded()` 覆盖 Cloudy/Rain/Drizzle/Thunder/Snow/Hail；粒子配额 Thunder 1000、
+   Rainbow 160（轻雨）、Leaves 150、Fireflies 96、Aurora/Frost 0。
+
+5. **天气联动** — 新增 `draw_cloud_deck()`：`mood.clouded()` 时画云，密度跟 intensity、
+   漂移跟 `wind_kmh × dir_sign(wind_deg)`。雷雨走冷灰版、其它走暖白版。
+   这版云返工了三次：① 单个宽椭圆 = 一条横向雾痕；② 暗云（58,66,84）在深色壁纸上直接
+   消失，"雷雨还是看不到乌云"；③ 加 `puff()`（`(1-d)` 线性边沿，内部接近全不透明，
+   和 `soft_blob` 的 `(1-d)^2` 相反）之后轮廓才有了，但一圈同样大小的圆看着像飞碟 / 泡泡膜。
+   最终结构是三排圆团：底排 7 个宽而扁、中排 6 个、顶排 4 个，每团半径带 sin 抖动、加一条
+   软底影和一条偏左的冷高光；`puff` 边沿坡 2.4 正好让相邻团融成一块。
+   雷雨重写：每帧 `rand() < dt*0.55` 触发（约 2 秒一次，原来 dt*0.12 约 8 秒还常抓不到），
+   `flash` 1→0 按 1.6/s 衰减；天光用 3 个宽 `soft_blob`（去掉原来的 step-3 点阵和 0.55h 横线），
+   `flash>0.30` 才画 3px 通道（白芯 + 两侧冷光肩 + `(1-t)^0.4` 收细）+ 宽 halo + 两处分叉。
+   彩虹从 3px 描线改成角度×径向填充的软带（7 色、带宽 ±9px、`(1-|d|/half)^1.6`、两端 12% 淡出）。
+   极光从"细烟线"重写成 4 条光帘：每 4px 一层 `soft_blob`（绿 `(56,224,148)` → 紫
+   `(174,106,232)`）+ 每帘 7 条竖向亮丝。
+   落叶：`put()` 是 **(b,g,r)**，旧代码把秋色 RGB 直传 → 出帧是冷蓝小点，已改成 `(cb,cg,cr)`；
+   形状也从"两个 2px 圆点"改成按航向旋转的椭圆叶片 + 深色中脉 + 短茎。
+   霜冻：遮罩一次生成（`42*exp(-d/40) + 26*exp(-corner*6)` + 逐像素 grain，上限 72 的边缘霜晕
+   ＋每边 78 颗种子的蕨状冰晶），每帧按 intensity 叠 `(246,250,255)`。
+   两处硬坑：四条边的向内角度全部写反（top 应为 `+π/2`），以及用 `sin(坐标)` 做曲率会让每根
+   茎卷成圆圈，改成每颗蕨一个常量 `curve`、分支继承 `-curve*0.6`、茎宽单像素。
+
+6. **设置窗口在窗口切换里不可见** — `ensure_settings` 里的 `hide_from_taskbar()` 走的是
+   `mark_tool_window`，设 `WS_EX_TOOLWINDOW`，Windows 会把工具窗口从 Alt+Tab / Task View
+   里删掉：窗口开着，但再也切不回来。删掉该调用，只保留 `skip_taskbar(true)`（tao 用
+   ITaskbarList 删任务栏按钮，不影响 Alt+Tab）。
+
+7. **任务栏全透明** — Win11 24H2 实测（PowerShell + C# P/Invoke）：`Shell_TrayWnd` 条 32px 高，
+   子窗口 `Windows.UI.Composition.DesktopWindowContentBridge` 是画"亚克力底 + 图标"的那一层。
+   `SetWindowCompositionAttribute` 四种 state 全部返回 1 但条底像素纹丝不动；
+   `SetLayeredWindowAttributes(LWA_COLORKEY)` 打在容器或桥上都改不了条底；
+   只有 `SetWindowRgn(空区域)` 能让壁纸透过来 —— 代价是图标一起消失。
+   **结论：不向 explorer 注入 DLL，就做不到"去掉底色、保留图标"**（TranslucentTB 在 Win11
+   正是靠注入 ExplorerTAP）。所以全透明 = 整条裁掉、图标由 Dock 提供。
+   代码：`taskbar_strips()`（主 + 所有 `Shell_SecondaryTrayWnd`）、`taskbar_clip(hide)`；
+   `off` 还原、`key`/`hidden` 每 200ms 重做裁切、`keyblur` 保留条并尝试 WCA blur；
+   UI 文案如实写成"整条已透明 · 壁纸直通 · 图标请用 Dock"。
+   
+   **补第二刀（黑带的真正原因）**：裁掉之后条区不是壁纸而是纯黑 —— DWM 只画任务栏自己的
+   合成层，底下没有壁纸。实测：裁掉后放一个**普通层**（非 topmost）窗口在条区，像素能抓
+   到（品红 255,0,255），所以这条黑带可以自己填。新增 `platform/taskbar_patch.rs`：
+   读 `HKCU\Control Panel\Desktop` 的 `WallPaper` / `WallpaperStyle` / `TileWallpaper`，
+   按 Explorer 的 Fill/Fit/Stretch/Center/Tile 规则算出条区该出现的那 32 行壁纸，
+   写进一个透明分层窗口盖在条上（`TaskbarPatch` 窗口，可穿透点击）。
+   两个细节：① 有**别人的窗口**压到条区时立刻隐藏补丁，让窗口自己的像素露出来（否则
+   最大化窗口底部会被壁纸盖住 32px）；② 壁纸/分辨率/条区没变就不重画，只做一次窗口枚举。
+   任务栏线程改成"模式变化才还原"，`key`/`hidden` 每 200ms 顺带 sync 补丁。
+
+   **一个必须先说清的发现**：用户当前壁纸 `hue-teo-2.jpg` 是 1920×1144 的**带黑边**图
+   （内容只到 y=1020，下面 124 行纯黑）。屏幕 2560×1440 按 Fill 放大 1.333、居中后，
+   屏幕最后 ~123px 全是这张图自己的黑边 —— 也就是说任务栏那 32px **本来就是壁纸的黑边**。
+   在这种壁纸上做全透明，肉眼只能看到黑。（所以第三次"仍然无效"至少一半来自壁纸本身，
+   不是任务栏代码。）换一张底部不黑的壁纸，或者用"毛玻璃"，才看得出差别。
+
+# 2026-11-19 · 缩放看不见的原因：面板按配置定尺寸，而不是按窗口
+
+连着两次没修好，复盘出来的第 ② 层原因（第 ① 层是手柄被内容层盖住）：
+
+组件的面板一直是 `width/height = 配置里的 w/h`。拖右下角时窗口在长，面板却还是加载时那个
+尺寸 —— 数字不变、手柄也不在窗口角上，看起来就是「拖不动 / 手柄消失了」。配置要等松手才
+写回，所以松开之后才勉强跳一下。日志里那几次 430→620→649 是真的在改窗口，只是画面没跟着。
+
+改成：
+
+- `WidgetPanel` 新增 `fill`：组件窗里面板 `100% × 100%`，手柄永远钉在窗口右下角。
+- 瑞士数字不再用 JS 算字号，改 CSS `min(66vh, 34vw)`：窗口就是视口，`vh/vw` 每帧跟着窗口
+  变，零 JS、零状态、零配置往返。日期用 `clamp(11px, 1.45vw, 22px)` 一起缩放。
+- 缩放循环 8ms → 16ms，且尺寸没变化就不调 `SetWindowPos`。原来 125 次/秒地让 WebView 重排
+  同一个尺寸，这才是「还卡」的来源。
+- 上一次加的 `onResized → setState` 整个删掉：它是逐帧 React 重渲染，正是卡顿的另一半。
+
+日志现在会打印 `cursor_delta=dx,dy`，下次再不对，能直接看出是光标没动还是循环断了。
+
+# 2026-11-19 · 缩放改成原生循环（点一下就卡死的原因）
+
+第一版缩放是 JS `pointermove` 里逐帧 `getCurrentWindow().setSize()`。每帧一次
+IPC + WebView 重排，按下手柄的第一秒就把窗口的消息循环堵住 —— 用户体感是
+「点了一下右下角那个卡死了」。而且手柄常驻显示，透明面板上那两道斜线又太抢眼。
+
+改成和拖动同一套做法：Rust 里自己跑循环。
+
+- 新增 `platform::resize_by_cursor`：记录按下时的光标与窗口尺寸，每 8ms 读一次
+  `GetCursorPos`，按增量 `SetWindowPos(SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)`，
+  最小 180×110，松开左键后回调最终尺寸。
+- 新增命令 `resize_native`：从窗口 label（`widget-<id>`）取组件 id，缩放结束后按
+  `scale_factor` 把物理尺寸换算成逻辑尺寸写回 `nexdesk-widgets.json`，再 `sync` +
+  广播，重启后沿用。
+- 页面侧只负责「按下就叫一次」：`onResizeStart` → `invoke('resize_native')`，不再
+  自己算尺寸。
+- 手柄默认 `opacity: 0`，指针进到组件上才淡到 0.6，尺寸 26px（比玻璃卡片大一号，
+  否则透明面板上找不到抓取点）。
+
+顺带把设置页的组件库放开回全量（时钟 / 天气 / 系统监控 / 日历 / 便签 / 媒体 /
+倒计时 / 启动器）：桌面上默认只有一个时钟，但用户想再加一个的时候，组件库得列得出来。
+
+已知边界：缩放只从右下角（Rainmeter 的常见做法）；左上角缩放需要另一个起点计算。
+
+# 2026-11-19 · 收敛成「一个时钟」，并补上缩放
+
+用户留了极简那一版（无框、超细数字、分钟降灰、日期小字），其余四种造型不要了。
+同时把组件从「一个信息栏」收敛成一个时钟 —— 天气归天气层，音乐 / CPU / 磁盘要进 dock，
+桌面上再摆一份就是重复。
+
+- `WIDGET_STYLES` 只剩 `swiss`，旧 id（plate/bare/capsule/ring/hairline/lcd/glass/hud/
+  press/moss）在 `LEGACY_STYLE` 里统一映射过来，老配置不会跳回别的样子。
+- `KIND_ORDER` 只剩 `clock`，设置页的组件库不再列天气/系统监控/日历/便签/媒体/倒计时/
+  启动器；组件代码仍然编译着，想再放出来改一行就行。
+- `ensure_starter_widgets` 只播种一个 430×212 的时钟（style = swiss）。
+
+**缩放为什么一直没用**：组件窗里传给 `WidgetPanel` 的 `locked` 被硬编码成 `true`，
+而面板的缩放手柄只在 `!locked` 时渲染，`onResizeStart` 又是空函数 —— 手柄根本不存在。
+现在：
+
+- 用 `widget.locked` 的真值，手柄恢复；无底板的极简造型把手柄放大到 26px 并常驻一点
+  透明度，悬停时到 0.75，否则透明面板上找不到抓取点。
+- `onResizeStart` 用屏幕坐标（`e.screenX/Y`）算增量，因为指针一越过窗边就离开了页面；
+  `getCurrentWindow().setSize()` 实时跟随，松手时 `invoke('widget_resize')` 落库。
+- Rust 新增 `widget_resize` → `widget_windows::resize_widget`，夹到 180×110 以上（低于
+  这个尺寸数字和日期会撞在一起），存盘后 `sync` + 广播，下次启动沿用。
+
+顺带修了文字色翻转的时序 bug：主题 effect 里的取色在组件加载前跑，带的是整张图的平均
+（当时 121），后到并覆盖了按矩形取到的 146，于是深色壁纸上白字、亮壁纸上还是白字。
+现在没有矩形就不取色，只认按组件矩形的结果。
+
+已知边界：极简造型没有底板，窗口矩形内的透明区域仍会吃掉桌面图标的点击。
+
+# 2026-11-19 · 小组件重做：五种设计语言
+
+上一版的六个造型被否了 —— 原话「都不好看，没有风格和设计」。复盘问题不在颜色和边框，
+而在六个预设其实是**同一套排版换了六个壳**：一样的字号层级、一样的「时间 + 日期 +
+说明」三段式，所以看上去像六个窗口皮肤，而不是六种设计。
+
+重做成五套设计语言，每套自己决定字体、字号、留白、装饰和信息取舍：
+
+| id | 名字 | 字体 | 装饰 | 信息取舍 |
+| --- | --- | --- | --- | --- |
+| `glass` | 液态玻璃 | Segoe UI Light | 顶部一道渐变强调线、日期做成药丸 | 全信息 |
+| `swiss` | 瑞士极简 | Segoe UI ExtraLight | 只有日期上方一条 58px 细线 | 丢掉控件与角标，分钟降一档灰度 |
+| `hud` | 工业 HUD | Cascadia Mono / Consolas | 四角括号 + 底部刻度尺 + 左上板号 | 板号 `SYS // CLK 01`，其余等宽排列 |
+| `press` | 编辑报刊 | Georgia / 宋体 | 上下细分隔线 + 一枚朱红点 | 只留年月日，控件悬停才出现 |
+| `moss` | 量子主机 550W | 等宽 | 两道同心轨道环 + 缓慢扫描光带 | 标签 `550W · 量子算力`，青色辉光 |
+
+关键实现：
+
+- `WIDGET_STYLES` 换成五个 id，旧文件里的 `plate/bare/capsule/ring/hairline/lcd` 在
+  `styleOf` 里映射到新 id，老桌面不会突然跳回默认。
+- `Panel.tsx` 多了一个装饰层 `.nw-orn`：HUD 的四角括号是八条 1px 渐变，底部刻度尺是
+  `repeating-linear-gradient`；MOSS 的环是两道 `radial-gradient` 细环加一道呼吸动画，
+  扫描光带是独立伪元素。全部纯 CSS，不碰几何与命中框。
+- 时钟的数字被拆成 `.nw-hh / .nw-colon / .nw-mm / .nw-sec` 四段，这样瑞士能把分钟压到
+  42% 不透明度、MOSS 能让冒号按 2 秒节奏呼吸，而不用改数据层。
+- 字号不再只看高度：等宽体的秒数会横向撑出面板（第一版 HUD 的秒被右边缘切掉），
+  所以 HUD/MOSS 按 `(宽 - 留白) / 4.8` 反算字号。
+- 墨色按「底板是谁画的」分三类：玻璃/HUD/MOSS 自己画深底，永远亮字；报刊自带纸底，
+  永远墨字；只有瑞士要读壁纸明暗（`theme_luma` 的矩形取样）。瑞士在亮壁纸上的白描边
+  会把深字洗成灰，所以亮底只留 1px 的淡白投影。
+- 仪表脸的 sysmon 去掉了 sparkline：它在深色板上变成一块近黑的色块，像面板破了个洞。
+
+已知边界没变：命中测试仍是矩形，无底板的瑞士会把透明区域也吃掉；圆环类装饰在非正方形
+面板上是椭圆（MOSS 的轨道按椭圆画，反而更稳）。
+
+# 2026-11-19 · 小组件的六种造型
+
+雨滴（Rainmeter）那套生态看下来，无边框组件的路数其实只有四条：底板有无、形状
+即风格、排版当主角、只留必要信息。YYNote 打的就是 "No box, no border, no window
+frame"，Linux 上的 WeatherWidget 干脆只剩字和图标，Minimal Widgets 用无框色块 +
+超大字号，TimeDash 直接把七十年代卡西欧的液晶当设计语言。按这四条做了六个预设：
+
+| id | 名字 | 底板 | 形状 |
+| --- | --- | --- | --- |
+| `plate` | 玻璃板 | dock 同款玻璃 | 18px 圆角矩形 |
+| `bare` | 无框浮字 | 无 | 只有字，无边框无阴影 |
+| `capsule` | 胶囊条 | 玻璃 + 强调色描边 | 高度一半的圆角（药丸） |
+| `ring` | 圆环仪表 | 玻璃 / 半透 | 正圆，内圈一道刻度环 |
+| `hairline` | 发丝框 | 无 | 1px 细线 + 四角 L 形取景标记 |
+| `lcd` | 液晶 | 近黑（0.92） | 10px 圆角 + 扫描线 + 强调色外发光 |
+
+数据层给 `WidgetDto` 加了一个 `style` 字段（未知值回落 `plate`），前端
+`WIDGET_STYLES` 是唯一目录，`Panel.tsx` 用 switch 产出各家的 `look`，`widgets.css`
+里六套 `.nw-s-*` 规则负责形状、描边、扫描线和文字投影。右键菜单里多出「造型」
+一组，点一下 `patchWidget(id, { style })` 就落库。
+
+**文字色成了这一轮真正的坑。** 无框的两款（`bare`/`hairline`）没有底板，字直接
+压在壁纸上，明亮壁纸上白字必然糊掉。所以给 `theme_luma` 加了一个可选 `rect` 参数：
+传了四个分量就按这个矩形在 64×64 的壁纸缩略图上取均值（`wallpaper::luma_region`），
+不再拿整张图的平均冒充局部。组件窗启动时、`theme://changed`、`wallpaper://changed`
+各取一次色，大于 140 就换成深墨字。
+
+第一版把「亮→深墨」套到了所有造型上，结果玻璃板上的天气在亮壁纸上变成了深蓝字
+压在深蓝玻璃上。所以文字色按底板分成两档：自己画底板的（`plate`/`lcd`）永远是白字，
+底板是半透明的（`capsule`/`ring`）和没底板的（`bare`/`hairline`）才跟着壁纸明暗翻。
+
+已知边界：Rust 侧命中测试还是矩形，`bare`/`hairline`/`ring` 的透明区域照样会挡住
+桌面图标的点击；`ring` 在非正方形尺寸下会变成椭圆（圆环预设只适合近似正方形）。
+
+2026-11-19 · 盒子里的图片终于有预览图
+
+现象：盒子里每张 PNG/JPG 都顶着同一张「粉发女孩 + 放大镜」小图。放大截图对着干的
+宿主文件看：`1_albedo.jpg` 是人脸 albedo、`1_normal.jpg` 是紫蓝法线图、`0000.png`
+是蓝衣女孩 —— 三者内容都和格子里那个「粉发女孩」无关。旁边 `%APPDATA%\com.nexdesk.app\
+dock-icons` 里的 400 个图标也排除了「这就是图片关联图标」的可能。
+
+查下去是两层问题叠在一起：
+
+1. **队列条件写反了**（`config::thumb_want`）。原句是
+   `if !thumb_path_for(p).is_file() || … { continue; }` —— 真正的意思是「已经有封面
+   的文件才入队，没封面的跳过」。于是盒子每次列目录都在给 590 个「缺封面」的条目
+   喊了个空，缩略图缓存的最新 mtime 停在了 2026-10-11，五个星期里一张新图没生成。
+   格子没有 `thumb`，`BoxView` 只能走 `FileIcon`，显示的是 shell 给图片的**通用关联
+   图标** —— 就是那个粉发女孩（用户装过某个看图/MG 工具的图标）。所以「每格都一样」
+   而且和文件内容无关。
+   改法：条件取正 —— `is_file()` 时跳过，另外把 `thumb_gave_up(p)` 也跳过，
+   顺手把 `thumb_complain` 的「每进程只报一次」集合复用成**放弃清单**，
+   同一张解码不了的文件不会被下一次列目录反复重试。
+2. **解码路线太贵**。`image` 把 4096×4096 的 JPEG 整幅解出来再缩到 256，
+   而这套 exe 是 debug 构建（`panic = "abort"` + 未优化），八张一批从「一秒」变成
+   「一分钟」，`render.png`（20480×9904，200 兆像素）直接把整个 backfill 线程卡死，
+   新的 `thumb: too large to preview` / `Memory limit exceeded` 才把它揭出来。
+   改法：新增 `src-tauri/src/thumb_win.rs`，先用 **`IShellItemImageFactory::GetImage`**
+   问 Explorer 要 256×144 —— 它走的是系统缩略图提供者（JPEG 的 DCT 缩放、WIC、
+   视频首帧），能读 webp/avif/psd/mp4，`image` 读不了的那些也有封面，代价是毫秒级。
+   COM 是手写 vtable 调用（`GetImage` 是 `IUnknown` 之后第一个槽），不额外拉
+   `windows` crate 的 feature。原生路径拿不到图（或尺寸离谱）时，才落回 `image`
+   解码，并且 decode 前先读 header 尺寸，超过 60 兆像素直接判「不值得预览」。
+   两条路径都在落盘前 `to_rgb8()` —— JPEG 编码器不收 RGBA，之前 PNG 封面
+   就是这么静默失败的（`cannot write cover … color type Rgba8`）。
+
+实测：缩略图缓存 141 → 278+ 张，最新 mtime 回到当天；盒子截图里
+`0000.png` 是黑发女孩、`1_albedo.jpg` 是人脸、`1_normal.jpg` 是紫色法线图、
+`8k_stars_milky_way.jpg` 是星空、`0195533…png` 是粉色猫贴纸，全部对得上文件内容。
+非图片（`7z`/`flv` 之类）继续走 shell 图标 —— 那本来就是它们该有的样子。
+
+## 2026-09-19 → 2026-11-19 · 启动自动隐藏桌面图标，退出自动恢复
+
+诉求：一开机跑起来就是「壁纸 + 盒子 + 组件」，桌面图标不该在；退出软件必须原样还回去。
+
+- 启动：`RunEvent::Ready` 的第一件事就是 `desktop_shell::set_desktop_icons_hidden(true)`，
+  比 `restore_boxes_layer` 还早，所以没有哪一帧是「图标和盒子并存」的。
+  顺手把 `nexdesk-boxes.json` 的 `hideIcons` 写成 true（`desktop_boxes::set_hide_icons_pref`），
+  否则控制面板那个开关会显示「关」而图标明明不在，用户只会以为开关坏了。
+- 退出：没加新逻辑 —— `RunEvent::Exit` → `restore_system_state("exit")` 本来就调
+  `desktop_shell::restore_desktop_icons()`（清 `HideIcons` / Shell Bags 的 `NOICONS`，
+  再 `ShowWindow(list, SW_SHOW)` + `ShowWindow(def, SW_SHOW)`）。这条路径原来只服务
+  「崩溃后下次启动补救」，现在它也是正常退出的收尾。
+- 只藏 `SysListView32`，`SHELLDLL_DefView` 永远 `ShowWindow` 都不碰 —— DefView 同时画壁纸，
+  藏它就是把桌面弄黑（2026-11-19 已经踩过一次，见下文）。
+- 强制结束进程（任务管理器）不会触发导出，图标会留到下次启动；`nexdesk-run.json` 的脏标记
+  会在下次 `setup` 时先跑一遍同样的 `restore_system_state`，所以不会永久黑着。
+- 实测：启动后截图 666 个图标全无、壁纸 + 3 组件 + 1 盒子都在；`--icons=show` 4 秒后
+  图标全回；再 `--icons=hide` 又消失。日志 `startup: desktop icons hidden (restored on exit)`。
+
+## 2026-11-19 · 盒子和组件终于和 dock 是同一种玻璃
+
+用户的判断是对的：盒子/组件**根本不受主题管理**。dock 是从 `theme.rs` 拿
+`glass_alpha / glass_rim / glass_top / glass_span / glass_cool_*` 自绘的，
+而这两个窗口里是两处手写常量 —— `box.html` 里 `--mat-alpha: 1.8 !important`、
+`box-main.tsx` 里再写一遍 1.85、`widget-main.tsx` 里 `Math.max(0.82, asked)`。
+三块玻璃三个数，所以永远合不上。更麻烦的是 `1.8` 这种「超 1 的 alpha」把
+`glass.css` 里那套主题乘数整个废掉了 —— 于是「更实 / 更透 / 跟随壁纸」只动 dock，
+不动桌面项。
+
+改法：把这些手写值全部删掉，改成**画 dock 那张板**。
+
+- `theme.rs::css_vars_for` 多吐一组 token：`--dock-rgb-top/mid/bot`（通道三元组）、
+  `--dock-plate-a`（就是 `glass_alpha()/255`）、`--dock-plate-top/mid/bot`（完整
+  `rgba()` 字符串）、`--dock-plate-rim`（`rgba(255,255,255,rim/255)`）。
+  同一套 `tone_scale` / `cool_scale` 也在 Rust 里算，保证和 dock 逐像素一致。
+- `glass.css` 末尾的 `.nx-plate` 用完整 rgba 字符串画竖直线性渐变（26→40 灰，
+  带 +3/+8 冷偏），`backdrop-filter: none`，box-shadow 用同一个 rim。
+- 为什么要在 token 里同时给通道和成品色：`rgb(var(--x) / calc(...))` 这种现代语法
+  一旦解析失败会把整条声明丢掉（第一版就这么踩了，盒子变成 0.46 的半透明）。
+  成品 `rgba()` 字符串不可能解析失败；需要按每项透明度缩放时，由页面自己算
+  （`src/plate.ts` 读 `--dock-rgb-*` 和 `--dock-plate-a`，拼 `rgba()` 字符串）。
+- 每个项目自己的透明度仍然有效：盒子的 `theme.opacity` / 组件的 opacity 现在是
+  **dock alpha 的倍数**（0.72 = 1.0 = 和 dock 一模一样），不再是另一个 rgba 值。
+- 这两个页面是自己的 WebView，拿不到主窗口 boot 时注入的 token，所以在
+  `box-main.tsx` / `widget-main.tsx` 里各调一次 `theme_get` 并监听
+  `theme://changed`（payload 只有 prefs，收到就重新取）；取到后 bump 一次
+  state 让 `BoxView`（memo，比数据 props）/ `WidgetPanel` 重算内联背景。
+- 实测：亮黄壁纸上的组件板像素 `rgb(29,34,40)`，就是 token 的 26–40 灰档，
+  图标压到 0.8 后面若隐若现 —— 与 dock 同一张板。
+
+已知边界：浅色主题下盒子仍走 `.nx-glass--light` 的老白色规则，因为 dock 的浅色
+tone 目前没有对应的 token；桌面是深色底，暂不影响。
+
+## 2026-11-19 · 吸附：屏幕中线 + 组件/盒子/dock 互相咬合
+
+新增 `src-tauri/src/snap.rs`，把「吸附」从感性变成可数：拖动开始时收一次参考线，之后每帧只做算术。
+
+- **参考线**：工作区的左 / 中 / 右三条竖线，上 / 中 / 下三条横线（所以要机身居中、垂直居中都能咬住）；
+  其余每个组件、每个盒子的左中右 + 上中下；再加 dock 条的左中右 + 上中下。
+- **判定**：被拖窗口的左 / 中 / 右三个边分别和每条竖线比，取最小差值；差值在 12 逻辑像素内就吸过去。
+  横轴同理。一次只吸最近的一条，避免两个候选来回抢。
+- **收集时机**：只在 `drag_native` 起始收一次。拖动过程中别人不会动，而拖动循环是 125Hz，
+  每帧读两个 json 完全不值得。
+- **接法**：`platform::drag_by_cursor` 多了一个 `adjust(x,y,w,h)->(x,y)` 回调，
+  循环里「跟手 → 交给调用方吸附 → SetWindowPos」，落了库的仍是吸附后的位置。
+- **dock 反向吸附**：拖 dock 时，如果落点不在三等分吸附区，会再去试着咬住某个盒子/组件的中线
+  （`nearest_v`），所以 dock 能停在某个盒子正下方对齐，而不是随便一个 custom 坐标。
+  注意：dock 的垂直方向被工作区底带锚定，只有水平方向参与吸附。
+- **开关**：组件用自身的「吸附」设置（`settings.snap`），关掉就纯跟手；盒子一直吸。
+
+坑：`snap::collect` 内部会读 dock 自身的矩形（`dock_window_rect` 要锁 `SHARED`），
+所以在 `WM_LBUTTONUP` 里必须在**取 `SHARED` 之前**收集，否则又是一次同线程二次加锁。
+`collect` 对 label 以 `dock` 开头的调用会跳过 dock，免得 dock 吸到自己。
+
+## 2026-11-19 · 拖 dock 就卡死：`DOCK_MOVE` 自己锁死自己
+
+现象：拖完 dock 松手，整个程序不再响应（时钟停在拖动那一刻），随后进程消失；
+Windows 事件日志里 `AppHangTransient` / `P1: NexDesk.exe`，时间正好在 `dock: lbtn up` 之后，
+日志里也缺了本该紧跟其后的 `dock: drag ended, align=…`。
+
+原因在 `WM_LBUTTONUP` 的收尾分支：它先 `DOCK_MOVE.lock()` 拿下拖拽状态，
+在这个 guard 还活着的时候去锁 `SHARED`，然后在里面调 `apply_layout` / `dock_reposition`——
+而 `dock_reposition` 为了「拖动中不要被重排」自己又会 `DOCK_MOVE.lock()`。
+`std::sync::Mutex` 不可重入，同一个线程二次加锁 = 永远等下去。于是每次「拖整个 dock」松手必挂。
+顺带还和绘制线程形成了锁序反转：绘制线程是 `SHARED` → `DOCK_MOVE`，这里是 `DOCK_MOVE` → `SHARED`。
+
+改法：先把拖拽状态 `take()` 出来、**释放 guard**，再去拿 `SHARED`。
+锁序统一成 `SHARED` 在外、`DOCK_MOVE` 在内（`begin_dock_move` 本来就是这个顺序）。
+教训：只要 `DOCK_MOVE` 的 guard 跨过任何会回调 `dock_reposition` 的调用，就一定会死。
+
+## 2026-11-19 · 组件和盒子拖不动：`WS_EX_NOACTIVATE` 窗口根本不会进入标题拖动
+
+改成「一项一窗」之后，拖动交给 `getCurrentWindow().startDragging()`——它本质上是
+`ReleaseCapture()` + `SendMessage(WM_NCLBUTTONDOWN, HTCAPTION)`，指望 DefWindowProc 进入
+系统自带的移动循环。但桌面项的窗口都带 `WS_EX_NOACTIVATE`（点了不能抢焦点，正是需求），
+DefWindowProc 对这种窗口不进循环，函数照样返回成功，于是**拖了等于没拖**。盒子也有同一处。
+
+现在改成自己搬：新增 `platform::drag_by_cursor`（命令 `drag_native`）——记住光标在窗口内的偏移，
+每 8ms 按针位 `SetWindowPos(SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)`，左键抬起即停，
+`onMoved` / `onResized` 的回写逻辑原样复用。日志里能看 `drag: started` / `drag: ended frames=N`。
+
+一点说明：本机这个会话里 `SetCursorPos`/`SendInput` 都是哑的（实测光标坐标不动），
+所以「注入鼠标去点」验证不了任何交互；这条只能靠真手验。
+
+用户手拖之后确认「可以拖动了」，但复查配置发现**位置没写回**：拖动痕迹在日志里有
+（`drag: ended ... -> 143,549` 等三条），两个 json 的 mtime 还停在 22:33 / 22:56。
+原因是落点回写挂在页面的 `onMoved` 防抖上，窗口事件的时序和拖拽结束对不上。
+现在改成 `drag_native` 在循环结束时按 label 前缀直接落库（`widget-*` → `move_widget`、
+`box-*` → `save_boxes`，物理像素除以 `scale_factor` 转逻辑像素），日志留
+`drag: saved widget/box … at x,y`。前端那套监听保留，重复写同一位置无害。
+
+## 2026-11-19 · 双击桌面把壁纸弄黑：`SHELLDLL_DefView` 既是图标层，也是壁纸层
+
+用户报「双击桌面后，怎么壁纸黑了」。日志里 23:59 两次 `dblclick toggled desktop icons`
+之后画面变黑，而盒子/组件还在——因为它们是我们自己的窗口。
+
+根因：`set_desktop_icons_hidden(true)` 走 `ShowWindow(SHELLDLL_DefView, SW_HIDE)`。
+在 Win11 上 DefView 本身就是合成面，壁纸和图标都由它画（这也是 Explorer 让它常驻
+`WS_EX_LAYERED` 的原因），把它藏了就一起没了。所以现在**只藏 `SysListView32`**，
+父窗口永远不动——这正是 Coodesker 的摆法。
+
+顺带踩到的第二个坑：单独 `ShowWindow(list, SW_SHOW)` 恢复不回来（实测 DefView
+`vis=True`、列表 666 项、`vis=False`、桌面光板），所以**显示时还要 `ShowWindow(def, SW_SHOW)`**；
+显示不会拿走壁纸，隐藏才会。
+
+为了不再靠手点验证，加了 `NexDesk.exe --icons=hide|show|toggle`（在单实例互斥之前处理，
+所以对正在运行的实例也有效）。实测：hide → 壁纸在、图标没了、盒子组件都在；show → 666 个图标全回来。
+
+## 2026-11-18 · 一盒一窗之后：天气真正有读数、盒子能打字、自启的真相
+
+**天气三处硬伤**（三处叠在一起才让面板永远是「还没有天气读数」）：
+
+1. 读数只有点刷新才取 → `restore_widgets_layer` 启动预热（`weather::fetch_current` +
+   `remember_weather`，**不**走 `apply_weather_to_fx`，否则每次开机都把天气特效顶开）；失败重试 3 次、间隔 5s。
+2. 预热常在组件页 mount 之前完成，事件没人接 → `remember_weather` 现在 `emit("weather://changed")`，组件页监听立刻重读；仍为空时每 5s 自取，最多 12 次。
+3. Open-Meteo 在本机网络上会直接挂死（同一刻 baidu 秒回）→ `fetch_current` 失败后回落到 wttr.in（WW 码映射回 WMO，日夜按本地 6–18 点估）。预热日志会写 `(attempt N)`，这次实测第 1 次就成功：`weather warmup: 1°C code=0`。
+
+**独立窗里没有模糊**（和盒子同源的问题）：`backdrop-filter` 只能模糊自己窗口内的东西，桌面组件窗里空无一物，
+0.72 的底板直接贴在花壁纸上等于「只有文字」。`widget-main.tsx` 在窗口模式下把底板提到 0.82，与盒子
+（`--mat-alpha: 1.8`）对齐。盒子那版的坑也记在这里：写在 `:root` 上会被 `glass.css` 元素级规则压掉，
+必须写在 `.nx-glass` 上；4（钳到 1.0）能生效、1.8 也正常。
+
+**盒子重命名借键盘**：盒子窗是 `WS_EX_NOACTIVATE`，输入框永远收不到按键。新增
+`platform::set_noactivate(win, on)` + 命令 `box_editing(id, on)`：编辑开始清掉该位并 `set_focus()`，
+提交/取消补回并 `set_always_on_bottom()`，打完仍然沉底。
+
+**「开机自启没生效」这个判断本身是错的**：`LastBootUpTime` 仍是 2026-11-12 07:30（6 天 uptime），
+这期间没有真正重启过；Run 键是今天才写的。也就是说机制还没被真实登录验证，不是坏了。
+
+**事故**：用户第二次要求「不要随便关闭我的电脑」。原因是我往 explorer 的主窗口发了 `WM_CLOSE` 想关
+自己开的文件夹——关 shell 窗口等于注销/关机，系统因此弹出「关闭所有应用，然后关闭电脑」。
+以后任何「关掉桌面窗口」都不得用这条路径。
+
+## 2026-11-18 · 盒子也改成一盒一窗 + 黑桌面真凶
+
+**一盒一窗**（路线 1 的最后一块）：
+
+- `src-tauri/src/box_windows.rs`：`sync()` 按 `nexdesk-boxes.json` 建/改/删 `box-<id>`
+  窗口，尺寸 = 盒子 `w×h`（折叠时 `w×36`）；无边框、透明、`shadow(false)`、
+  `skip_taskbar`、`resizable(true)`，最后写 `WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW`
+  并 700ms 后再补一次（同组件，`set_always_on_bottom` 会重刷 tao 缓存的样式）。
+  没目录的“空盒子”不建窗。
+- `box.html` + `src/box-main.tsx`：单盒子页，复用整条 `BoxesLayer`（选择、右键、
+  标签页、拖入、排序都在），只多两个参数：
+  - `only`：只画这个 id
+  - `surface=false`：不报命中矩形（窗口本身就是命中区）、不碰
+    `boxes_set_interactive_override`/`boxes_set_menu_open`、拖动走
+    `startDragging()`、右下角把手用 `screenX/Y` 增量 + `setSize()` 自己拉窗口
+- 新命令 `box_move` / `box_resize`（逻辑像素），`boxes_save` 之后自动 sync。
+- `restore_boxes_layer` 不再创建全屏引擎窗（`platform::set_enabled(false)`），
+  只 sync 盒子窗口；`wallpaper-main` 的盒子层恒 `enabled={false}`，避免双份。
+- 双击桌面空白：改成**只切 Explorer 图标层**。盒子和组件是独立窗，藏图标照样在
+  （含天气层），这正是 Wallpaper Engine 的手势。
+- 盒子玻璃：独立窗口里 `backdrop-filter` 采不到别的窗口背后的桌面，等于没有磨砂，
+  只靠 0.46 的底色几乎就是“没有面板”。`box.html` 里对 `.nx-glass` 直接
+  `--mat-alpha: 1.8 !important`（≈0.82 实色板）、`--mat-blur: 0`，实测出深色玻璃板。
+  记一笔坑：写在 `:root` 上会被 `glass.css` 元素级规则压掉，必须写在 `.nx-glass` 上；
+  且 1.85 那版第一次没生效，4（钳到 1.0）能生效、1.8 也正常，说明值本身没问题。
+
+**黑桌面（“重启后桌面文件看不到”）的真凶抓到了**：
+
+- 现象：开机启动 NexDesk 后桌面纯黑——壁纸没有、图标不画，但
+  `SHELLDLL_DefView` `IsWindowVisible=true`、`SysListView32` 仍报 `items=666`。
+  重启 explorer 才恢复。
+- 元凶是 `desktop_shell::unlayer_icon_window()`：它把 `WS_EX_LAYERED` 从
+  `SHELLDLL_DefView` / `SysListView32` 上**清掉**，本意是“清掉残留的 layered 位让
+  图标复活”。Windows 11 的 DefView 本来就是 layered 窗（逐像素 alpha 合成壁纸与
+  图标），清掉这一位后 Explorer 直接不画了。
+- 证据：`23:23:13.533 desktop_shell: cleared leftover WS_EX_LAYERED on icon layer`
+  紧跟 `restore: desktop icons shown`，随后桌面全黑；同一行在 22:42:58 也出现过
+  一次，正是上一轮被我误判为“adopt 残留”的那次。
+- 修复：该函数改成只打日志、**绝不动样式**（`icon layer is layered (left alone)`）。
+  复测：脏退出恢复走完后桌面仍正常绘制（采样 `(200,1000)=127,130,125`、
+  `(2400,300)=82,127,62`），壁纸、666 个图标、三个组件、盒子同时可见。
+
+## 2026-11-18 · 小组件改成「一项一窗」（Rainmeter 模型）
+
+用户选了「壁纸在图标层下面 + 盒子/组件/图标三者同时可见」。既然全屏 WebView 摆在
+`Progman` 之上就一定盖图标、挂进 `DefView` 底层又会黑屏，那就换窗口模型：
+
+- `src-tauri/src/widget_windows.rs`：按 `nexdesk-widgets.json` 给每个可见组件建一个
+  `widget-<id>` 窗口 —— 无边框、`transparent(true)`、`background_color(0,0,0,0)`、
+  `shadow(false)`、`skip_taskbar(true)`、`focused(false)`，尺寸/坐标直接来自配置。
+  `sync()` 幂等：有则改尺寸坐标、无则建、删/隐藏则 `destroy()`。`widgets_save`、
+  `widget_move` 启动后都调它，配置文件依旧是唯一事实来源。
+- 窗口样式必须**在 `set_always_on_bottom` 之后**再写：tao 的 `set_window_level` 会拿
+  缓存的样式重刷 exstyle，先写的话实测 `0x8000190` 被打回 `0x40110`，组件就会一被点
+  就抢焦点。现在 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 生效（复核 `0x8040190`），
+  并在 700ms 后再补一次，防首帧重建。
+- `widget.html` + `src/widget-main.tsx`：单组件页。`?id=` 取配置，复用
+  `WidgetPanel` 与 8 个 body 组件；面板按窗口坐标画在 (0,0)，页面根节点全透明，
+  圆角外就是真桌面。拖动走 `getCurrentWindow().startDragging()`，`onMoved` 里按
+  `scaleFactor` 换算回逻辑像素，220ms 防抖后 `widget_move` 落盘。
+- `restore_widgets_layer` 不再为组件拉起引擎壁纸窗（`set_widgets_enabled(false)`），
+  壁纸由系统 SPI 画，图标天然在上层；`wallpaper-main` 里的组件层固定关闭，避免
+  盒子层回来时画出第二份。
+- 构建：`vite` 增加 `widget.html` 输入；`npm run typecheck`、`cargo build`、
+  `scripts\build.cmd` 全过。运行期日志 `widget windows: layer=true wanted=3 open=3`，
+  实拍已存 `docs/widgets-desktop.jpg`（666 个桌面图标与三个组件同屏）。
+
+**顺带记一笔**：当天多次重启 explorer 后，桌面曾出现「图标层 flag 可见但画不出」的
+状态（`items=666` 却没像素），重启 explorer 即恢复 —— 与 adopt 实验同源，不是本功能
+引入的。
+
+## 2026-11-18 · 壁纸层与桌面图标的实测（Wallpaper Engine 模型为什么在这套架构里走不通）
+
+用户的诉求：壁纸要像 Wallpaper Engine 那样「在图标层下面」，不遮挡图标；盒子、组件、
+图标同时可见；双击桌面空白只隐藏图标，盒子和组件（含天气层）留着。
+
+**当场修掉的两个故障**（不是代码问题，是状态问题）：
+
+- 开机没自启：`HKCU\...\Run` 里根本没有 `NexDesk` 项，从来没写进去过。补写指向当前 exe。
+- 桌面文件看不见：`HKCU\...\Explorer\Advanced\HideIcons=1` 残留 + Shell Bags 里的
+  `NOICONS`（0x1000）没清。进程被重启打断时没跑到还原逻辑，图标隐藏就被 Explorer
+  记进了注册表。清完向 `SHELLDLL_DefView` 发 `WM_COMMAND 0x7402`（和右键菜单同一动作），
+  `SysListView32` 恢复可见、条目数 666。
+
+**实测：`SHELLDLL_DefView` 底层adopt 会黑屏**（别再盲试）
+
+- `SetParent(hwnd, DefView)` + `SetWindowPos(hwnd, HWND_BOTTOM)` + 把 `SysListView32`
+  提到顶层，日志回 `已挂进 SHELLDLL_DefView（overlapped）；2560x1440 置于 DefView 底层`。
+- 结果：整个桌面变黑——壁纸没有、图标也不画，杀掉进程才恢复。`HWND_TOP` 时能画，但那时
+  它盖住图标列表，正是要摆脱的「壁纸挡住图标」。
+- 结论：WebView2 作为 DefView 的底层子窗不会合成。回滚 `adopt_requested()` 默认 false，
+  只在 `NEXDESK_ADOPT_DESKTOP=1` 时保留实验。`reassert_adopted_geometry` 的
+  `HWND_BOTTOM + raise_icon_list(def)` 保留（adopt 开启时才走）。
+- 另外把双击空白的语义改了：adopt 生效时切的是**图标**（内容留着），只有退回顶层窗口
+  布局时才切内容层——否则一开盒子，双击就把盒子藏了，和用户要的相反。
+
+**为什么「三者同时可见」在单窗口架构里不成立**
+
+顶层置底窗按定义在 `Progman` 之上，所以只要它铺满全屏，图标一定在它下面；挂进 DefView
+又画不出来。Wallpaper Engine 能做到，是因为壁纸那层是**它自己的原生渲染窗**（在图标下），
+图标和皮肤是别的窗口。Rainmeter 则是**每个皮肤一个原生小窗**（在图标上，挡住的只是自己
+那一小块）。两条路都不是「一个全屏 WebView 画所有东西」。
+
+下一步要真做，只有两个方向：
+
+1. 原生壁纸层（D3D/GDI 画渐变/视频）+ 盒子/组件拆成每项一个小窗（Rainmeter 模型）；
+2. 保留单窗：壁纸走系统壁纸（图标天然在上），盒子/组件改成「只覆盖自身矩形」的窗口区域，
+   视频壁纸则退回「隐藏图标」模式。
+
+**待办（不该在没实测的情况下继续改）**：`hideIcons` 与图标还原的幂等性；Explorer 重启后
+adopt 重建链路（`ensure_desktop_adopted` 已存在但 adopt 默认关，未被真实跑过）。
+
+## 2026-11-18 · 桌面小组件：把 Rainmeter 的效果拆成能在这套图层里跑的东西
+
+需求是"增加小组件功能"。先把 Rainmeter 那一派的实际效果看了一遍，再决定哪些能做、
+哪些做了会跟现有架构打架。
+
+**调研到的东西（不是皮肤清单，是它们共有的做法）**：主流套件（Mond、Sonder、Dense、
+CircuitousTwo、SysDash、QuickNote）基本是同一套语言——左上角一条「信息列」，时钟/天气/
+系统监控竖着叠；全套只用一个强调色；数字用细字重 + tabular-nums；系统监控用环形或细条
+仪表而不是数字表格；控制按钮平时隐藏，鼠标悬停才出现；每个皮肤自己能设透明度、锁定位置、
+鼠标穿透；右键菜单管复制/删除/层级。Windows 11 自带的 widgets board 是另一条路（独立
+进程 + WinUI 面板），学它要再管一套窗口生命周期，收益不大，所以不学。
+
+**架构选择：不新开窗口，直接复用盒子层**。小组件和桌面盒子是同一种东西——画在壁纸上的
+实心面板，只有面板像素该吃鼠标。于是：
+
+- `src-tauri/src/widgets.rs` 负责 `nexdesk-widgets.json`（`layerEnabled` + `settings` +
+  `widgets[]`）、首启播种、越界钳制；`WidgetDto` 的 `options` 是自由 JSON，加新组件类型
+  不用改 schema。
+- 命中测试没有另起一套 hook：`HitState` 增加 `widgets_enabled` 和独立的 `widget_rects`。
+  **矩形必须分开存**——两个层各自按自己的节奏上报，混在一个 `rects` 里任何一层的
+  空上报都会把另一层的命中区擦掉。判定取并集，`any_enabled()` 决定壁纸窗口要不要活着。
+  `point_in_box` 也改成并集，否则点在组件上会被桌面双击钩子当成"点空白"，把内容藏起来。
+- 系统监控没有引 `sysinfo`（多一个 crate、多一轮枚举）：CPU 用两次 `GetSystemTimes`
+  的 idle/total 差值（kernel 时间本身含 idle，别重复减），内存 `GlobalMemoryStatusEx`，
+  磁盘 `GetDiskFreeSpaceExW`，开机时长 `GetTickCount64`，电量复用 `platform::power_status`。
+  首次采样没有前值就返回 0，前端 1.5s 轮询自然补上。
+- 媒体组件走已有的 `platform::now_playing()`（窗口标题探测，和 Dock 同源）与
+  `audio_panel`/`audio_set_master`，没有假装有频谱——没有 WASAPI 回环就不画可视化。
+
+**做出来的效果**：毛玻璃面板 + 顶部强调色发丝线 + 投影，浅色壁纸自动切浅玻璃；悬停上浮
+2px、类型小字淡入；拖动吸附 8px 网格/屏幕边缘/相邻组件对齐；右下角把手缩放；右键菜单
+（固定、穿透、四档不透明度、复制、移到最上层、删除）。8 类组件：时钟（数字/指针双表盘）、
+天气、系统监控（双环 + 60s CPU 真实曲线 + 磁盘/电量/开机时长）、日历、便签、媒体、
+倒计时、启动器。
+
+**踩到的几个坑**：
+
+1. 隐藏的组件必须留在前端 state 里。盒子层是 `load` 时过滤 `visible !== false`，保存时
+   又把过滤后的数组写回去——一旦有隐藏盒子，任何一次保存都会把它删掉。小组件层改成
+   "全量持有、渲染时过滤"，保存写全量。
+2. 保存回显会把正在拖的组件弹回去。`widgets://changed` 到达时如果 `dragRef` 非空就跳过
+   重载；外部改（设置页）才重载。
+3. 右键菜单会伸到面板矩形之外，按矩形命中就会出现"画出来了但点不到"。沿用盒子菜单的
+   `boxes_set_menu_open`：菜单开着时整层保持可交互，菜单关掉立刻收回。
+4. 拖动期间每帧都上报矩形会打爆 IPC；沿用盒子的 120ms 去抖 + 拖动时
+   `boxes_set_interactive_override` 强制保持交互，松手再解。
+5. 内容隐藏（双击桌面空白）要把组件命中区一起清掉，否则隐藏后点组件位置仍被壁纸窗口
+   吃掉；恢复时按持久化的 `layer_enabled` 重新打开，而不是无条件 true。
+
+**验证**：`npm run typecheck`、`npm run build`（vite 84 modules）、`cargo check -j 2`
+全部通过；`cargo check` 第一次被 rustc 自身 `STATUS_STACK_BUFFER_OVERRUN` 打断（编译
+`windows` crate 时崩，非代码问题），降并行度重跑即过。新增代码零告警。
+
+**复核（同日二次构建）**：`npm run typecheck`、`cargo clippy -p nexdesk`（0 error，
+warnings 全是仓库既有项）、`scripts\build.cmd` 全部通过，产物 `NexDesk.exe`
+18.5 MB 已覆盖到仓库根。运行期验证：写 `nexdesk-widgets.json` 只留
+`layerEnabled: true` 与空组件表后启动，日志出现
+`restore(widgets): layer_enabled=true widgets=0`，随后 `ensure_starter_widgets`
+播下时钟/天气/系统监控三条（40,40 / 40,200 / 40,370），壁纸页 `boxes_get`
+显示 `layer=true`，进程稳定无崩。注：当时前台是全屏游戏，桌面合成被盖住，
+没能截到小组件的实拍图——组件确实画在壁纸窗口里，按 Win+D 回到桌面即可见。
+
+**已知边界**：壁纸窗口本质是 WebView2，透明合成在极端时序下仍可能闪一帧黑（README 里
+记过）；组件层不强制隐藏桌面图标，图标可见时靠窗口透明让位，和盒子"保留图标"模式同源。
+
 ## 2026-11-04 · 桌面双击隐藏图标：五个根因，最后一个是修完前四个才暴露的
 
 用户一句"桌面双击隐藏显示图标为啥不在桌面点击也会响应啊"，底下压着四条各自独立的
@@ -2331,3 +2925,928 @@ npm run tauri:dev
 - 可直接用 MIT/Apache 组件
 - GPL（Lively 等）只读架构，不拷贝源码
 - 桌面层为公开 Win32 技术自研实现（raw FFI），避免依赖版本冲突
+# 2026-11-19 · 为什么「固定」「鼠标穿透」勾了没用：权限白名单漏了组件窗
+
+`src-tauri/capabilities/default.json` 的 `windows` 只列了 main / wallpaper / start / flyout。
+组件窗（`widget-*`）和盒子窗（`box-*`）不在里面，于是这两类页面里：
+
+- `listen("widgets://changed")` 直接被拒 → 设置页改了「固定 / 穿透 / 尺寸」，组件窗收不到，
+  仍然按启动时那份配置跑，所以照样能拖、能缩；
+- `setIgnoreCursorEvents(clickThrough)` 被拒 → 鼠标穿透从来没生效过；
+- `onMoved` 也拿不到事件（位置回写靠的是原生路径，才一直看起来正常）。
+
+把 `widget-*`、`box-*` 加进 `windows` 即可。副作用是组件窗现在能真正订阅主题/壁纸变化，
+亮暗墨色也会实时翻转，不用重启。
+# 2026-11-19 · dock 系统区加 CPU / 内存 / 磁盘三根小柱
+
+桌面组件的系统监控收进 dock 之后，dock 右侧那个系统列只有时间和日期。这次往里加了
+三根 4px 宽的竖柱：
+
+- 位置在钟表文字左边，`GAUGE_W = 34` 设计像素，`sys_col_w` 同步加宽，所以托盘图标、音量键
+  不会被挤。
+- 颜色沿用 dock 的既有语义：CPU 蓝 `150,206,255`、内存绿 `116,214,142`、磁盘琥珀
+  `255,196,120`；超过 88% 统一转成告警红 `255,122,106`。
+- 数据两秒采一次（`crate::widgets::system_stats()`，两次 FFI），只有百分比变化时才
+  `clock_rev += 1` 触发重绘，静止的机器不会 4Hz 空转。
+- 日期行改成右对齐到列右缘并留 12px 给胶囊圆角：之前左对齐时「周四」被圆角吃掉半个字。
+
+还没有做：悬停这三根柱子显示具体数字；音乐曲目名（dock 目前只有上一首/播放/下一首三个键，
+`media_label` 字段在，但只在有 SMTC 时才有值）。
+# 2026-11-19 · dock 四组读数：CPU / 内存 / GPU / 每块磁盘
+
+三根柱子改成四组：
+
+- CPU 蓝、内存绿、GPU 紫、磁盘簇琥珀；任一超过 88% 转告警红。
+- **磁盘不再是「一个平均值」**：一块固定盘一根 3px 的细柱，最多四根，按占用从高到低排，
+  所以最满的那块永远在最左边。这台机器 C/D/F/G 四块，一眼能看出是三块快满 + 一块 86%。
+  只取 DRIVE_FIXED，读卡器和网络盘不进来（会忽有忽无的柱子比没有更糟）。
+- **GPU 走 NVML**：`LoadLibraryW("nvml.dll")` + `nvmlDeviceGetUtilizationRates`，不 spawn
+  进程、不碰 PDH 计数器；拿不到就返回 None，dock 直接不画那根柱子，而不是常年空着。
+- 列宽 `GAUGE_W` 34 → 54 设计像素，`sys_col_w` 跟着加宽，时钟与日期整体右移。
+# 2026-11-19 · dock 系统区改成上下滚动的翻页预览
+
+四组读数并排放进一个 50px 高的胶囊里，挤得看不清。改成翻页：
+
+- 五个脸轮播：**时钟**（时间 + 日期 + 电量）→ **CPU** → **内存** → **GPU** → **磁盘**。
+  时钟停 8 秒，其余各 3 秒（`sys_page`、`page_at`、`dwell`）。桌面时钟大部分时间得是时钟，
+  五页均分的话它一天里八成时间都不见了。
+- 每页有**笔画画的图标**：CPU 是带引脚的芯片框、内存三根不同高的内存条、GPU 是带风扇点的
+  显卡、磁盘是四根微柱。都在 2x 画布上用 `fill_vbar` 直接画，不引进图标字体/GDI 位图。
+- **鼠标滚轮在系统列上翻页**（`WM_MOUSEWHEEL` 命中 `sys_span`），滚轮不再误触音量；
+  翻页会把 `page_at` 重置，所以手动看的那一页至少留满自己的停留时间。
+- **放音乐时不翻页**：`media_label` 有值就锁在时钟脸，旁边的上一首/播放/下一首保持可见——
+  信息轮播和播放控件抢同一块地方只会两样都难用。
+- 磁盘页不再是平均值：一根柱一块固定盘（C/D/F/G），按占用降序，超 88% 转告警红，
+  数字给最满的那块。
+- 时钟脸原本并排的四根柱删掉了，`GAUGE_W` 54 → 6，胶囊跟着瘦回来。
+### 信息页字号与版式（同日晚些）
+
+- 数值 15px → 22px，标题 9px → 8px（全大写小字，只当标签用），图标 11 → 15。
+- 整块（图标 + 标题/数值）按列宽**居中**，不再贴着左边：此前胶囊右侧三分之二空着，
+  像数字被随手丢在图标旁边。
+- 磁盘页四根柱子跟着加宽到 5px、间距 3px，和图标槽同宽，版式不再错位。
+### 图标改成真机轮廓（同上）
+
+抽象的三根柱子换掉，改用能直接对得上硬件的轮廓，全部在 2x 画布上用新加的
+`fill_rect_ic` / `stroke_rect_ic` / `ring_ellipse_ic` 画：
+
+- **CPU**：方形封装 + 四边引脚 + 内部一块浅色裸片。
+- **内存**：一根横着的 DIMM，里面三颗颗粒，底边中间留防呆缺口。
+- **GPU**：长条形扩展卡 + 左侧挡板 + 一枚风扇圆环。
+- **磁盘**：保留四根微柱（这是数据不是图标）——一根一块固定盘，最满的在最左。
+### 图标不再随数字位数晃动
+
+- 版面按**最宽的可能值**（`100%`）预留文本宽度，`page_val_w` 只在第一次渲染时量一次；
+  图标和文字的起点因此是常量。之前按当前值居中，`9%` → `14%` 每多一位数字，整块就横移。
+- 轮播顺序改成「先判断翻页、再重建文字」：原来是先建字后翻页，于是翻页那一秒会出现
+  `CPU` 标签压在内存图标上的错位。
+# 2026-11-19 · 单实例：第二次启动不再开一整套窗口
+
+问题：程序没有单实例保护。多启动一次（双点图标、开机自启和手动启动撞在一起、旧进程还在
+退出时又启动）就等于又建了一整套窗口——壁纸、dock、start、每个盒子和组件各来一份。
+
+做法：`run()` 一开始就抢一个命名内核互斥量 `Local\com.nexdesk.app.instance`：
+
+- 抢到 → 继续启动；抢不到 → **在建任何窗口之前直接返回**。
+- 互斥量随进程退出自动释放，崩溃也不会留下"另一个副本在跑"的假标记（锁文件会）。
+- 最多重试 12 × 300ms：重启时旧进程还在收尾，新进程等它 3 秒再决定，避免"启动后桌面一片空白"。
+- 实测：第一次启动 1 个进程，第二次启动后仍是 1 个。
+# 2026-11-19 · 天气层动效重做（原生 rain_native）
+
+原先所有 preset 都落到同一套 480 颗"垂直白线"：fog/cloudy/thunder 全是小雨，
+雨滴不随风倾斜、没有落地反馈、雪片是实心方块（960x540 缓冲被 2.6× 最近邻放大成砖块）。
+
+1. 先修一个真 bug：`UpdateLayeredWindow` 读的是 `buf_dib`（960x540 的小缓冲），
+   而请求的尺寸是 2560x1440 —— GDI 读越界，整层实际是空白。改成选入全尺寸 `dst_dib`
+   （直接写 `buf_bits`/`dst_bits` 本来就不需要选中），天气层这才真正可见。
+2. `Mood` 分档：Rain / Drizzle / Snow / Hail / Sand / Wind / Fog / Cloudy 各自一套参数，
+   不再全部走雨。
+3. 风改成"阵风"：全幕一条 `gust = 0.55 + 0.45 sin(0.45t) + 0.12 sin(1.6t)` 的曲线，
+   雨线沿速度矢量画（头亮尾淡），风一吹整片雨一起斜，而不是常量斜角。
+4. 落地反馈：近景雨滴/冰雹砸到画面底部时生成水花（两点向外扩散、0.34s 淡出，池上限 52）。
+5. 雪：单颗自成相位（x 用 sin/cos 双频漂移），画成径向衰减的软圆，近大远小。
+6. 雾/阴：8 个大椭圆软斑缓慢漂移 + 呼吸，叠加细弱毛毛雨；沙尘暴另加 4 团琥珀色尘幕。
+7. 雷雨：只在上方 42% 区域做一次柔和微闪（alpha≤34），不做全屏闪白——这是这个层
+   一开始就定的性能红线。
+8. 密度：雨 480→900、毛毛雨 400、雪 430/300、冰雹 450、风 170，仍远低于每帧写入预算。
+9. `examples/weather_probe.rs` 诊断程序：独立起天气层、临时置顶、指定 preset 跑 N 秒，
+   用来逐档截图验收，不碰用户的窗口。
+# 2026-11-19 · 天气层第二轮：云、积水、积雪、默认开启
+
+1. `WeatherConfig::default().enabled` 改成 true（新装/缺字段时天气层直接开）；用户配置同步置 true。
+   启动时若 enabled 就恢复原生层（日志已确认：`weather layer restored at boot ... buf 1920x1080`）。
+2. 云：阴天不再下雨，改成 3 条宽扁云带挂在天际 + 2 条高空薄云，各自不同漂移速度，呼吸式明暗。
+   雾仍是近地圆雾（低处、慢、8 团），两者形态分开。
+3. 积水：不再只在 immersive 下出现。雨/毛毛雨/冰雹时持续累积，水面线用双频正弦起伏（不是一条直线），
+   下半部更深、更暗，面上有掠过的水光短线，水面下一条细高光。雪天不积水。
+4. 积雪：雪天地面积出一层雪，雪线双频抖动（长波 + 短波 + 慢漂），越靠底部越白，雪线上撒 40 颗亮晶。
+5. `put()` 原来是覆盖写，雪堆和雪花共用底部一条带时会"挖"出半透明方洞；改成标准 source-over 合成，
+   重叠处自然叠加。
+6. 壁纸诊断：`C:\Users\Public\Pictures\Wallpapers\横版壁纸` 目录已不存在，配置里 141 张壁纸 0 张可达，
+   `pick_random_image` 返回 None，启动就不设壁纸，桌面回落到 Windows 默认图。不是配置被重置。
+## 2026-11-19 · 天气层第三轮：离屏渲染验收 + 云/积水/积雪重做
+
+1. 验收方式改掉：新增 `NEXDESK_WEATHER_DUMP=<目录>`。带这个环境变量启动时，
+   天气层窗口既不 `SetWindowPos` 也不 `ShowWindow`，一帧都不往屏幕上画，
+   只把合成结果写成 `frame-%03d.png`。此前的做法（置顶窗口 + 截屏）会盖在用户正在用的窗口上，
+   这是明确禁止的，已彻底停用。
+2. 云：`Mood::Cloudy` 重做为「平底 + 崩顶」的积云——一片宽而低的白body + 6 团高度不一的顶端
+   凸起 + 1 个受光帽，全部用 `soft_blob` 椭圆软斑叠加；顶部再压一层极淡的过曝天光
+   （alpha 34），保证任何时刻都读得出「阴天」。cloud alpha 150。
+   过程中踩到的坑：给主体描一圈略大的灰边会变成「贴纸」，在主体内侧画暗底会切成一道灰口子
+   （用户看到的"云是个圈/有洞"就是这个），最后改成纯白堆叠、不加任何描边。
+3. 积雪：`build_snow_profile()` 生成一次性的雪脊剖面（三频 + 平滑噪声，0.28..1.0），
+   每列按自己的高度堆雪 → 起伏的雪堆而不是白雾带；雪脊下 7px 有冷灰暗面；alpha 205→250；
+   底部最大厚度 0.17h。原来撒 45 颗「雪晶」在图上像撒了一层碎石，减到 8 颗。
+4. 积水：不再横贯全屏。`build_puddles()` 生成 8 个扁平水洼（贴在屏幕底部、避开任务栏高度），
+   每个水洼 = 深蓝灰软椭圆 + 3 条横向水光；原来的亮边和整条深色水带都去掉。
+5. 雪天不积水、雨/毛毛雨/冰雹不积雪；离屏模式下按 preset 预置累积量，
+   否则 3 秒的 dump 只能看到两三个像素的雪。
+## 2026-11-19 · 修「启动时把我窗口放大又缩小」+ 桌面图标还原 + 动漫风格雪/水
+
+1. 窗口被反复缩放的真凶：`dock_native.rs::cold_capture_minimized()`。它为了一张任务栏缩略图，
+   把已最小化的第三方窗口用 `SetWindowPlacement` 挪到 -32000 显示 600ms 再最小化回去。
+   每次冷启动/缩略图刷新都会把用户的窗口"弹出来又收回去"。整段已删除，最小化窗口以后只显示图标瓦片，
+   不再动任何别的程序的窗口状态。
+2. 桌面图标还原失败：`restore_desktop_icons()` 只找第一个 `WorkerW` 下的 `SHELLDLL_DefView`，
+   而图标层可能挂在后面的 WorkerW 上 → 找不到就直接 return（图标永远不回来）。改成遍历所有 WorkerW。
+3. 天气改为动漫/赛璐璐风格：
+   - 积雪：纯色平涂 + 硬边轮廓 + 雪脊下 4px 阶梯状冷灰阴影，撒少量 3px 硬边亮点；
+     去掉空气刷渐变（那是"很假、难看"的来源）。剖面不再量化成几档，避免出现台阶和缺口。
+   - 雪片：硬边白色圆片 + 右下 1px 冷蓝边，替换径向渐变软圆。
+   - 水洼：硬边椭圆，上半天空色、下半深水色，顶部一条干净的白色水线；`put` 是 BGRA，
+     之前把 (r,g,b) 直接传进去导致水洼发褐，已修正通道顺序。
+### 雪片：从"白点"改成真正的六角晶体
+- 新增近景层 `BigFlake` + `draw_flake()`：六条主臂，每条臂两对侧枝（0.46r 处 34°、0.72r 处 30°），
+  中间一个六角核，外圈一层极淡晕，避免在花纹壁纸上像贴纸。
+- 半径按缓冲区高度算（1080p 约 19～32 px），臂线宽 2 px；远景仍是小点，那是距离感，不是偷懒。
+- 近景雪花下落更慢、摆动更大、带缓慢自转（完全静止的晶体像贴图）。
+
+### 盒子缩放卡顿
+- 盒子是独立窗口，缩放时页面每一帧都收到 WM_SIZE，CSS grid 把最多 300 个瓦片（每个是 <img> 或图标）
+  重新排版，这就是"拖一下卡一下"的全部成本。
+- 改法：缩放期间把 `interactId` 置为该盒子，BoxView 用已有的 `live` 标记把网格换成一块纯色占位板，
+  抬手后再恢复真实内容；`setSize` 从 60 Hz 降到 30 Hz（每次 SetWindowPos 都会重排整个 WebView2 表面）。
+- 顺带把两次并发构建的残留进程清掉：tauri 编译本身吃 3GB 内存，多开必然 OOM 失败。
+
+### 盒子：折叠高度修复 / 自动折叠 / 锁定
+- **折叠后展开变矮的根因**：折叠态窗口高度变成胶囊高 36px，`onResized` 把这个胶囊高通过 `box_resize`
+  写回配置，覆盖了原本保存的展开高度。Rust `box_resize`/`box_resize_native` 在 `collapsed` 时只更新 `w`、
+  保留 `h`；前端本地跟随同样折叠态只补 `w`。
+- **自动折叠（全局开关）**：`BoxThemeSettings.auto_collapse`（前端 `autoCollapse`，默认关），设置页
+  「盒子主题」新增「自动折叠（鼠标经过展开、离开折叠）」。开启时：离开展开盒 350ms 后折叠，悬停折叠胶囊
+  300ms 后展开；定时器在进入/按下时清除，组件卸载时清理。
+- **锁定（逐盒）**：盒配置新增 `locked`。标题栏工具簇 🔒/🔓 切换；锁定后禁用移动、缩放手柄隐藏、禁止
+  双击/按钮折叠，悬停自动折叠与悬停展开都不生效；Rust `box_move`/`box_resize`/`box_resize_native`
+  在 locked 时直接拒绝。折叠胶囊上锁定态显示 🔒 标记。
+
+### 自动折叠首启不生效 + 展开卡顿（二轮）
+- **首启不生效根因**：勾选自动折叠时，已展开的盒子没有发生过 `pointerleave`，折叠定时器不会启动，要等手动折叠/展开一轮才进入自动态。BoxView 增加 `hoverRef` 与 settle 定时器：开关打开后，未被悬停、未锁定的展开盒 350ms 后自动折叠；悬停中的盒子交给离开事件处理。
+- **展开卡顿**：① 折叠/展开的配置写入从 300ms 几何防抖改为立即落盘，面板动画和原生窗口扩尺寸同一拍发生，不再"面板先动、窗口隔一拍再跳"；② `box_windows::sync` 先比对窗口当前尺寸/位置，已一致就跳过 `set_size`/`set_position`，消除重复 `boxes_save` 带来的冗余 WM_SIZE 与整面重排。
+
+### 标题栏 Win 化 / 天气落窗 / 任务栏透明 / Dock 媒体（三轮）
+- **设置标题栏**：去掉 macOS 红绿灯三点，改为 Windows 风格——标题居左，右侧最小化/最大化还原/关闭方形命中区，关闭悬停红底。
+- **雨天落窗飞溅失效**：原生天气层 `rain_native` 旧的 `GetTopWindow→GW_HWNDNEXT` 采样在部分机器上首个 IME 辅助窗后断链，几乎采不到真实窗口；且尺寸启发式把最大化窗口误判为全屏幽灵剔除。改为复用 `windows::weather_occluders` 的 EnumWindows 采样（按类名/穿透幽灵过滤，保留最大化真实窗口）。
+- **任务栏全透明**：`key` 模式除 XAML 层色键抠背景外，容器再叠加透明渐变（ACCENT_ENABLE_TRANSPARENTGRADIENT），消除部分残留的亚克力底罩；重申请循环同步。
+- **Dock 媒体控制重做**：三个传输键改为圆角胶囊底托 + 居中干净字形；中间键不再把播放三角和暂停双杠叠在一起，改为对称暂停双杠；新增 SDF 抗锯齿 `fill_round_rect` 辅助。
+
+### 盒子折叠位移 / 展开流畅度 / 圆角跳变（四轮）
+- **移动后首次折叠轻微位移**：独立盒子窗口原生拖拽只把位置写回 Rust 配置，本地面板 x/y 没跟着更新；下次折叠触发配置同步时面板按旧坐标跳一下。`onMoved` 现在同时本地 `patchBox({x,y})`，面板与 HWND 同位。
+- **展开动画不流畅**：① 高度过渡从 320ms 收到 240ms；② 宽度退出过渡列表（折叠/展开宽度不变，不再参与 relayout）；③ 展开后 180ms 内网格保持占位板，避开 300 项图标/缩略图与窗口放大重绘抢帧。
+- **圆角直角↔圆角扫变**：border-radius 移出过渡动画，按状态即时定值——展开 10px，折叠胶囊 18px 全圆角，动画过程中不再扫角。
+
+### 霜冻改冰晶 / 雷雨云改纹理 / 极光改光帘 / 删除落叶与彩虹（五轮）
+- **落叶、雨后彩虹下线**：Rust 侧删掉 `RainPreset::Rainbow|Leaves`（`parse` 仍把这两个旧字符串落到 `Rain`，
+  老配置不会读崩）、`Mood` 变体、粒子配额、运动与绘制分支、整段叶片绘制和 `draw_rainbow`；前端删掉
+  `FxPreset` 的两个成员、`FX_PRESET_OPTIONS` 两项、`FX_SPECIAL_PRESETS` 两项、`computeIntensity`/
+  `effectiveIntensity`/`demoIntensityFor` 的对应臂，以及不再被引用的 `sakuraPetal`。
+- **霜冻：羽毛 → 冰晶**。旧 `build_frost` 每根主枝带常量弯曲、侧枝张角 1.05~0.85 rad，形状就是蕨叶。
+  现在：① 主针完全**直线**生长，只在起点有 ±0.28 rad 抖动，中途绝不弯；② 每 4 px 在**精确 ±60°** 分叉，
+  子枝长度 = 剩余长度 × 0.5，alpha 递减，代深到 3；③ 新增**六臂冰花**核（60° 均布、起始角随机、长 5~21，
+  核上叠半径 2.5~4.5 的**六边形环**）；④ 边缘霜晕压到 30/22 上限 54，让晶体主导；⑤ 边缘种子分三档长度
+  （5~18 / 22~48 / 48~92），避免整圈长成一排同样大小的"小枞树"；⑥ 孤立闪点只留在靠边 90 px 以内。
+  单像素 + 半强度邻像素，保证线是线。
+- **雷雨云：圆团堆叠 → 噪声纹理**。旧方案把 `puff` 椭圆按排堆出来，用户判定"太假"（气泡膜）。
+  改成**预生成可平铺云纹理**：`hash01`/`vnoise`/`fbm`（4 层、横向 16 格周期，天然无缝），
+  阈值 0.46 × 2.6 得到真实空隙，叠一层 x/34、y/22 的中频细节做云边锯齿；垂直包络 `(rel*2.3)^0.55`
+  让顶部是实心云盖、到 62% 高度散尽；着色用**横向+纵向梯度做山体阴影**（光从左上），底部暗、顶面亮，
+  密度低处不压暗，形成柔和亮边。每帧两层纹理按 drift 平移混贴（后层 0.55、前层 0.86）做视差。
+  纹理按 dark/light 两套调色、两张不同种子，首次用到时才构建并缓存（避免天气层启动时卡住）。
+- **极光：光团+竖丝 → 逐列光帘**。下沿曲线 `sin(0.0055x + 0.15t)·amp1 + sin(0.015x − 0.22t)·amp2`，
+  厚度沿 x 呼吸；竖直方向 t=0 在下沿、1 在顶，`prof = 0.30(1-t)^2 + 0.70(1-t)^0.55` 让帘体到 3/4 高度仍有亮度，
+  再叠 `0.42(1-t)^16` 的锐利唇边；带状竖纹取三列平均（单像素梳齿会变成"条纹管"）。
+  **关键**：极光是自发光，不能用 source-over——新增 `add_px`/`soft_blob_add` 做加法混合（并抬 alpha），
+  否则亮绿叠在壁纸上会变成灰烟。另加 9 枚大半径加法辉光做"天空发亮"，下沿辉光稀疏化（x%24）避免累加成
+  第二条亮线；第二层只做低增益雾，不加唇边，两层边缘不再交叉。
+- **离屏帧**：`.tmp-shot\d51`–`d57`（frost/thunder/aurora）。探针 960×540 dump，不改桌面。
+
+
+### 雷雨遮挡关系 / 霜冻照照片重做 / 极光修 bug 与虚无化（六轮）
+- **雷雨：遮挡关系修正**。旧代码把闪电画在降水粒子之后、通道从 `y=0` 起笔，等于「云上一条线、雨下一条线」全反了。
+  现在 `draw_lightning()` 从降水块里抽出来，放进**天空层**（云层之后、`sky_mask` 擦除之前），起点落在
+  云底内部 `y0 = h*(0.19+0.05|sin|)`，终点 `0.70h`；沉浸模式下会和其它天空元素一起被窗口遮罩正确擦掉。
+  云与雨的前后关系因此成立：闪电自云中劈出，雨丝压在通道之上。
+- **雷雨：通道重画**。原实现是等分正弦抖动，出来是锯齿轮廓（像折线图）。改为**不等距折线**：节点纵向步长
+  `0.45+1.15*h` 随机，横向幅度从云底最大向地面收紧，转角处做加法辉光（光池在折点）；通道三层（白心 / 侧亮 / 上沿），
+  靠近云的一段更粗、末端收成发丝；侧向分叉三条，长度 3–7% 高度、角度浅，很快衰减。
+- **霜冻：先查真实微距照片，再重做第四版**。结论三条：① 真实窗霜是**银白冷调**；② 是**成片的冰壳**（乳白、有厚度），
+  不是雾也不是砂；③ 结构上是**极细的晶界丝网 + 少量羽状枝晶**，并且枝晶长在冰里，不浮在空玻璃上。
+  据此三层构建：`dens` 覆盖场（大尺度 fbm + 中尺度 fbm + 边缘加权）→ **冰体**（`116→138` 基值 + 中/细两级噪声做厚度，
+  上限 208）→ **晶界丝网**（ridged noise `1-|2n-1|` 三个尺度，`r^6/r^4/r^4` 细化成线）→ **羽枝**（`d>0.62` 的密集区里
+  3–6 根长度 12–26 px、±60° 带须的主肋）→ 六臂核（仅 `d>0.34`，不再散落空玻璃）→ 闪点。
+  另加**松散颗粒**：`0.16<d<0.30` 时按细噪声零星长粒，把生硬的边界变成结霜前缘的毛边。
+  颜色由暖奶油 `(255,236,214)` 改为冷白 `(255,249,238)`。
+- **极光：两个致命 bug + 虚无化**。① `blur_rgb` 滑动窗口**原地写回**，累加器减到的是自己刚写出的值，两趟后整幅归零 ——
+  这就是极光「一直不出图」的真因，改为每趟从副本读、向 `buf` 写；② dump 模式仍 `collect_occluders()`，
+  桌面窗口把 `occl_mask` 铺满、天空层被整片擦掉，加 `dump.is_none()` 守卫。
+  出图后按「虚无缥缈」调：高空薄雾 `58→34`、竖纹幅度 `0.32→0.48`、帘体逐像素加 `fbm` 有机调制
+  `a *= 0.42+0.72*nz` 把光带打散成一片一片的光，增益 `268/172→312/196`、帘厚 `0.34/0.26→0.38/0.28`。
+  现在没有硬边、没有平板感，光是一团团浮在暗天里。
+- **离屏帧**：`.tmp-shot\d70`–`d82`（frost / thunder / aurora）。`NexDesk.exe` 已按此版重建。
+
+
+### 沉浸真正生效 / 霜冻毛玻璃 / 雷电极光重画 / 任务栏实测结论（七轮）
+- **沉浸不盖窗口：真因不是 z-order，而是降水没有按遮罩裁**。旧逻辑只把**天空层**（云/极光/沙雾）按 `sky_mask`
+  擦掉，降水粒子与霜层完全不裁，于是雨丝直直画在浏览器窗口上——实测截图里「沉浸失败」的本体。
+  新增 `erase_occluded()`（按 `sky_mask` 逐像素整 4 字节清零），只在沉浸模式跑两趟：降水粒子画完、落地涟漪之前，
+  以及 `draw_frost` 之后。窗口顶边另加**溅射**：粒子记录 `prev_y`，若 `gx` 落在某个 occluder 的 x 区间内且
+  `prev_y < top <= y`，就在 `(gx, top-2)` 压一个 `Splash` 并把粒子重置回屏幕上方，溅点刻意留在一格矩形外，
+  因此不会被擦除。
+- **沉浸↔壁纸层切换不即时**：`rain_loop` 原来只有 `immersive` 分支会 `SetWindowPos(HWND_TOP)`，切回壁纸层
+  没有任何代码把它**放下去**，层就停在前台——两种模式看起来一模一样，必须重开天气层才复位。改为记录
+  `last_immersive`，模式一变就把 `last_z` 提前 10s 立刻重排；非沉浸时取 `FindWindowW("Progman")` 作参照窗，
+  `SetWindowPos(hwnd, desk, … SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW)`，把层插到桌面之上、
+  所有普通窗口之下。
+- **霜冻改「毛玻璃 + 分形雪花」**。用户否掉的是「白 alpha 遮罩」，要的是玻璃质感。`build_frost` 整段重写：
+  先按注册表壁纸（`HKCU\Control Panel\Desktop\WallPaper` + `WallpaperStyle`）以 Fill 规则缩放，再做可分离 box blur
+  （两趟≈高斯，`radius=(bw/90).max(6)`）得到**模糊壁纸**；冰体 `cov=(0.44+0.22*v+0.22*edge).clamp(0.22,0.84)`，
+  颜色= `blurred*(1-milk)+冷白*milk`，`milk` 由大/中尺度 fbm 与 1.45px 细颗粒调制——乳白但不糊。
+  雪花用 `fstamp/frib/flake` 递归画**六臂分形**：主轴每 `steps/3` 分 ±60° 子肋，子肋再分一级，alpha 沿线衰减；
+  大朵 `dmax=2`、小朵 `dmax=1`；放 10 朵在左右两侧、1.45×半径做拒绝采样避免叠成一团，中间补 2 朵小的，全屏闪点。
+  踩过的坑：整屏 `ridged noise` 细网（周期 7px）出来是「苔藓/迷宫」，删掉换细颗粒才对；`put()` 参数序是 **b,g,r,a**。
+- **雷雨：形状与分叉**。① 主干节点横向位移原来不受纵向步长约束，云底附近一步能横跳 40px 而只下降 5px，
+  出图是一条横贯云顶的虚线——现在 `dx` 夹在 `±dy*1.35` 内，每一段都必须是「往下走的折」。② 分叉重写为固定
+  五条，位置 0.36/0.44/0.58/0.72/0.84、长度 6–15% 高度、左右交替；侧枝斜率 20–38° 且带回归项
+  `vx += sin*0.26 + (slope-vx)*0.22` 并夹 ±0.85，保证始终「落大于横」；侧枝每 4px 加淡蓝光池，alpha 沿长度 `(1-q)^0.75` 收。
+- **极光：加色**。新增 `aurora_color(t, warm)`：下沿氧绿 `(86,236,168)` → 中层氮青 `(62,214,208)` →
+  高空氧紫 `(176,138,238)` → 顶缘品红 `(232,122,198)`；`warm` 由 fbm 给出，让部分柱带粉调。
+  上帘 `tt = t + 0.40`，因此两条帘分别读成「低空绿」与「高空紫粉」，薄雾也走同一调色板（`0.18+0.42*fy`）。
+- **任务栏「全透明」：本机实测结论（不可达，已改行为）**。写了两支诊断 example 逐项实测：
+  `SetWindowCompositionAttribute` 四态 × flags/color 六变体共 48 组，对 `Shell_TrayWnd` 与
+  `Windows.UI.Composition.DesktopWindowContentBridge` 全部「返回 1、像素零变化」（对 bridge 更是 E_INVALIDARG）；
+  `DwmSetWindowAttribute(38)` 四种 backdrop（none/2/3/4）对 tray 接受、对 bridge E_INVALIDARG，条区均值
+  `63,63,63 → 63,63,63` 一字未变；`SetLayeredWindowAttributes` 色键把条区变白；只裁 bridge 或 tray+bridge
+  都是「壁纸直通、图标全无」。结论：该 build 把**底色与图标画在同一张 XAML 合成面**，进程外只能整层连图标一起去掉。
+  既然「不要影响任务栏图标」是硬约束，`key`/`hidden` 不再裁剪：恢复整条任务栏、保留图标，并返回说明；
+  前端选项与提示同步改成「全透明(保图标 · 本机待系统开放)」，把 48 组实测写进提示，不再假装能做到。
+- **离屏帧**：`.tmp-shot\d95`–`d99`（frost 迭代链 / thunder 分叉迭代）、`e00`（雷雨终帧）。`NexDesk.exe` 已按此版重建。
+
+### 开机启动改计划任务 / 混音器行不再假装空闲（八轮）
+- **开机启动为什么一直失败**：查注册表 `HKCU\...\Run`，`NexDesk` 这个值**根本不存在**；而代码里写的字符串是
+  `format!("\\\"{exe}\\\"")`，在 Rust 里等于 `\"C:\...\NexDesk.exe\"`（字面带反斜杠的引号），就算写进去
+  Windows 也解析不出可执行路径。更根本的是本程序要求管理员权限，Run 键是由 explorer 以**未提权**身份启动的，
+  要么静默失败、要么在登录时就弹 UAC——两者用户都只会说“没启动”。
+  所以改成**登录计划任务**：`schtasks /Create /TN NexDesk /TR "<exe>" /SC ONLOGON /RL HIGHEST /F`，
+  由任务计划服务用高权限令牌拉起，不弹 UAC。关闭时 `/Delete /F`；`autostart_get` 改为 `/Query`。
+  另外启动时跑一次 `autostart_refresh`：若任务存在，就用当前 exe 路径重写一次，避免重建/移动 exe 后指向旧路径。
+  旧的 Run 值在每次写入前顺手清掉。
+- **混音器里看不到浏览器**：用 `mixer_dump` 实测——Edge 播着音频时后端**是**能看到 `msedge` 这一行的，
+  但所有非系统会话的 `GetState` 都答 `ApplicationSilent`，`IAudioMeterInformation` 的峰值也读成 0，
+  于是每行都按“空闲”渲染（`.mix__row--idle` 只有 0.48 不透明度），看上去就像浏览器根本没出现。
+  系统自带的混音器并不猜“是否在响”，有会话就按正常强度列出，这里改成同一口径：未静音的活会话一律按活动行显示，
+  并给 `IAudioMeterInformation::GetPeakValue` 留了峰值判断（真读到非零时优先用它）。
+  顺带修了跨设备去重：同一会话在另一端点上是“活动”时，要覆盖掉先前的“空闲”记录，否则一直是灰的。
+
+### 屏蔽可以只针对一个窗口（九轮）
+- **问题**：`dock.json` 的 `blocked` 只存 exe 路径，而 `running_apps()` 在枚举时按 exe 过滤，所以
+  对桌面歌词右键「屏蔽此应用」等于把整个 DadaMusic 从 Dock 里抹掉——主程序图标也没了。
+- **数据模型**：屏蔽项现在有两种形态：`<exe>`（整个应用）与 `<exe>|<窗口类名>`（只这一个窗口）。
+  匹配函数 `entry_matches(entry, exe, cls)` 统一处理；`unblock_app` 传窗口项只删自己，传 exe 则连带清掉该程序的窗口项。
+- **身份来源**：`RunningApp`/`NativeRun` 增补 `cls` 字段（窗口类名）。同一程序的两个窗口共用 exe、但类名不同，
+  这就是「只屏蔽其中一个」能成立的依据。
+- **交互**：右键 Dock 运行图标的「屏蔽此应用」现在先看该 exe 在条上有几个窗口——多于一个就写 `exe|cls`（只藏这个窗口），
+  只有一个才按整个应用屏蔽，避免单窗口程序被写成永远等不到 ⁄ 的窗口项。
+- **设置页**：屏蔽列表按条目渲染，`exe · 整个应用` / `exe · 仅隐藏窗口 <class>`，解除时把整条原样回传。
+- **顺手修复现状**：你现在的 `blocked` 里是 `<ProgramFiles>\DadaMusic\dadamusic.exe`（整应用），已备份为
+  `nexdesk-dock.json.bak-blockfix` 并清空，主图标会回来；新版本里对歌词那个图标再屏蔽一次即只藏歌词。
+
+### 霜冻改成“玻璃上的凝结”（十轮）
+- **方向**：用户指出真实窗霜的主体是**玻璃**——阳光透过毛玻璃很好看，且凝结是缓慢形成的，不该是一堆摆上去的白色雪花。
+  所以 `build_frost` 的主权重从「晶体」挪到「玻璃」，晶体退成极淡的沉积。
+- **玻璃层**：模糊壁纸 → 乳白遮罩 `milk=0.40+0.13*v+0.10*grain+0.10*cov`（比上一版更厚、更均匀）→ 暖色阳光叠加
+  `sun = exp(-(((sx-0.20)*1.45)^2 + ((sy-0.12)*1.80)^2))`，`warm = 20*sun*(0.30+0.70*cov)`，
+  按 BGRA 分别加到三通道（红多蓝少），让冰面透出阳光的暖调，而不是灰塑料。
+- **晶体改为独立掩膜**：`crys: Vec<u8>` 单通道，`crib` 沿长度衰减 `1-0.42t`、子肋在 `t<0.85` 才分叉；
+  画完先 `blur_mask(r=2)` 再 `blur_mask(r=1)` 两趟可分离盒模糊，**软化到看不见硬边**，然后才叠回玻璃：
+  提亮 `k=(c*0.42).min(0.42)`、透明度 `+c*72`。数量 16 朵（2 大、3 中、其余极小）+ 中间 3 朵点缀，alpha 74–108。
+- **边缘扇状生长**：真窗霜从窗框往里长。新增 16 组「风扇」：随机取四条边之一、沿边随机点，向内侧发 5 条长短递减的肋
+  （`len=bw*0.020..0.058`、alpha 58–84），一并进掩膜再模糊——这是让画面读成“缓慢凝结”而非“撒粉”的结构。
+- **闪点**：密度从 `bw*bh/2200` 降到 `/6000`，alpha 196，避免变成糖霜。
+- **离屏帧**：`.tmp-shot\e01`（首版毛玻璃+极淡雪花）→ `e02`（再降对比、加阳光）→ `e03`（补边缘扇状生长，终帧）。
+
+### 沉浸模式不能“擦干净”（十一轮）
+- **现象**：开了沉浸，屏幕上什么都没有。
+- **原因**：上一轮为了「不盖窗口」，把落在窗口矩形里的降水**整像素清零**（`erase_occluded` 写 0）。
+  只要有一个最大化窗口，遮罩就铺满整屏，于是整幅降水被擦光——用户看到的不是“克制”，是“没有”。
+- **改法**：不清零，改成**降强度**：被窗口覆盖的像素四通道同比缩到 `OVER_WINDOW = 0.45`（缓冲是预乘 alpha，
+  所以颜色必须跟 alpha 一起缩，否则会透出白边）。这样沉浸层仍然浮在窗口之上、雨丝看得见，
+  但只有 45% 强度，读内容不受影响；窗口顶边的溅射与积水仍在。
+- **可调**：想更明显把 `OVER_WINDOW` 提到 0.7~1.0；想更淡就降到 0.3。
+## 第十二轮 · 设置改动即时生效 + 标题栏按钮并入玻璃风
+
+- 新增后端命令 `settings_live_apply`：从内存里的 FX 配置推给所有天气表面（`fx_apply(..., refresh_surfaces=false)`，只换参数不重摆窗口，所以拖滑杆不闪），再 `native_request_config_reload()` 让 Dock 重新排版条带，最后按 `config.taskbar_accent` 重新断言任务栏模式。
+- `App.tsx` 统一入口：监听 `cfg / fxPreset / overlayMode / fxStart / fxEnd / taskbarMode / hwAccel / pauseFs / pauseBattery / boxTheme`，变化后 180ms 去抖调一次 `settings_live_apply`，首次渲染跳过。此前每个页面各自调重应用，漏一项就得重开设置窗口。
+- `config_set`（换壁纸/视频根目录）保存后补 `repaint_native_surfaces()`，序列改变立刻反映到壁纸层与启动台。
+- 标题栏三个按钮重做：从 46px 满高方块（Windows 深色 chrome 观感）改为 30×30、9px 圆角玻璃片，6px 间距、10px 右内边距；hover 提亮 + 描边，close hover 走低饱和珊瑚红而不是 `#e81123` 硬红，active 轻微缩放到 0.94。light tone 下另有白色半透明覆盖，保证暖色玻璃界面上是浅色胶囊而不是黑块。
+
+## 第十三轮 · 沉浸为什么一片空白（真因不是 z-order）
+
+现场证据：`NexDeskWeather` 窗口存在、可见、2560×1440、未被 cloaked，但渲染线程 `z-raise` 日志里的 hwnd 与系统枚举到的窗口句柄不是同一个；被反复 `SetWindowPos`/`UpdateLayeredWindow` 的那个 hwnd `IsWindow=false`（早已销毁）。也就是说：旧的渲染线程没退出，新的窗口没有人在画。
+
+- 真因：`RainOverlay::stop()` 只把共享的 `running` 置 false 后直接 detach 线程，随后 `start_overlay()` 又把同一个 `Arc<AtomicBool>` 置回 true。旧线程还没来得及看到 false 就又被"续命"，于是继续往已 `DestroyWindow` 的句柄上画帧；新窗口本身没有任何循环在刷新，自然全透明。
+- 切模式会走 `fx_set_config → fx_apply → show_surface_windows`，正好触发一次 layer 重启 —— 所以"壁纸层有雨、一按沉浸就什么都没有"。
+- 修法：每次 `start_overlay` 分配新的 generation 旗标（旧线程只认自己那一代，必退），并给渲染循环加自愈：每秒 `IsWindow(hwnd)`，窗口没了就 break，不再对死句柄画帧。
+- 第二个叠加因素：全屏应用在前台时 suspend 会 `SW_HIDE` 整层。壁纸层这样省电合理，但沉浸的语义就是盖在应用之上，所以 immersive 分支现在忽略 fullscreen 暂停（电量暂停仍然生效）。
+- z-order 侧：实测本机正常窗口带里，天气层上方只有 4 个普通窗口（其余 59 个是 topmost），即 `HWND_TOP` 本身是有效的；之前"以为是 z-order 问题"是被死句柄误导。抬升时加了 `AttachThreadInput`（后台进程改 z-order 会被前台锁静默忽略），只记一次 `z-raise` 日志。
+- 诊断工具：`examples\zprobe.rs`（测后台进程能否改自己 z-order，并输出上方 topmost/normal 数量）、`examples\zprobe_paint.rs`（用 UpdateLayeredWindow 画一块半透明红验证合成链路）。结论：独占全屏游戏在前台时任何普通层都不会出现，这也解释了全屏场景"看不见"。
+
+## 第十四轮 · 启动台/设置"点了没反应"：不是窗口逻辑，是整实例没有 WebView 窗口
+
+现象：点 Dock 启动台按钮、右键 Dock 菜单、托盘"显示 NexDesk"，全部无声失败；日志统一是
+`start toggle / menu / flyout: w.hwnd() failed, aborting show`。
+
+实测（P/Invoke `EnumWindows` 按 pid 枚举）：坏实例 pid 22164 只有 Dock、DockPreview、DockTip、
+NexDeskWeather、DisplayWatch、Hotkeys、ime、tray_icon_app、`Tao Thread Event Target`，
+**一个 `Tauri Window` 都没有**（连日志里刚打印 "box window: created" 的盒子和时钟窗也不在）。
+`w.hwnd()` 返回 `the underlying handle is not available` 是 tao 在"创建消息还没落地/句柄拿不到"时的文案，
+也就是说这些 WebView 窗口在管理器里存在、在桌面上不存在。
+
+对照：干净重启后的同一份二进制，窗口清单里 `NexDesk`×2、`NexDesk Start`、`NexDesk 盒子 桌面`、
+`NexDesk clock` 全都在，`health: 5 webview windows, all handles ok`。
+所以这不是窗口绘制逻辑的回归，而是**启动竞态**：上一个实例（或它的 WebView2 环境）
+还没退干净，新实例拿到 mutex 后去建 WebView2，整批建窗全部"报成功但不落地"。
+
+修法（`src-tauri\src\lib.rs`）：
+1. `single_instance_guard` 重试窗口 12×300ms → 20×300ms；**只要经历过重试**才拿到 mutex，
+   再补 2500ms 让旧进程丢完 WebView2 环境，并打一行 `guard: previous instance released the mutex, settled +2500ms`；
+   6 秒仍被占则打 `guard: another instance still holds the desktop — exiting` 后退出。
+2. 新增启动体检：+6s 遍历 `webview_windows()` 逐个 `hwnd()`，输出
+   `health: N webview windows, all handles ok` 或
+   `health: ALARM ... no HWND for [...] — this instance cannot open those windows; restart NexDesk`。
+   以后再出现这种"活着但点不开"的实例，日志第一眼就能定性。
+
+顺带（`rain_native.rs`）：沉浸抬 z-order 的 `AttachThreadInput` 在当前前台是全屏独占程序时跳过
+（`suspend::REASON_FULLSCREEN`）——那种情况下层本来就不可合成，借前台线程输入队列只会多一个卡死别人的机会。
+
+## 第十五轮 · 沉浸不该覆盖窗口：窗面清零，只留落沿与沿边流下的水
+
+用户反馈："沉浸就只是让雨落在窗口上而已，不要遮挡窗口。"
+
+问题在 `rain_native.rs::erase_occluded`：上一轮为了让"整屏被一个最大化窗口盖住时沉浸不至于什么都看不见"，
+把窗口矩形内的降水**保留 45%**（`OVER_WINDOW = 0.45`）。实际观感就是整个窗口正面糊了一层半透明的雨膜 ——
+窗口自己的像素被压暗、被雨丝盖住，正是"遮挡窗口"。
+
+现在的语义按物理来：雨在窗外，落在窗口上沿、从下沿滴下来，窗面本身一个像素都不碰。
+- `erase_occluded` 改为把窗口矩形内的像素**整块清零**（不再缩放 alpha）。天空、地面、降水全部被清掉。
+- 窗口上沿的火花不再当场 `put`（那样会被随后的清零一起抹掉），改为塞进 `splashes` 队列——
+这一批是在清零**之后**才画的，所以"雨打在窗口上沿"能留下，而窗面依然是干净的。
+- 下沿滴水本来就生成在 `ry + rh`（矩形之外），不受清零影响。
+- 图层仍是 `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`，点击直接穿透到下面的窗口。
+
+顺带记一笔：这轮之前，沉浸的雨丝在窗口正面按 45% 铺满，是唯一一处"看得见但不对"的地方；
+现在窗口区域只剩三样东西：上沿的溅点、下沿的水线、桌面空隙里的雨。
+
+## 第十六轮 · 天气层开关"开一秒就没了"：遮罩在首帧之后才生成
+
+现象：点「开启天气层」能看到一秒钟，然后干干净净；「预览天气效果」同样什么都看不到。
+
+原因在 `rain_native.rs::rain_loop`：`occl_mask` 初始化是全零，第一次真正采样要等到循环里
+`last_occ` 的 400ms 节拍。也就是说图层开头约 0.4–1 秒是"没有遮罩"的版本 ——
+云层、地面、全强度雨丝压在每一个窗口上；遮罩一落地，窗口矩形被处理掉，画面就"没了"。
+用户读到的正是"开启和关闭能看到一秒，然后没了"。
+
+修法一：`occl_mask` 在进入循环前就用 `collect_occluders()` 建好（headless dump 仍留空掩码），首帧即正确。
+修法二：`erase_occluded` 从"整块清零"改成**只留雨滴的亮核**（`alpha >= 170`）：
+- 整块清零 → 窗口干净但雨也没了（上一轮的样子，"沉浸就是什么都没有"）；
+- 保留 45% → 整面窗口糊一层半透明雨膜（"把窗口盖住了"）；
+- 保留亮核 → 雨滴还在窗口上看得见，但只是一颗颗像素点，没有长尾、没有软边、没有雾。
+云、地面、积水在窗口矩形内依旧整块清掉（那才是真正"挡窗口"的部分）。
+窗口上沿的溅点、下沿的水痕不受影响，它们本来就画在矩形之外 / 清零之后。
+
+预览按钮走的是 `fx_set_config`（`followWeather=false`、强度 0.45），和开关同一条链路，因此一起恢复。
+
+## 第十七轮 · 真正的病根：天气层根本不在最上层（z-order 被 Windows 拒绝）
+
+现象串起来：开关"开一秒就没了"、预览"预览不出来"、雨"只有屏幕顶部一毫米、下不下来"、沉浸"什么都看不到"。
+前两轮一直在改遮罩和雨滴回收，但截图逐像素比对给出了另一个结论：窗口区域内**一秒内变化像素 = 0**，
+而桌面空隙里有几十处变化 —— 雨确实在画，只是画在了应用窗口**后面**。
+
+证据链：
+1. `z-raise: hwnd=0x… idx=61..82`：图层首次抬升后，在 z-order 里仍有 61~82 个窗口压在它上面。
+2. 现有抬升是 `SetWindowPos(hwnd, HWND_TOP, …)` + `AttachThreadInput` 借用前台队列，450ms 一次。
+   后台进程没有前台权，这个调用返回 TRUE 但**什么也不做**（topmost 位始终没置上）。
+3. 桌面端老注释写着"HWND_TOP，不要 TOPMOST，雨要盖住普通窗口但待在任务栏下面" ——
+   这句话前半句在 Windows 上不成立：普通带内"置顶"是前台进程的特权。
+
+修法：**在创建窗口时就把 TOPMOST 位带上**。
+- `CreateWindowExW` 的 ex 加上 `WS_EX_TOPMOST`（0x8 —— 注意不是 0x80000，那是 LAYERED；
+  同样的常量错误这一轮在 `weather_occluders` 里也修过一次）。
+- 创建发生在任何人能派发输入事件之前，窗口管理器直接把它放进 topmost 带，之后任何普通窗口都不可能再压住它。
+- 450ms 的抬升逻辑改成"只自检 topmost 位还在不在"，不再每 450ms 去借别人线程的输入队列。
+- 壁纸层模式（`overlay_mode = wallpaper`）仍然创建在普通带：band 在创建时就固定，改不回来，
+  所以 `沉浸 ↔ 壁纸层` 的切换改成**重建图层**（`rain_native::rematch_display`），
+  否则离开沉浸后它还会浮在所有窗口上面，而进沉浸时又永远抬不上去。
+  `RainOverlay` 新增 `mode_now`，`sync_rain_from_fx` 比对后重建并打日志 `weather: mode switch → rebuilt layer`。
+
+同一个改动带来的两个副作用，一并处理：
+- 图层现在压在任务栏和 Dock 之上。天空/地面/积水是"板子"，会糊住托盘图标，所以
+  `collect_occluders` 把任务栏那一条（`weather_occluders` 只报高度不报矩形）补成一个遮挡矩形，
+  与窗口矩形同等对待。雨丝不受影响 —— 雨点落在任务栏上是雨，不是板子。
+- 雨滴在窗口正面**不再做任何裁剪**。`erase_occluded` 现在只服务霜冻：霜冻是一整张玻璃，
+  盖住窗口就是盖住窗口，该裁；雨滴是 1–2px 的线，盖不住任何东西。
+  这同时干掉了本系列里两个互相矛盾的结论（"什么都没有" / "把窗口盖住了" / "只有亮核"）。
+
+实测（`NexDesk.exe` hash `A36429F8…`，pid 5228）：
+- 天气层 ex = `0x80800A8`，topmost=True，`z-raise: idx=25`。
+- 两帧间隔 130ms 逐点比对：左栏 75、右栏 429、中部 726（此前全是 0），桌面空隙 151。
+- 截图里雨丝同时落在壁纸、豆包窗口、WeGame 窗口和任务栏上，窗口内容清晰可读。
+
+## 第十八轮 · 把两种模式的差别收成一句话
+
+用户给的判定标准：**沉浸和默认的差别只有一条 —— 沉浸的雨会落在窗口上，窗口上沿有溅点、下沿有滴水；两种模式都不遮挡窗口。**
+
+对照现有实现，两条都对得上：
+- 遮挡类的东西（云层、雾、地面水、霜冻）只在"板子"里，沉浸下按窗口矩形整块裁掉；
+- 雨滴是 1–2px 的线，不裁，所以"落在窗口上"看得见、挡不住字。
+
+但 `壁纸层` 的定位一直是错的，而且错法和上一轮同源：
+- 代码写的是 `SetWindowPos(hwnd, progman, …)`，注释读成"排在 Progman 之后 = 贴着桌面"；
+  实际上 `hWndInsertAfter` 的含义是"放到这个句柄**下面**"，字面意思就是钻到壁纸后面。
+- 更根本的是：后台进程改 z-order 会被拒，所以这句多半根本没生效，图层停在创建时的位置 ——
+  普通带最上面，也就是**压在所有应用窗口之上**。于是"默认"看起来和沉浸只差溅点/滴水，
+  正是"两种模式看起来一样"的来源。
+
+改法：锚点换成"当前坐在桌面正上方的那扇窗"（`GetWindow(progman, GW_HWNDPREV)`），
+插到它下面 —— 这是唯一一个"在壁纸之上、在所有应用之下"的位置。
+并加一次性日志 `z-desk: hwnd=… idx=…`，两边模式都能在日志里看到图层最终落在第几层。
+
+顺带说明：`NexDesk.exe` 需要管理员权限，工具侧（非提权 shell）无法代为启动，
+所以这一版是换好二进制 + 留给你双击启动。
+
+## 第十九轮 · 窗口是"挡雨的东西"，不是"屏幕"
+
+用户判定："是落在窗口顶部，而不是窗口上。你不要影响窗口内容。现在窗口内也下雨，这明显不对啊。
+之前做的窗口顶部水花和底部滴水的效果呢？"
+
+上一轮我把雨滴的裁剪整个撤了，赌"雨滴是 1–2px 的线，挡不住字"。方向就是错的：
+沉浸的雨是**落在窗口上沿**（窗口是个立体物件，雨打在你眼前的窗口边框上），不是把雨斜投影到窗口玻璃上。
+窗口内容必须一动不动。
+
+改法三条：
+1. 降水重新进遮挡表：`erase_occluded` 在 precipitation 之后整块清空窗口矩形（天空/地面本来就更早清）。
+   窗口正面回到"完全干净"，字一个像素都不受影响。
+2. 上沿水花重做。旧版是三个 2px 点、alpha 130，压在深色窗口上根本看不见。
+   现在是一颗常亮的核（alpha 230）+ 左右横向跑开的火花 + 两粒向上溅起的水星，统一按 0.34s 衰减；
+   触发量改成按上沿宽度算（`dt * intensity * (4 + rw * 0.012)`，1982px 的窗口约 6 个/秒），
+   雨滴穿过上沿的那一刻再加一次（概率 0.15 → 0.3）。池子上限 52 → 90。
+3. 下沿滴水之前"消失"的真正原因：滴水像素画在遮挡清理**之前**，被同帧清掉了。
+   现在只保留物理推进，像素挪到清理之后、和上沿水花同一段画；`z` 字段存生成高度，
+   从下沿往下 64px 内渐隐（旧公式按屏幕高度衰减，窗口底边在 1300 左右时 alpha 只剩 20，等于没有）。
+
+预期观感：雨在窗口四周的桌面上正常下；落到窗口上沿就"停下"并溅起水花；窗口正面干净；
+下沿每隔一会儿掉几滴水下来。
+
+## 第二十轮 · 深度关系定死：天气层在窗口下面
+
+用户一句话定了模型："本身天气层就在窗口下边，根本就不会挡住窗口，沉浸模式只是读取窗口位置和大小，
+在顶部和底部加效果而已。"
+
+这条把前面十几轮的"遮罩/裁剪"全部证伪了：根本不需要算遮挡。
+天气层是雨所在的那一层深度，应用窗口在它**前面**，合成器天然就把窗口盖在雨上；
+窗口矩形只有两个用处 —— 上沿画水花、下沿画滴水。所谓"沉浸"就是这两个边缘效果，仅此而已。
+
+于是删掉：
+- `build_occluder_mask` / `occl_mask`（每 400ms 扫一遍全屏 2M 像素再逐帧清零，纯浪费）；
+- `erase_occluded` 及其两处调用（降水后、霜冻后）；
+- 上一版把窗口矩形里降水和天空全部清掉的那套逻辑（它让窗口正面干净，但代价是整层都要算遮挡）；
+- `WS_EX_TOPMOST`：窗口不再创建在 topmost 带 —— 这才是"窗口内也下雨"的真正来源（上一版把图层抬到了应用之上）。
+- 沉浸↔壁纸层的"重建图层"（band 不再随模式变化，edge 效果跟着 flag 实时开关）。
+
+保留并加固：
+- 两个模式共用一条定位规则：**桌面之上、所有应用之下**。锚点是"当前坐在 Progman 正上方的那扇窗"，
+  插到它下面。
+- 这条定位在**创建时立刻做一次**，不再等循环里的 450ms 节拍。刚创建的窗口在普通带最上面 ——
+  也就是压在所有应用之上 —— 那 0.45 秒的"雨糊在窗口上"正是"开一秒就没了"的最后一层来源。
+- 上沿水花（核 alpha 230 + 左右火花 + 向上水星，0.34s）落在窗口上沿**之上 1–9px**，也就是桌面可见的那条缝里；
+  下沿滴水从窗口下沿往下掉，64px 内渐隐。两者都在窗口外的可见区域，所以"看得见"。
+
+日志：`z-desk: hwnd=… idx=… immersive=…`（idx 越大越靠下；贴着桌面时应该是几十而不是 1x）。
+
+## 第二十一轮 · 雨滴在窗口上沿"用完就没了"，窗口下方不下雨
+
+用户判定（附截图）："顶部的水花和底部的滴水呢？并且窗口正下方不应下雨，因为被窗口挡住了，当然，只改沉浸模式的效果。"
+
+两个独立问题。
+
+**一、上沿水花其实一直在生成，但画到了窗口里面（被窗口挡住）。**
+`y: (top - 2.0) / ky` —— 方向反了。映射是 `buffer = screen * ky`，所以要把屏幕 y 换算进缓冲是 `* ky`，
+而 `/ ky`（ky≈0.75）把 112px 的上沿算成了 149px，也就是窗口内部约 85px 处：水花一直在画，
+一直躲在窗口后面。改成 `(top - 2.0) * ky`。
+
+**二、雨滴穿窗继续往下落，所以窗口正下方一直在下雨。**
+上一版让雨滴"穿过"窗口（以为合成器会遮住），但合成器只遮窗口**后面**，遮不住窗口**下面**。
+窗口是雨所在那一层深度里的障碍物，正确行为是"打到上沿就用完了"：
+- 雨滴进入任何窗口的 x 范围且已到下沿或更靠下 → 判定为被窗口吃掉（`spent`），归还天空重新落；
+- 恰好跨过该窗口上沿的那一帧 → 先记一次水花（概率 0.55，上沿在屏幕最顶上时跳过，避免 y=0 出现一条火花线）；
+- 因此窗口下方那一条不再有雨，只剩"下沿滴水"。
+
+只改沉浸：`cfg.immersive` 为假时整段跳过，壁纸层行为完全不变。
+
+## 第二十二轮 · 模式切换看得见、拖窗口不重下雨、水花加大 + 底部积水后滴水
+
+用户三条（只针对沉浸，两种模式都不许碰窗口内容）：
+①普通/沉浸切换后天气无法直接预览；②沉浸下移动窗口，雨又开始下了；③顶部水花再大一些，底部要"先有一点积水再滴水"。
+
+**一、切换模式后看不到天气。**
+定位链路查了一遍：`changeOverlayMode` 只写 `overlay_mode`，`fx_apply` → `sync_rain_from_fx`
+只做 `set_params`（不重建图层），z 序实测天气层仍贴着桌面（`idx=304`，正上方是自家 Dock/clock）。
+问题不在"图层被杀"，而在"没人在切换后去确认它还看得见"。于是补了两层：
+- 新命令 `weather_layer_reassert`：显示图层 + 按桌面锚点重放 + 若图层已停且 `weather.enabled` 为真则重启；
+  前端 `changeOverlayMode` 写完配置立刻调用，切完就是可预览的。
+- 循环自愈：450ms 节拍直接校验"我是不是 Progman 正上方那扇窗"，不是就重放（`z-desk repair` 日志，最多 6 次）。
+
+顺带修掉一个真 bug：上一版定位里 `after` 在"已经正确"时会退化成 `desk`，而 `SetWindowPos(hwnd, desk)` 的语义是
+"放到 desk **下面**"，于是每 450ms 有一拍把图层塞到壁纸后面再捞回来 —— 一闪一闪的。现在正确位置直接跳过。
+
+**二、拖窗口时雨又下起来。**
+原因不是"没有遮挡模型"，而是**采样滞后**：`EnumWindows` 每 400ms 才做一次，拖动时窗口一帧能跑几十像素，
+期间用的是旧矩形，雨滴从那几帧的空隙里漏了下去。
+- `weather_occluders()` 的 JSON 里加了 `hwnd`；图层记下来，**每帧**对这十几个句柄做 `GetWindowRect`
+  （几微秒），矩形永远是最新的；`EnumWindows` 仍然 400ms 一次，只负责"哪些窗还在"。
+- 积水带的匹配从"18px 内第一个"改成"最近的一个（dy×1.6+dx×0.6）"，拖动时水跟着边缘走，而不是每帧新建一个。
+
+**三、顶部水花加大 + 底部先积水再滴水。**
+- 水花重做：不再是一颗亮核 + 五颗 2px 火花。现在是"薄水片 + 9 束水冠 + 撞击珠"，
+  射线沿方向每 0.35px 采样（上一版按整数步长取点，出来是虚线），底部再补一个水包；
+  生成率 ×2、寿命 0.34s→0.52s、每颗自带 `power`（0.75–1.35）大小不一。
+- 底部新增 `Band`：每条窗口下沿一条水带，按 `dt` 累积（封顶按**屏幕像素**换算，缓冲分辨率不同也一致），
+  画法 = 贴着玻璃的 1px 高光 + 蓝灰渐变水体（带噪声，不是一条直杠）+ 下缘第二道微光 + 一串水珠；
+  水面下缘用两条正弦叠加做起伏，所以是"水"不是"高亮边框"。
+- 滴水顺序反过来：**只有水带攒到一定厚度**才从水带上掉（`level >= 2.4*sy`），
+  掉出来的珠子改成"亮头 + 渐细尾巴"，重力 620。这样先有水，再有滴。
+- 壁纸层里把 `bands/drips/splashes` 全部清空，模式来回切换不会留残水。
+
+离屏验证（`NEXDESK_WEATHER_DUMP` + `weather_probe`，960×540 缓冲）：水冠连续成束、水带贴着下沿并带水珠、窗口区域不放雨。
+
+## 第二十三轮 · 拖窗漏雨补漏、水花再加大、积水水体改回冷蓝
+
+**一、拖窗口后窗口下方重新下雨（继续补）。**
+- 遮挡吃掉雨滴的判定原先还卡着一道 `p.y > prev_y`（必须正在向下落）。被风刮平、
+  或已经横在新覆盖区里的雨滴不满足这条，就从刚盖住的区域漏了下去。现在只要落在
+  某扇窗的 x 区间、且竖直位置在 `[top, bottom]` 之内就吃掉，不再看运动方向；
+  同时补回底边判定，落到窗口下方桌面上的雨保留，不再被误吃。
+- 遮挡表重采样 400ms → 150ms，拖动态窗口掉出列表后能更快补回。
+
+**二、顶部水花再加大（第三次）。**
+- 水冠 9 束 → 12 束，喷射半径 `4+22t` → `6+34t`，水包/水片半径与透明度上调；
+  生成率、`power`（0.95–1.6）、寿命 0.52→0.62s 一并加大。
+
+**三、底部积水：水体加厚、先积水后滴水、颜色修正。**
+- 水带厚度上限 `(7+13·i)·sy` → `(11+18·i)·sy`，累积速度上调；滴水门槛
+  `2.4·sy` → `3.2·sy`，先攒出可见一层水再往下掉；水珠挂得更低、更大。
+- 修掉一个颜色顺序 bug：`put` 直写是 BGR，而水花/积水/滴水的直写颜色按 RGB 传，
+  整层水体被反相写成暖米黄；现已全部换回冷蓝（`soft_blob`/`streak` 本来就是 RGB，不动）。
+
+离屏 dump 复核：水冠成束冷白、水带贴下沿带蓝灰水体与水珠、窗口区域不放雨。
+
+## 第二十四轮 · 水花去烟花化、底部改成流动积水、拖窗回种错开
+
+**一、顶部水花：去掉对称放射冠。**
+上一版 12 束水冠按上半圆均匀排布，出来是一圈圈白色星芒，像烟花而不是水。
+- 改为"低矮水膜 + 少量不规则溅射滴"：一片沿窗沿铺开的宽扁水膜，加一小团贴边薄雾；
+  每次撞击只溅 2–4 滴，各自随机方向 / 仰角 / 射程，按抛弧先升后落回水膜，不再有
+  每束都带亮点尖的放射射线。
+- 每颗水花带独立随机种子，相邻撞击的朝向、大小都不同，不再是模板化的一排。
+
+**二、底部积水：连续流动的水层，再滴落。**
+- 水体重写成一整条贴着窗沿的冷蓝水层：上沿一条明亮液面，向下渐隐的蓝灰水体，
+  下缘起伏；层内加三条缓慢横向漂移的短亮流纹，读成"在流的水"而不是一条画上去的杠。
+- 水珠悬挂在水层下缘，攒到厚度门槛后才往下掉（先积水、后滴水）。
+
+**三、拖窗不再整幕从顶部重下。**
+- 被遮挡吃掉的雨滴原先集中回种在 y≈-10 的一条窄带；拖动窗口一次扫掉一大批，
+  这批雨同时回到顶部，看起来就是"雨没了、从上边重新下"。现在回种位置错开在屏幕
+  顶部 15% 高度内，落下来不再是同步浪头。
+- 遮挡判定继续跟随窗口矩形（每帧 GetWindowRect），被盖住的位置保持干燥、随窗口走。
+
+## 第二十五轮 · 重叠窗口边段裁剪接入雨层、底部积水重做
+
+**一、多窗遮挡：边效只画在可见段内。**
+采样器早就把每扇窗的上沿/下沿按"前面的窗"裁成了可见段（topEdges/bottomEdges），
+但雨层之前把这两个字段丢了，水花和积水沿整窗宽绘制，被前面窗口压住的部分也画出来，
+还会溢到旁边壁纸上——截图里那条莫名白线、以及重叠处的越界边效都来自这里。
+- `R` 现在携带上/下沿可见段；水花、积水都按段生成，段外不画。
+- 水花记下所在段的左右边界，绘制时水膜居中夹紧、溅滴像素越界即跳过，不再超出窗口尺寸。
+
+**二、底部积水重做。**
+- 去掉发灰的宽水体和像划痕的横向流纹（之前读成一条画上去的杠）。
+- 改成贴窗沿的薄亮水膜：一条贴边高光 + 向下渐隐的冷蓝薄膜，下缘起伏；
+  边缘挂珠改成"圆头 + 细尾"的水滴形，像正要顺着边沿滑落，攒够厚度再滴出去。
+
+**三、拖窗雨幕中断（未在真机闭环）。**
+离屏无法复现拖动，本轮先把遮挡跟随与回种错开收紧；快速拖动时新盖住区域的干燥跟随、
+以及雨幕是否还有整段断流，仍需真机拖一段确认。
+
+## 第二十六轮 · 去掉底部积水滴水、排除桌面歌词浮层、清理陈旧遮挡矩形
+
+**一、底部效果整体去掉。**
+- 沉浸生成段不再累积窗底积水带、不再由积水 spawn 滴水，也不再做滴水下落物理；
+  每帧 `bands`/`drips` 清空。只保留窗沿顶部水花。
+- 积水/滴水绘制循环仍保留为空数组空跑，画面不再出现底部水膜、挂珠与下沿滴水。
+
+**二、音乐桌面歌词浮层不参与遮挡、不画边效。**
+- `windows.rs` 新增 `window_title()` 与 `is_lyric_overlay()`；类名或标题含
+  lyric / xlyric / desktoplyric / 歌词 / 桌面歌词 的浮层在 `usable()` 阶段直接排除，
+  雨不再避开它、也不在它上下沿画水花。
+
+**三、拖动/隐藏时剔除陈旧遮挡矩形。**
+- 每帧矩形刷新原先拿不到新矩形（窗口最小化/隐藏/尺寸过小/句柄失效）时保留旧矩形，
+  旧位置留在壁纸上就成了那条莫名白线/边效。现在这类遮挡项直接从列表剔除，
+  等 150ms 采样重新枚举回来，避免陈旧矩形在已离开的位置画边效。
+
+**四、仍未闭环。**
+按住拖动不松手时的雨幕中断，离屏无法复现；本轮先从陈旧矩形一端收紧。真机若仍断流，
+需对照断点位置（窗口正下方 / 旁边壁纸 / 整屏）与持续时长再加遮挡矩形快照日志定位。
+
+产物 hash `6221534A02ACB295490427E5F5EE8D7A91EAB7FE15E0787B87D6494F7A44BB7A`。
+
+## 第二十七轮 · 真机枚举定位歌词窗、同进程副窗兜底排除
+
+**一、真机窗口身份（win_probe 原始枚举）。**
+- 桌面歌词：`cls=Tauri Window title=桌面歌词`，pid 与主窗 `Dada Music` 相同（36512），
+  434×120、置顶；主窗 1280×820 正常计入遮挡。
+- 自家 Dock / 盒子 / 时钟 / 天气层均为本进程（pid 35536），已由 self_pid 排除。
+
+**二、排除规则分两层（按窗口，不按进程）。**
+- 标题/类名关键词：含 lyric / xlyric / desktoplyric / 歌词 / 桌面歌词 的浮层直接排除。
+- 同进程兜底：同一 pid 内保留面积最大的主窗；其余高度 ≤160、置顶或工具型、
+  面积不足主窗一半的副窗（歌词条）一并排除。这样即使播放器把歌词窗标题改成
+  当前歌词文本，也不会被当成需要挡雨的窗口；主音乐窗仍正常挡雨。
+- 探针复核：`Dada Music` 主窗在列表内，`桌面歌词` 已不在列表。
+
+**三、按住拖动停留问题（仍未闭环）。**
+离屏无法复现拖动；现有 `NEXDESK_WEATHER_DEBUG_OCC=1` 调试计数会每秒打印遮挡矩形与
+below_top/inside 计数。真机复现按住拖动时，可据此对照是矩形陈旧还是粒子未回种。
+
+产物 hash `6553595FABE5CDFA4E2985AA9FF888A4AB1A35A348D0BBD19BC70B843A613917`。
+
+## 第二十八轮 · 开机竞态：图标隐藏重试 + 丢失句柄窗口自动重建
+
+**现象（重启后真机日志）：**
+- 进入桌面后图标未自动隐藏；盒子、时钟小组件不见；Dock 启动台点击无反应。
+- 日志：`SHELLDLL_DefView not found — icon state untouched`（开机时 Explorer 图标层尚未注册，
+  一次性隐藏直接放弃）；`health: ALARM no HWND for ["box-…","start","widget-w-clock"]`。
+- 那条 `guard: another instance still holds … exiting` 是重复启动的第二个实例正常退出，
+  不是当前实例。
+
+**一、图标隐藏改为轮询重试。**
+- 开机若一次性找不到 `SHELLDLL_DefView`，后台线程每秒重试一次，最多 20 秒，
+  等图标层注册出现后再隐藏；成功即停。
+
+**二、健康检查加自动重建。**
+- 开机 6 秒后巡检各 WebView 窗口句柄；发现丢失的，再等 6 秒让 WebView2 环境缓过来，
+  仍无句柄的窗口在主线程销毁后按配置重建（盒子 sync、小组件 sync、启动台 prewarm），
+  重建后再巡检一次并写入日志。
+
+**三、仍需真机复核。**
+- 本轮无法离屏复现开机竞态；重启进入桌面后观察：图标是否自动隐藏、时钟/盒子是否出现、
+  启动台能否点开。若个别窗口重建后仍无句柄，日志里 `health: after rebuild …` 会列出剩余
+  broken 标签，据此再定位。
+
+产物 hash `58B39EDCD4B05932B0D2EBD4EFE06FB10C09127A19FBEAE07262A9F84BCEBE34`。
+
+## 第二十九轮 · 拖窗断流：卡顿快照从 stderr 改写到调试日志
+
+白线已消除；按住拖动不松手时的雨幕停留/断流仍未在真机闭环（离屏无法复现拖动）。
+
+**诊断改造：**
+- 看门狗与每秒遮挡计数原先走 `eprintln`，脱离终端后 stderr 被丢弃，历史上的 stalled
+  告警是假象。现统一改走 `crate::blog` 落盘到 `nexdesk-boxes-debug.log`。
+- 新增帧间隔快照：单帧间隔 >250ms 时（400ms 节流）写一条
+  `rain stall: gap=… stage=… occ=… parts=… suspended=… rects=[…]`，记录当时遮挡矩形、
+  粒子数、挂起状态与所处阶段，用于区分是矩形陈旧、锁卡顿还是误判挂起。
+- `NEXDESK_WEATHER_DEBUG_OCC=1` 下的 below_top/inside/occ-debug 同样落盘。
+
+**下一步（需真机复现）：** 启动后按住一个窗口拖一段并保持不松手，复现断流；把日志里
+`rain stall` / `[watchdog]` / `[occ-debug]` 行发回，按 stage 与 rects 定位卡点。
+
+产物 hash `38AE1D0D640255A8EDBDBDD03243DCBC3AAB6C76F311C8F7E42C47822A07F414`。
+
+# 2026-11-20 · 第三十轮：遮挡计数摘要去 env 门槛，抓拖动态回种/陈旧矩形
+
+上一轮日志结论：全文件仅开机预热时刻一条 `rain stall`（gap=340ms stage=1），
+拖动态下没有帧间隔超标记录，雨线程未卡死；断流更像局部干燥/遮挡回种问题，但遮挡
+计数因 env 未开未落盘。
+
+**改动：**
+- `rain_native.rs` 遮挡摘要块去掉 `NEXDESK_WEATHER_DEBUG_OCC` 门槛，改为无条件每
+  1.5s 落盘一条 `[occ-debug]`：`occ / below_top / inside / parts / tested / flat /
+  spent / frames / maxgap / 各段耗时`，并逐条打印 `rect=(l,t,r,b) hwnd=…`。
+  - 拖动态若 `inside` 持续 >0 不衰减 → 陈旧/错位矩形把雨误吃；
+  - 若计数正常、maxgap 无尖峰 → 帧不卡，问题在被盖住/离开区域的粒子回种分布。
+- 未改遮挡判定、回种与 z 序；既有修法（顶部水花、歌词/同进程副窗排除、开机图标重试
+  与窗口重建、陈旧矩形剔除、去底部积水滴水）全部保留。
+
+**下一步（需真机复现）：** 双击 `NexDesk.exe`，按住一个窗口标题栏拖动并保持不松手，
+复现断流后把 `%TEMP%\nexdesk-boxes-debug.log` 里启动时刻之后的
+`[occ-debug]` / `rain stall` 行发回。
+
+产物 hash `20505AAF1963EAB8748FA9BAD5BE34C8D0D8AE11A1BF821874C0C29D9E16A391`。
+
+# 2026-11-20 · 第三十一轮：认出漏进遮挡列表的顶部横带 + 常开看门狗
+
+真机日志（16:07–16:09）把现象拆成两类：
+
+- **帧确实卡死过**：16:09:30 gap=377ms、16:09:50 gap=2597ms（2.6s），当时
+  `frames=1 tested=900`，雨线程整段没进循环；stall 快照只能读到唤醒后的 stage=1，
+  定位不到真正阻塞阶段。
+- **雨滴被大面积误吃**：拖动时段 `inside=810~838 / 900`。除豆包
+  `0x106DC`、LM Studio `0x3800BC` 两个真实窗，还混进第三个遮挡窗
+  `0xD0CE6`，矩形 `(0,0,2560,360)`——整宽顶部 360px 横带；它 16:07:35 出现、
+  16:08:01 消失，句柄段与自家 Dock `0xD0CF0` 相邻。该窗已关闭，本轮无法直接读
+  身份，现补调试输出下次点名。
+
+**改动（rain_native.rs）：**
+- 遮挡调试行追加身份描述：按 hwnd 现读 `pid / exstyle / class / title`
+  （新增 `GetClassNameW`、`GetWindowTextW` 外声明与 `describe_occ()`）。
+- 看门狗去掉 `NEXDESK_WEATHER_DEBUG_OCC` 门槛，改为常开：每 120ms 采样现场
+  stage，挂起 >350ms 时每 500ms 写一条 `[watchdog] stalled stage=… gap=…`，
+  用于区分阻塞在 pump / 锁 / 采样 / 刷新 / 呈现哪一段。
+- 既有修法与排除规则全部保留。
+
+**下一步（需真机复现）：** 双击 `NexDesk.exe`，按住窗口标题栏拖动并保持不松手
+复现断流/停留；回传日志里启动后的 `[watchdog]`、`rain stall`、`[occ-debug]` 及
+每条 `rect=… pid=… cls=… title=…`。重点看横带的 pid/class/标题，以及 2.6s 卡住时
+看门狗记录的 stage。
+
+产物 hash `D12556D99020710C881EC0814EB8E11C79C7B0B678A9B542655AF337766EA721`。
+
+# 2026-11-20 · 第三十二轮：识别并排除 Win11 贴靠/开始菜单 XAML 岛宿主
+
+上一轮补的身份描述拿到了漏进遮挡列表的横带身份：
+
+```
+pid=13960 (explorer) ex=0x2800A8 cls=XamlExplorerHostIslandWindow title=""
+rect=(0,0,2560,360)
+```
+
+这是 Win11 Shell 的 XAML 岛宿主，承载开始菜单 / 贴靠布局浮层 / 搜索浮层；拖动
+窗口靠近顶部时贴靠浮层弹出，其矩形是宿主外接框（整宽、顶部 360px），比真实浮层
+大得多。它不含 NOACTIVATE 位，现有 TRANSPARENT+NOACTIVATE、纯 NOACTIVATE 两条
+排除都漏过，于是被当成应用窗，把顶部一整宽 360px 的雨一直挡掉，读起来就是
+"一拖窗口雨就断了"。该窗出现的时段 `inside=764~827 / 900`，消失后立刻回落到
+`inside≈70~110`。
+
+**改动（windows.rs）：**
+- `skip_class()` 增加 `XamlExplorerHostIslandWindow`，与 Progman / WorkerW /
+  Shell_TrayWnd / CoreWindow / TabProxyWindow 等外壳宿主一并跳过，不参与雨幕遮挡。
+- 本轮未改粒子回种、呈现与 z 序；第三十一轮的常开看门狗与遮挡身份描述保留。
+
+**旁证（未闭环）：** 16:17:55 一条 335ms stall，同期 `drawmax=281ms`，说明那一次
+卡顿落在绘制段（stage 9）而非加锁/呈现；看门狗阈值 350ms 未触发。本轮复现未再
+出现上一轮的 2.6s 长卡。
+
+产物 hash `505E2DCDC21C1EE5EA7063AF930C781E5B6895CAA5DA37B673B5961408458426`。
+
+# 2026-11-20 · 第三十三轮：顶部水花两侧内收，不再超出窗口边线
+
+第三十二轮的 XAML 岛宿主排除经真机验证，拖动断流已修复。
+
+用户反馈：顶部水花（窗沿水膜 + 雾团）横向铺得太宽，两侧溢出到窗口外的壁纸上。
+
+**改动（rain_native.rs 水花渲染段）：**
+- 水膜横向半径由 `(5 + 15t)·pw` 收到 `(4 + 11t)·pw`。
+- 渲染时按当前水膜半宽把落点 `cx` 向内夹到 `[lo+pad, hi-pad]`；段宽不足两个
+  pad 时取中点，避免左右夹反。雾团与飞溅水滴仍在原段内，不再从窗沿两侧 bleed
+  到壁纸。
+
+产物 hash `EB0FAFBF54946BC58B5E1F7F6DA49CDCF4727A12225BF0EDC1B447810CA0317C`。
+
+# 2026-11-20 · 第三十四轮：消除云层横向平铺接缝
+
+真机截图里云层顶部有一道随云漂移的竖向接缝。根因：云纹噪声按固定格子周期
+（16 格、每格 118px；细节 28 格、每格 34px）生成，而纹理宽等于缓冲宽，左右两
+条边的噪声值对不上；`blend_cloud_layer` 按纹理宽横向回绕，不匹配的两边接在一起
+就成了可见竖缝。
+
+**改动（rain_native.rs `build_cloud_tex`）：**
+- 水平坐标归一化到纹理宽 `ux = x / tw`；主噪声以 8 个周期铺满宽度（fbm 周期
+  8→16→32→64，全部整除宽度），细节层 24 个周期铺满宽度，左右边缘严格相等、
+  回绕无缝。
+- 删除不再使用的 `lx` 常量。
+- 离屏 dump 两帧（960×540）左右边缘云纹连续，未见竖缝。
+
+产物 hash `6446173CF0C2D1DCCBAD7504486FCF992A8CA476317F6361FD6BA2AD9B0CB8CD`。
+
+# 2026-11-20 · 第三十五轮：release 打包 NSIS 安装包 .exe 与 MSI
+
+此前一直跑的是 debug 中间产物（`target/debug/nexdesk.exe`），未走正式安装目录；
+盒子/组件开机恢复等问题部分依赖真实安装路径与注册表项，本轮出正式安装包验证。
+
+**流程：**
+- `npm run build` 前端生产构建 → `node scripts/tauri-cli.cjs build`（release，
+  fat LTO / codegen-units=1 / strip symbols，profile 见 Cargo.toml）。
+- release 编译约 9 分钟，仅既有告警，无错误。
+- 产物（`src-tauri/target/release/bundle/`，已复制到项目 `dist/`）：
+  - NSIS 安装包：`NexDesk_0.1.0_x64-setup.exe`（4.37 MB）
+    SHA256 `578CD9B6BFFCE8189B0CDE1467781E9E72C4F48E10A634C1FB5D50F605BD0FA0`
+  - MSI：`NexDesk_0.1.0_x64_en-US.msi`（6.47 MB）
+    SHA256 `CD85C2B0D1E52AD746167D6D19A7CFEF4C2A873F119894D6BC4081D536C570EF`
+- WebView2 安装方式为 downloadBootstrapper（缺运行时由安装器拉取）。
+- 安装包含本轮全部修复：XAML 岛宿主排除、顶部水花两侧内收、云层横向无缝、常开看门狗。
+
+# 2026-11-21 · 第三十六轮：非降雨预设关闭窗沿水花
+
+**现象：** 除晴天外，雾/阴/雪/沙尘/风/萤火/极光/霜等不下雨的预设，
+沉浸模式下窗口顶部仍出现水火花（水花）。
+
+**根因：** 顶部水花有两个生成入口，都只判 `active`/`immersive`，没按
+"是否含水"门禁：
+- 沉浸模式沿窗顶边段批量撒水花（occluders 遍历）；
+- 粒子撞进窗顶时推一枚水花。
+落地水花原本已限定降雨类，但判断条件散落在三处枚举匹配里。
+
+**修复（rain_native.rs）：**
+- 新增 `Mood::water()`：仅 Rain / Drizzle / Hail / Thunder 为含水。
+- 批量撒水花段包进 `if mood.water() { … } else { 清残留 splashes }`，
+  从降雨切到干燥预设时不留下旧火花残影。
+- 粒子撞窗沿水花条件补 `mood.water()`。
+- 落地水花、地面积水水位两处原有的 `matches!` 集合统一改用 `mood.water()`，
+  避免两处枚举漂移。
+- 核对 RainPreset 全枚举：`_ => Mood::Rain` 兜底只覆盖 Rain/Shower，均为降雨类；
+  壁纸 SPI 层（wallpaper_fx.rs）无窗沿水花概念，无需改动。
+
+**验证：** `cargo check` / `cargo build` dev 通过，仅既有告警；
+staged debug 二进制 SHA256 `6597DF5E3332065A351B153EF7385082AA8093143C269B465FAA2FAA6A62A9F1`
+（项目根 `NexDesk.exe`，与 target/debug 一致）。待真机切换各预设复核。
+
+# 2026-11-21 · 第三十七轮：重打 release 安装包（含水花门禁修复）
+
+在第三十六轮非降雨预设水花门禁基础上重新出正式包，release LTO 编译 8m05s，
+108 条既有告警、无 error，candle/light 出 MSI、makensis 出 NSIS，共 2 个 bundle。
+
+**产物（`src-tauri/target/release/bundle/`，已覆盖复制到项目 `dist/`，源包与副本哈希一致）：**
+- NSIS 安装包：`NexDesk_0.1.0_x64-setup.exe`（4.37 MB）
+  SHA256 `7DF17DC7B272883282AE2324E9A66AE2BE5A7CE984564E7A2699D07DE936E28E`
+- MSI：`NexDesk_0.1.0_x64_en-US.msi`（6.47 MB）
+  SHA256 `09595400FF3A411047471508E04BC00FA1943501EF2E56D5A9B6449D7D4D97A9`
+- release 裸 exe：`target/release/nexdesk.exe`（17.3 MB，12:19:25）。
+
+本包含本轮全部修复：XAML 岛宿主排除、顶部水花两侧内收、云层横向无缝、
+常开看门狗、非降雨预设关闭窗沿水花。
+
+# 2026-11-21 · 第三十八轮：幽灵遮挡剔雨、水花去同步、菜单首开黑底
+
+**现象：**
+1. 壁纸区域的雨被一个"最高的窗口"整块挡住，实际桌面上并没有那个窗口；
+2. 多个窗口顶部的水花扩张/消退节奏一致，像齐步走；
+3. 会话内第一次右键 Dock 弹出启动台菜单时，底板是一片纯黑，之后再开正常。
+
+**修复一 · 被合成器隐藏的幽灵窗口不再挡雨（windows.rs）：**
+- `weather_occluders()` → `usable()` 在可见性/最小化判断之后，新增 DWM
+  cloaked 检测：`DwmGetWindowAttribute` + `DWMWA_CLOAKED(14)`，cloaked≠0
+  直接 `return None`。
+- dwmapi extern 补 `DwmGetWindowAttribute` 声明（dwmapi 已链接，无需新依赖）。
+- 实测枚举里那个 explorer 拥有的全屏 `ApplicationFrameWindow`
+  (0,0,2560,1408，空标题) 带 CLOAK 标记：合成器隐藏、不可见却报 visible
+  且全屏，被旧逻辑当成遮挡窗口，全屏矩形把壁纸区的雨滴全部 spent 掉。
+  剔除后 occ_probe 列表里它消失；真实最大化的 Firefox（非 cloaked）按设计保留。
+
+**修复二 · 多窗口水花去同步（rain_native.rs）：**
+- `Splash` 结构新增 `life: f32`，三处出生点（沉浸批量撒窗顶、粒子撞窗沿、
+  落地水花）各自写随机寿命：窗顶/撞沿 0.46–0.72s，落地 0.34–0.52s；
+  保留条件与绘制归一化由写死的 `0.62s` 改用 `s.life`，不再同帧出生的水花
+  一起扩张、一起消退。
+- 新增 `occ_jitter(hwnd)`：按窗口句柄哈希出稳定的 0.72–1.28 生成密度系数，
+  批量撒水花概率乘上它，不同窗口的水花密度/相位错开，不再同一节奏填边段。
+
+**修复三 · 菜单首开黑底竞态（mod.rs）：**
+- 排查：wry 在控制器创建时已把默认底色设为透明（transparent 分支
+  `SetDefaultBackgroundColor(0,0,0,0)`），前端菜单行/底板/壳层均为透明或
+  半透明，`--mat-alpha` 有默认值；黑底来自首帧合成前宿主/控制器表面的竞态——
+  此前几次透明断言都在控制器/首帧尚未就绪时执行。
+- `open_menu_on_main` 在 show、reveal 之后，另起后台线程睡 120ms 再切回主线程，
+  若 flyout 仍可见则重断言 `make_webview_transparent` + `repair_transparent_surface`，
+  让控制器就绪后表面重绘为透明，避免首帧留下黑板。仅作用于菜单打开路径。
+
+**验证：** `cargo check` / release 编译通过，仅既有告警；occ_probe 复核幽灵矩形
+已剔除。release LTO 出 NSIS + MSI 两个 bundle，已覆盖复制到 `dist/`，源包与副本
+哈希一致。首开黑底与水花节奏需真机右键菜单、多窗落雨复核。
+
+**产物（`dist/`，与 `target/release/bundle/` 哈希一致）：**
+- NSIS：`NexDesk_0.1.0_x64-setup.exe`（4.4 MB）
+  SHA256 `497BA8F85EA5C49F257495CD80D4C553548922F9CABD77FC4363439683CB10BA`
+- MSI：`NexDesk_0.1.0_x64_en-US.msi`（6.5 MB）
+  SHA256 `1DAFE13F3D19554ADF2997E98686033993169206C577EF071D1BF405AC7C762F`
+- release 裸 exe：`target/release/nexdesk.exe`（16.5 MB）
+  SHA256 `1B601D16B6484E998703D8E6D694645F49775AD6C059F32C611822E901B1C3B3`

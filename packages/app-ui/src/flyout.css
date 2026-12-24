@@ -5,17 +5,177 @@
 /* ------------------------------------------------------------------ */
 /* The plate fills the window: Rust clips the HWND to a rounded region at this
    same radius (+2px outside, like the launchpad), so a second inset would put
-   two different arcs on the edge. */
+   two different arcs on the edge.
+
+   The material is the launchpad's two-layer glass: the captured desktop
+   snapshot (`.fly__behind`) under a translucent tint (`.fly__tint`), both
+   clipped by this one rounded box. `backdrop-filter` alone cannot blur the
+   desktop through a transparent WebView — the page backdrop is transparent —
+   which is why the plate used to read as flat smoked plastic. */
 .fly__glass {
-  --glass-radius-sm: 18px;
+  /* The native `SetWindowRgn` clip is built from the same number
+     (`theme::flyout_radius()`), so the arc has to scale with the preset here
+     too — a fixed 18px would leave a clip wider than the plate. */
+  --glass-radius-sm: calc(18px * var(--radius-scale));
   position: absolute;
   inset: 0;
   display: flex;
+  overflow: hidden;
+  border-radius: var(--glass-radius-sm);
+  /* Fallback plate for the beat before the snapshot lands (or if the capture
+     failed) — same role as `.lp-panel`'s background-color. */
+  background-color: rgba(15, 17, 22, calc(0.26 * var(--mat-alpha)));
+  /* Readability first: the snapshot keeps the desktop's true colors, and a
+     bright video wallpaper washed the white ink out completely. The backdrop
+     is drained and pressed below (`.fly__behind`), and the tint carries enough
+     body that text sits on a surface, not on the wallpaper.
+     Every alpha here is multiplied by `--mat-alpha` — the plate is the same
+     material as the dock capsule, so an appearance preset has to reach it too,
+     not just the `.nx-glass` surfaces. */
+  --glass-tint: linear-gradient(
+    150deg,
+    rgba(58, 62, 70, calc(0.38 * var(--mat-alpha))) 0%,
+    rgba(26, 29, 36, calc(0.46 * var(--mat-alpha))) 46%,
+    rgba(8, 10, 14, calc(0.58 * var(--mat-alpha))) 100%
+  );
+  /* Arrival: a quick fade with a short slide-up, the way the shell's own
+     flyouts land. No scale — scaling a WebView raster blurs the text for the
+     whole animation. Restarted by remounting the plate on every
+     `flyout://open` (the window is reused, so a mount-only animation would
+     play once per session).
+
+     Timing is a token pair in glass.css: `--dur-fly-in` is the arrival, and
+     `--dur-fly-out` must stay in step with `FLYOUT_EXIT_MS` in platform/mod.rs —
+     Rust hides the HWND when the fade is over, so a longer CSS exit would be
+     cut mid-frame and a shorter one would leave a dead frame of empty window. */
+  transform-origin: 50% 100%;
+  animation: var(--ui-animation, fly-in) var(--dur-fly-in) var(--ease-arrive) both;
+  /* Armed, not started. The plate mounts while the HWND is still hidden (Rust
+     emits `flyout://open` before `ShowWindow`, because the page has to know
+     which panel to lay out). A hidden WebView2 does not composite, so an
+     animation running now would already be sitting on its end frame when the
+     window appears — measured on the dock's network panel, the arrival read as
+     a hard pop with a single 2-value step. Holding the `from` frame and
+     releasing it on `flyout://reveal` (emitted right after the show) is what
+     makes the fade actually land on screen. */
+  animation-play-state: paused;
+  will-change: opacity, transform;
+}
+.fly__glass--go { animation-play-state: running; }
+
+@keyframes fly-in {
+  /* 10px is the whole gesture: enough to read as "it came up from the key",
+     little enough that the eye does not follow it. Opacity carries the weight
+     because the plate is 18px-rounded and a lifted oversized box would look
+     like it is falling rather than opening. */
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: none; }
+}
+/* Departure. Dismissal is not the arrival played backwards: it is shorter
+   (people forgive an exit they asked for, not one they wait on), it drops
+   instead of rising, and it uses an ease-in so the last 20% is where the
+   motion is, which is what keeps it from looking like a dissolve. */
+@keyframes fly-out {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateY(6px); }
+}
+.fly__glass--closing {
+  opacity: 0;
+  animation: var(--ui-animation, fly-out) var(--dur-fly-out) cubic-bezier(0.4, 0, 1, 1) both;
+  animation-play-state: running;
+  pointer-events: none;
+}
+/* A key switch inside the same plate: the glass stays put and only the body
+   changes, so a 4px settle is all it needs. `opacity` alone read as a page
+   reload; the tiny rise is what makes it read as content arriving. */
+@keyframes fly-swap {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+.fly--swap {
+  animation: var(--ui-animation, fly-swap) var(--dur-fast) var(--ease-arrive) both;
+}
+@keyframes behind-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+/* Wrapper the plate and its corner backdrop share. It is the window, nothing
+   less: no radius, no clip. */
+.fly__shell {
+  position: absolute;
+  inset: 0;
+  /* Until the snapshot lands the corner is the WebView's own black surface.
+     A graphite wash makes that one or two frames read as the plate's edge
+     rather than a hole punched in the desktop; the snapshot covers it after. */
+  background: linear-gradient(
+    150deg,
+    rgba(58, 62, 70, calc(0.38 * var(--mat-alpha))) 0%,
+    rgba(26, 29, 36, calc(0.46 * var(--mat-alpha))) 100%
+  );
+}
+
+
+.fly__behind {
+  position: absolute;
+  z-index: 0;
+  pointer-events: none;
+  user-select: none;
+  /* The snapshot can land a beat after the plate's first paint; fade it in so
+     it never pops over an already-visible tint. */
+  animation: var(--ui-animation, behind-in) var(--ui-feedback) both;
+  /* Same lesson as `.nx-glass`: drain the *backdrop*, not the ink. The blur is
+     baked in Rust; this takes the borrowed hue and the brightness that made
+     white text unreadable over a bright wallpaper, while the frosted detail
+     that reads as glass survives. Driven by the material preset so 更透 /
+     跟随壁纸 reach this plate too. */
+  filter: saturate(var(--mat-sat)) brightness(var(--mat-bright));
+}
+html[data-tone="light"] .fly__behind {
+  filter: saturate(calc(var(--mat-sat) + 0.04)) brightness(1.0);
+}
+/* The corner backdrop. Same snapshot, same coordinates as the plate's own
+   copy, but outside the rounded clip and unfiltered — so it is the desktop
+   as the user sees it. Anything the plate leaves empty (the four corner
+   notches) shows this instead of the WebView's black surface. */
+.fly__behind--open {
+  filter: none;
+  animation: none;
+}
+html[data-tone="light"] .fly__behind--open {
+  filter: none;
+}
+
+
+.fly__tint {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background-image: var(--glass-tint),
+    linear-gradient(115deg, rgba(var(--fg-rgb),.10) 0%, transparent 26%, transparent 68%, rgba(var(--fg-rgb),.045) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(var(--fg-rgb),.06), transparent 64%),
+    radial-gradient(70% 50% at 6% 100%, rgba(150,185,255,.06), transparent 70%);
+  box-shadow: var(--glass-rim);
+}
+
+html[data-tone="light"] .fly__glass {
+  background-color: rgba(248, 250, 253, calc(0.44 * var(--mat-alpha)));
+}
+html[data-tone="light"] .fly__tint {
+  --glass-tint: linear-gradient(
+    150deg,
+    rgba(var(--fg-rgb), calc(0.62 * var(--mat-alpha))) 0%,
+    rgba(247, 250, 254, calc(0.52 * var(--mat-alpha))) 46%,
+    rgba(226, 233, 243, calc(0.56 * var(--mat-alpha))) 100%
+  );
+  --glass-hairline: rgba(var(--fg-rgb), calc(0.62 * var(--mat-rim)));
 }
 
 .fly {
   position: absolute;
   inset: 0;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -52,9 +212,27 @@ html[data-tone="light"] .fly__x {
 }
 .fly--fit .tray__grid {
   flex: 0 0 auto;
-  grid-auto-rows: 84px;
+  grid-auto-rows: 44px;
   align-content: start;
-  max-height: 336px;
+  max-height: 182px;
+}
+/* A panel hangs from the key that opened it: Rust pins the bottom edge and
+   moves the top, so the body sits on the bottom edge. With the top-anchored
+   `.fly--fit` layout every height change shifted the content by exactly what the
+   window grew — that is the "the window is jumping" the plate was blamed for.
+   `inset: auto 0 0 0` releases the stretch upward instead of downward, so a fit
+   grows the glass above a still picture. A menu keeps `.fly--fit`'s top anchor:
+   it opens downward from the pointer. Declared after `.fly--fit` on purpose —
+   same specificity, so file order is what decides. */
+.fly--bottom {
+  inset: auto 0 0 0;
+  height: auto;
+}
+/* The tray plate is a bare icon grid (reference mock): no header, no footer,
+   just icons on glass with roomier padding than the text panels. */
+.fly--tray {
+  padding: 16px;
+  gap: 0;
 }
 
 .fly__head {
@@ -74,12 +252,13 @@ html[data-tone="light"] .fly__x {
   border: 0;
   border-radius: 7px;
   background: transparent;
+  box-shadow: none;
   color: inherit;
   font-size: 14px;
   line-height: 1;
   opacity: 0.7;
 }
-.fly__x:hover { background: rgba(255, 255, 255, 0.16); opacity: 1; }
+.fly__x:hover { background: rgba(var(--fg-rgb), 0.16); opacity: 1; }
 html[data-tone="light"] .fly__x:hover { background: rgba(20, 30, 45, 0.12); }
 
 .fly__state {
@@ -88,11 +267,11 @@ html[data-tone="light"] .fly__x:hover { background: rgba(20, 30, 45, 0.12); }
   gap: 8px;
   padding: 7px 9px;
   border-radius: var(--glass-radius-xs);
-  background: rgba(255, 255, 255, 0.09);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+  background: rgba(var(--fg-rgb), 0.09);
+  box-shadow: inset 0 0 0 1px rgba(var(--fg-rgb), 0.10);
 }
 html[data-tone="light"] .fly__state {
-  background: rgba(255, 255, 255, 0.5);
+  background: rgba(var(--fg-rgb), 0.5);
   box-shadow: inset 0 0 0 1px rgba(20, 30, 45, 0.10);
 }
 .fly__state .name {
@@ -102,13 +281,70 @@ html[data-tone="light"] .fly__state {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.fly__state .pct { opacity: 0.66; font-variant-numeric: tabular-nums; }
+.fly__state .pct { opacity: 0.8; font-variant-numeric: tabular-nums; }
+
+/* Active connections: one card per up adapter, so a box on both cable and
+   Wi-Fi shows two links with their IPs instead of a single verdict. Same
+   material as `.fly__state`, stacked. */
+.fly__conns {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fly__conn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--glass-radius-xs);
+  background: rgba(var(--fg-rgb), 0.09);
+  box-shadow: inset 0 0 0 1px rgba(var(--fg-rgb), 0.10);
+}
+html[data-tone="light"] .fly__conn {
+  background: rgba(var(--fg-rgb), 0.5);
+  box-shadow: inset 0 0 0 1px rgba(20, 30, 45, 0.10);
+}
+.fly__conn-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.fly__conn-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.fly__conn-ip {
+  font-size: 11px;
+  opacity: 0.82;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fly__conn-ip6 {
+  font-size: 10px;
+  opacity: 0.58;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fly__wired {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
 
 .fly__label {
   padding: 8px 4px 3px;
   font-size: 11px;
   letter-spacing: 0.02em;
-  opacity: 0.62;
+  opacity: 0.74;
 }
 
 .fly__list {
@@ -152,10 +388,10 @@ html[data-tone="light"] .tray__grid::-webkit-scrollbar-thumb:hover {
   font: inherit;
   text-align: left;
   cursor: default;
-  transition: background var(--dur-fast) var(--ease-mac-out);
+  transition: background-color var(--ui-feedback);
 }
-.fly__row:hover { background: rgba(255, 255, 255, 0.14); }
-.fly__row--on { background: rgba(255, 255, 255, 0.18); }
+.fly__row:hover { background: rgba(var(--fg-rgb), 0.14); }
+.fly__row--on { background: rgba(var(--fg-rgb), 0.18); }
 html[data-tone="light"] .fly__row:hover { background: rgba(20, 30, 45, 0.10); }
 html[data-tone="light"] .fly__row--on { background: rgba(20, 30, 45, 0.14); }
 .fly__row:disabled { opacity: 0.5; }
@@ -167,7 +403,7 @@ html[data-tone="light"] .fly__row--on { background: rgba(20, 30, 45, 0.14); }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.fly__row .tag { font-size: 11px; opacity: 0.6; }
+.fly__row-meta { flex: none; font-size: 11px; color: var(--fly-secondary); }
 
 /* Four bars, filled by signal quality. `currentColor` so the ink (and the
    light-tone ink) is inherited rather than hard-coded twice. */
@@ -189,7 +425,7 @@ html[data-tone="light"] .fly__row--on { background: rgba(20, 30, 45, 0.14); }
   padding: 2px 7px;
   border: 0;
   border-radius: 7px;
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(var(--fg-rgb), 0.12);
   color: inherit;
   font: inherit;
   font-size: 11.5px;
@@ -197,8 +433,9 @@ html[data-tone="light"] .fly__row--on { background: rgba(20, 30, 45, 0.14); }
   transition: opacity var(--dur-fast) var(--ease-mac-out);
 }
 .fly__row:hover .fly__act,
+.fly__row:focus-within .fly__act,
 .fly__row--on .fly__act { opacity: 1; }
-.fly__act:hover { background: rgba(255, 255, 255, 0.24); }
+.fly__act:hover { background: rgba(var(--fg-rgb), 0.24); }
 html[data-tone="light"] .fly__act { background: rgba(20, 30, 45, 0.10); }
 /* The press/hover pair needs a light twin of its own: a white-on-white wash
    is invisible on the day plate, which is the only reason this row looked
@@ -230,49 +467,46 @@ html[data-tone="light"] .fly__act:hover { background: rgba(20, 30, 45, 0.20); }
 html[data-tone="light"] .fly__err { color: #b3252f; }
 
 /* ---- hidden tray icons ------------------------------------------------- */
-/* The shell draws these at 16 device px inside a 23px button, so a big tile is
-   the honest size — but the grid must not be stretched to fill the plate. Four
-   icons in four 84px rows over 460px is the void the user called ugly, so the
-   rows keep their natural height and the window stops with them (see
-   `.fly--fit`), scrolling only past four rows. */
+/* Taskbar-overflow style: a compact grid of bare 24px icons in 40px cells, the
+   name on the tooltip only. The old 84px labelled tiles read as a launchpad,
+   not as the tray's own overflow. The window stops with the rows (`.fly--fit`),
+   scrolling only past four rows. */
 .tray__grid {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  grid-auto-rows: minmax(84px, 1fr);
-  align-content: stretch;
-  gap: 4px;
+  grid-template-columns: repeat(5, 44px);
+  grid-auto-rows: 44px;
+  justify-content: center;
+  align-content: start;
+  gap: 2px;
 }
 .tray__cell {
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  padding: 6px 5px;
+  padding: 0;
   border: 0;
-  border-radius: var(--glass-radius-xs);
+  border-radius: 8px;
   background: transparent;
+  /* The global button skin's inset top highlight draws a ghost arc over
+     every icon cell; the taskbar overflow these mimic has no cell chrome. */
+  box-shadow: none;
   color: inherit;
   font: inherit;
-  font-size: 11px;
-  /* A flex item refuses to shrink below its content, so without this the
-     longest tooltip decides the column width and the fourth column walks out
-     of the panel. */
   min-width: 0;
 }
-.tray__cell:hover { background: rgba(255, 255, 255, 0.12); }
+.tray__cell:hover { background: rgba(var(--fg-rgb), 0.12); }
 html[data-tone="light"] .tray__cell:hover { background: rgba(20, 30, 45, 0.09); }
-.tray__cell img { width: 28px; height: 28px; }
-.tray__cell span {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  opacity: 0.82;
+.tray__cell img { width: 24px; height: 24px; }
+.tray__noico {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: rgba(var(--fg-rgb), 0.18);
 }
+html[data-tone="light"] .tray__noico { background: rgba(20, 30, 45, 0.14); }
 .tray__note {
   flex: 1;
   display: flex;
@@ -286,12 +520,13 @@ html[data-tone="light"] .tray__cell:hover { background: rgba(20, 30, 45, 0.09); 
   padding: 3px 7px;
   border-radius: 7px;
   background: transparent;
+  box-shadow: none;
   color: inherit;
   font: inherit;
   font-size: 11.5px;
   opacity: 0.7;
 }
-.tray__link:hover { background: rgba(255, 255, 255, 0.16); opacity: 1; }
+.tray__link:hover { background: rgba(var(--fg-rgb), 0.16); opacity: 1; }
 html[data-tone="light"] .tray__link:hover { background: rgba(20, 30, 45, 0.12); }
 
 /* ---- audio mixer ------------------------------------------------------- */
@@ -304,18 +539,29 @@ html[data-tone="light"] .tray__link:hover { background: rgba(20, 30, 45, 0.12); 
   height: 14px;
 }
 
-.mix__master {
+/* One well for both settings on this panel: the master volume and the output
+   device. They are the same element doing the same job, so any difference in
+   width, height, arc or fill reads as a mistake at this size — the device row
+   used to sit 9px narrower on each side and a few px shorter, because its
+   button carried its own padding inside an outer wrapper's padding. */
+.mix__well {
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 9px;
+  height: 34px;
+  padding: 0 9px;
   border-radius: var(--glass-radius-xs);
-  background: rgba(255, 255, 255, 0.09);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+  background: rgba(var(--fg-rgb), 0.09);
+  box-shadow: inset 0 0 0 1px rgba(var(--fg-rgb), 0.10);
 }
-html[data-tone="light"] .mix__master {
-  background: rgba(255, 255, 255, 0.5);
+html[data-tone="light"] .mix__well {
+  background: rgba(var(--fg-rgb), 0.5);
   box-shadow: inset 0 0 0 1px rgba(20, 30, 45, 0.10);
+}
+
+.mix__master {
+  gap: 8px;
 }
 
 .mix__btn {
@@ -328,9 +574,10 @@ html[data-tone="light"] .mix__master {
   border: 0;
   border-radius: 7px;
   background: transparent;
+  box-shadow: none;
   color: inherit;
 }
-.mix__btn:hover { background: rgba(255, 255, 255, 0.16); }
+.mix__btn:hover { background: rgba(var(--fg-rgb), 0.16); }
 html[data-tone="light"] .mix__btn:hover { background: rgba(20, 30, 45, 0.12); }
 /* Muted reads in the same red the panel uses for errors, not as a greyed-out
    glyph — a dim speaker is indistinguishable from a low level. */
@@ -339,7 +586,7 @@ html[data-tone="light"] .mix__btn--off { color: #c0392b; }
 
 .mix__slider {
   --mix-fill: rgba(233, 238, 247, 0.92);
-  --mix-rail: rgba(255, 255, 255, 0.20);
+  --mix-rail: rgba(var(--fg-rgb), 0.20);
   -webkit-appearance: none;
   appearance: none;
   flex: 1;
@@ -381,7 +628,7 @@ html[data-tone="light"] .mix__slider::-webkit-slider-thumb {
   width: 26px;
   text-align: right;
   font-variant-numeric: tabular-nums;
-  opacity: 0.66;
+  opacity: 0.8;
 }
 
 .mix__list {
@@ -396,7 +643,7 @@ html[data-tone="light"] .mix__slider::-webkit-slider-thumb {
   padding: 3px 9px 3px 5px;
   border-radius: 9px;
 }
-.mix__row:hover { background: rgba(255, 255, 255, 0.10); }
+.mix__row:hover { background: rgba(var(--fg-rgb), 0.10); }
 html[data-tone="light"] .mix__row:hover { background: rgba(20, 30, 45, 0.08); }
 /* A stream the app stopped playing on is still a stream, so the row stays — but
    it should not compete for attention with the one making noise. */
@@ -409,7 +656,7 @@ html[data-tone="light"] .mix__row:hover { background: rgba(20, 30, 45, 0.08); }
 }
 .mix__ico--none {
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(var(--fg-rgb), 0.18);
 }
 html[data-tone="light"] .mix__ico--none { background: rgba(20, 30, 45, 0.14); }
 
@@ -421,7 +668,150 @@ html[data-tone="light"] .mix__ico--none { background: rgba(20, 30, 45, 0.14); }
   white-space: nowrap;
 }
 
+/* Output-device picker: one folded button above the app rows, expanding to a
+   short radio list. Keeps the panel compact until a switch is actually wanted.
+   The wrapper adds no inset of its own — the button is a `.mix__well`, so it
+   has to line up edge to edge with the volume well above it. */
+.mix__dev { padding: 0; }
+.mix__devbtn {
+  width: 100%;
+  gap: 6px;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  transition: background-color var(--ui-feedback);
+}
+.mix__devbtn:hover { background: rgba(var(--fg-rgb), 0.13); }
+html[data-tone="light"] .mix__devbtn:hover { background: rgba(20, 30, 45, 0.10); }
+.mix__devname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* Same type size as the percentage on the volume well above it: two wells in
+     one panel set at different sizes read as two different components. */
+  font-size: inherit;
+  opacity: 0.92;
+}
+.mix__devchev {
+  flex: none;
+  font-size: 10px;
+  opacity: 0.6;
+  transition: transform var(--dur-fast) var(--ease-mac-out);
+}
+.mix__devchev.open { transform: rotate(180deg); }
+.mix__devlist { display: flex; flex-direction: column; gap: 1px; padding: 4px 0 2px; }
+.mix__devrow {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: default;
+  transition: background-color var(--ui-feedback);
+}
+.mix__devrow:hover { background: rgba(var(--fg-rgb), 0.12); }
+.mix__devrow.on { background: rgba(var(--fg-rgb), 0.16); }
+html[data-tone="light"] .mix__devrow:hover { background: rgba(20, 30, 45, 0.08); }
+html[data-tone="light"] .mix__devrow.on { background: rgba(20, 30, 45, 0.12); }
+.mix__devtick { width: 14px; flex: none; text-align: center; opacity: 0.9; }
+.mix__devlabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+/* Input-method switcher rows (reuse the .fly__row base). */
+.ime__tick { width: 14px; flex: none; text-align: center; opacity: 0.9; }
+.ime__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ime__lang {
+  flex: none;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  opacity: 0.55;
+}
+.ime__row--on { background: rgba(var(--fg-rgb), 0.16); }
+html[data-tone="light"] .ime__row--on { background: rgba(20, 30, 45, 0.12); }
+
 /* ------------------------------------------------------------------ */
+/* System controls use a quieter, contrast-bounded plate. The sharp outer
+   corner image and the context-menu material keep their original rendering. */
+.fly__shell[data-kind] {
+  --fly-base: #242931;
+  --fly-ink: #f3f5f8;
+  --fly-secondary: #b9c3d0;
+  --fly-line: #414852;
+  --fly-well: #303640;
+  --fly-hover: #39424f;
+  --fly-selected: #313f54;
+  --fly-accent: #a6caff;
+}
+html[data-tone="light"] .fly__shell[data-kind] {
+  --fly-base: #f5f6f8;
+  --fly-ink: #1e2732;
+  --fly-secondary: #4f5d6e;
+  --fly-line: #d6dce3;
+  --fly-well: #e9edf2;
+  --fly-hover: #e0e6ed;
+  --fly-selected: #dde9f9;
+  --fly-accent: #255c99;
+}
+.fly__shell:is([data-kind="net"], [data-kind="tray"], [data-kind="ime"], [data-kind="mixer"]) {
+  & .fly__glass { background: var(--fly-base); }
+  & .fly__tint {
+    /* Let only a trace of the blurred desktop colour through; never borrow
+       its luminance for text contrast, even on the clearest material preset. */
+    background: color-mix(in srgb, var(--fly-base) clamp(92%, calc(94% * var(--mat-alpha)), 98%), transparent);
+    box-shadow: inset 0 0 0 1px var(--fly-line);
+  }
+  & .fly { color: var(--fly-ink); font-size: 13px; }
+  & .fly__head { font-size: 15px; padding: 1px 4px 6px; }
+  & :is(.fly__label, .fly__conn-ip, .fly__conn-ip6, .ime__lang, .mix__pct, .tray__note) { color: var(--fly-secondary); opacity: 1; }
+  & :is(.tray__cell, .mix__btn, .mix__devrow, .tray__link) { background: transparent; box-shadow: none; }
+  & :is(.tray__cell, .mix__btn, .mix__devrow, .tray__link, .fly__row, .fly__x):hover { background: var(--fly-hover); }
+  & :is(.fly__conn, .fly__state, .mix__well) { background: var(--fly-well); box-shadow: none; }
+  & .mix__devbtn:hover { background: var(--fly-hover); }
+  & :is(.ime__row--on, .mix__devrow.on) { background: var(--fly-selected); }
+  & :is(.ime__tick, .mix__devtick, .tray__link) { color: var(--fly-accent); opacity: 1; }
+  & .ime__row { min-height: 36px; }
+  & .ime__row--on .ime__name { font-weight: 600; }
+  & .fly__conn { gap: 12px; padding: 9px 11px; }
+  & .fly__conn-ip6 { font-size: 11px; }
+  & .fly__conn :is(.fly__wired, .fly__bars) { color: var(--fly-accent); }
+  & .fly__label { font-weight: 600; }
+  & .mix__slider { --mix-fill: var(--fly-accent); }
+  & .mix__slider:focus-visible { outline: 2px solid var(--fly-accent); outline-offset: 1px; }
+  & .mix__row--idle { opacity: 1; color: var(--fly-secondary); }
+  & .mix__row--idle .mix__ico { opacity: .7; }
+  & .mix__pct { width: 4ch; flex: none; }
+}
+/* Behind a bank of horizontal tracks, even a faint desktop line looks like
+   another slider. Make only the mixer's inner tint completely opaque. */
+.fly__shell[data-kind="mixer"] .fly__tint { background: var(--fly-base); }
+
 /* Context menus. Rust builds the rows; this is the only thing that     */
 /* used to be Windows' own grey rectangle on a desktop we draw.         */
 /* ------------------------------------------------------------------ */
@@ -446,9 +836,9 @@ html[data-tone="light"] .mix__ico--none { background: rgba(20, 30, 45, 0.14); }
   font: inherit;
   text-align: left;
   cursor: default;
-  transition: background var(--dur-fast) var(--ease-mac-out);
+  transition: background-color var(--ui-feedback);
 }
-.menu__row:hover { background: rgba(255, 255, 255, 0.14); }
+.menu__row:hover { background: rgba(var(--fg-rgb), 0.14); }
 html[data-tone="light"] .menu__row:hover { background: rgba(20, 30, 45, 0.10); }
 .menu__row--danger { color: #ff9c9c; }
 html[data-tone="light"] .menu__row--danger { color: #a32217; }

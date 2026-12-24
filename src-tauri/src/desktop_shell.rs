@@ -30,6 +30,11 @@ const HC_ACTION: i32 = 0;
 const WM_HOTKEY: u32 = 0x0312;
 const GWL_EXSTYLE: i32 = -20;
 const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+const WS_EX_LAYERED: isize = 0x0008_0000;
+/// `SetWindowPos` flags for a style-only refresh: no move/size/z/activation.
+const SWP_STYLE_REFRESH: u32 = 0x0002 | 0x0001 | 0x0004 | 0x0010 | 0x0020;
+/// `RedrawWindow`: invalidate + erase + all children + update now.
+const RDW_REFRESH: u32 = 0x0001 | 0x0004 | 0x0080 | 0x0100;
 /// `GetWindow` direction: the window immediately below in Z-order.
 const GW_HWNDNEXT: u32 = 2;
 /// `GetAncestor` relationship: the root owner of a child window. `GA_PARENT`
@@ -71,6 +76,10 @@ const POLLED_TICK: Duration = Duration::from_millis(250);
 const SUSPEND_INTERVAL: Duration = Duration::from_millis(500);
 
 static ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// The boxes layer is showing. Distinct from `ICONS_HIDDEN`: the desktop content
+/// lives in our own boxes now, so double-clicking blank wallpaper has to hide
+/// *that*, not Explorer's icon list.
+static CONTENT_HIDDEN: AtomicBool = AtomicBool::new(false);
 static HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static DBLCLICK_PENDING: AtomicBool = AtomicBool::new(false);
 static DBLCLICK_XY: AtomicU64 = AtomicU64::new(0);
@@ -86,6 +95,10 @@ static RCLICK_XY: AtomicU64 = AtomicU64::new(0);
 static RCLICK_MS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_EVENT_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
+/// Same debounce, kept apart from the icon toggle's stamp: the hook fires a
+/// burst of double-clicks for one gesture, and the two toggles must not eat
+/// each other's timestamps.
+static LAST_CONTENT_TOGGLE_MS: AtomicU64 = AtomicU64::new(0);
 /// Last time [`reassert_icons_hidden`] ran. The worker ticks twice a second;
 /// two `FindWindowEx` walks per tick for a check that only matters after a
 /// shell event is wasteful, so it runs on its own 2s cadence.
@@ -127,6 +140,16 @@ extern "system" {
     fn GetWindowRect(hwnd: HWND, lp_rect: *mut Rect) -> BOOL;
     fn GetDesktopWindow() -> HWND;
     fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+    fn SetWindowPos(
+        hwnd: HWND,
+        hwnd_insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> BOOL;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
     fn SetWindowsHookExW(
         id_hook: i32,
@@ -138,6 +161,7 @@ extern "system" {
     fn RegisterHotKey(hwnd: HWND, id: i32, modifiers: u32, vk: u32) -> BOOL;
     fn GetDoubleClickTime() -> u32;
     fn IsWindowVisible(hwnd: HWND) -> BOOL;
+    fn RedrawWindow(hwnd: HWND, lprc_update: *const Rect, hrgn_update: isize, flags: u32) -> BOOL;
     fn ScreenToClient(hwnd: HWND, lp_point: *mut Point) -> BOOL;
     /// The other direction, needed once Explorer hands back an item position:
     /// those are list-view client coordinates, and the click is judged in screen
@@ -434,6 +458,76 @@ pub fn toggle_desktop_icons() -> Result<bool, String> {
     Ok(hidden)
 }
 
+/// True while the desktop's own content (the boxes) is hidden by the double
+/// click. Read by `boxes_get` so a reloaded page comes back in the right state.
+pub fn content_hidden() -> bool {
+    CONTENT_HIDDEN.load(Ordering::SeqCst)
+}
+
+/// Hide or show the desktop's content — the boxes layer.
+///
+/// Double-clicking blank wallpaper used to toggle Explorer's *icon* layer.
+/// Measured against the now-box-organized desktop that does the wrong thing
+/// twice: it hides items the boxes already collected, and showing Explorer's
+/// icons requires the wallpaper page to drop its own background, which leaves
+/// the desktop black wherever the engine paints (reported as "双击桌面后桌面
+/// 是黑色的"). Toggling the content layer keeps the wallpaper painted — only
+/// the boxes go away, which is what "hide the desktop content" means once the
+/// content is the boxes.
+pub fn toggle_desktop_content() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = LAST_CONTENT_TOGGLE_MS.swap(now, Ordering::SeqCst);
+    if now.saturating_sub(last) < 500 {
+        return CONTENT_HIDDEN.load(Ordering::SeqCst);
+    }
+    let hidden = !CONTENT_HIDDEN.load(Ordering::SeqCst);
+    CONTENT_HIDDEN.store(hidden, Ordering::SeqCst);
+    // The hit-test geometry still describes boxes that are no longer on screen.
+    // Drop it while the content is away (the wallpaper window goes click-through
+    // everywhere, so the next double-click reaches the desktop), and hand the
+    // layer its interactivity back when it returns — it re-reports its rects on
+    // remount.
+    if hidden {
+        crate::platform::set_enabled(false);
+        crate::platform::set_rects(Vec::new());
+        // Widgets share the same surface: hide their rects too, or a
+        // double-click over a widget would stop reaching the desktop.
+        crate::platform::set_widgets_enabled(false);
+        crate::platform::set_widget_rects(Vec::new());
+    } else {
+        crate::platform::set_enabled(true);
+        crate::platform::set_widgets_enabled(crate::widgets::layer_enabled());
+    }
+    crate::platform::emit_desktop_content_event(hidden);
+    hidden
+}
+
+/// Diagnostic only — deliberately does **not** touch the icon layer's styles.
+///
+/// This used to clear `WS_EX_LAYERED` from `SHELLDLL_DefView` to unstick icons
+/// that "never got layered attributes". On Windows 11 that window is layered
+/// *by design* and clearing the bit stops Explorer painting altogether: the
+/// desktop went solid black — no wallpaper, no icons — with `DefView`
+/// `visible=true` and `SysListView32` still reporting 666 items. Reproduced
+/// 2026-11-18 23:23 (log: "cleared leftover WS_EX_LAYERED on icon layer"
+/// immediately followed by a black desktop), fixed by explorer restart only.
+/// So the bit stays exactly as Explorer left it; this function just records
+/// what it saw.
+fn unlayer_icon_window(hwnd: HWND) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_LAYERED != 0 {
+            crate::blog("desktop_shell: icon layer is layered (left alone)");
+        }
+    }
+}
+
 /// Hide or show Explorer's icon layer.
 ///
 /// `Err` means *nothing was changed*: the icon layer could not be found. The
@@ -441,6 +535,7 @@ pub fn toggle_desktop_icons() -> Result<bool, String> {
 /// flipping `ICONS_HIDDEN` on a no-op would desynchronise it from the real
 /// desktop, and then every later toggle moves in the wrong direction, which is
 /// exactly the "button stopped responding" symptom.
+
 pub fn set_desktop_icons_hidden(hidden: bool) -> Result<(), String> {
     let progman_c = wide("Progman");
     let progman = unsafe { FindWindowExW(0, 0, progman_c.as_ptr(), std::ptr::null()) };
@@ -469,21 +564,45 @@ pub fn set_desktop_icons_hidden(hidden: bool) -> Result<(), String> {
     let list_c = wide("SysListView32");
     let list = unsafe { FindWindowExW(def, 0, list_c.as_ptr(), std::ptr::null()) };
     let cmd = if hidden { SW_HIDE } else { SW_SHOW };
-    // When the wallpaper surface is parented into `SHELLDLL_DefView`, hiding
-    // the view hides our surface with it (measured: the whole subtree reported
-    // `vis=False` and the desktop went blank). In that configuration hide only
-    // the icon list and leave the parent visible — this is exactly what
-    // Coodesker does (`SysListView32` hidden under a live `SHELLDLL_DefView`).
+    // Hide only the item list, never `SHELLDLL_DefView` itself.
+    //
+    // Measured 2026-11-19: double-clicking the wallpaper (which hides the icons)
+    // turned the whole desktop black — wallpaper gone, boxes and widgets still
+    // drawn, because those are our own windows. On Windows 11 `SHELLDLL_DefView`
+    // is the composition surface that draws *both* the wallpaper and the icons
+    // (that is why Explorer keeps it layered), so `ShowWindow(def, SW_HIDE)`
+    // removes the wallpaper as well. Hiding `SysListView32` alone leaves the
+    // parent alive and painting, which is exactly the Coodesker arrangement and
+    // the only one that keeps the sky on screen.
     let adopt = crate::platform::adopt_active();
+    let _ = adopt;
     unsafe {
         if list != 0 {
             let _ = ShowWindow(list, cmd);
+        } else {
+            crate::blog("desktop_shell: SysListView32 not found — icons untouched");
         }
-        if !adopt {
-            let _ = ShowWindow(def, cmd);
+        // Showing is safe and needs both: measured 2026-11-19 that
+        // `ShowWindow(list, SW_SHOW)` alone left the list hidden (DefView
+        // visible, 666 items, `vis=False`, desktop bare). Explorer re-applies
+        // its own visibility when the view is shown, so show the parent too —
+        // unlike hiding, showing cannot take the wallpaper away.
+        if !hidden {
+            let _ = ShowWindow(def, SW_SHOW);
         }
     }
-    reg_write_hideicons(hidden);
+    if !hidden {
+        // Showing is also the restore path (exit / dirty-exit repair). Undo any
+        // leftover layered bit so the icons actually paint again.
+        unlayer_icon_window(def);
+        unlayer_icon_window(list);
+    }
+    reg_clear_hideicons();
+    if !hidden {
+        // Showing is also the restore path (exit / dirty-exit repair). Clear the
+        // persisted view flag too, or the next Explorer start hides them again.
+        reg_clear_view_noicons();
+    }
     ICONS_HIDDEN.store(hidden, Ordering::SeqCst);
     // The engine wallpaper window sits above Explorer's icon layer. Showing
     // the icons alone leaves them covered by an opaque wallpaper `<img>`; the
@@ -491,6 +610,180 @@ pub fn set_desktop_icons_hidden(hidden: bool) -> Result<(), String> {
     // transparent while icons are visible, so they show through (boxes stay).
     crate::platform::emit_desktop_icons_event(hidden);
     Ok(())
+}
+
+/// At logon Explorer's `SHELLDLL_DefView` can register a beat after our
+/// autostart launches; the one-shot hide then finds nothing and leaves the
+/// desktop icons on screen. Poll for the icon layer until it appears, then
+/// hide. Runs on a worker thread, gives up after ~20 s.
+pub fn spawn_icon_hide_retry() {
+    std::thread::spawn(|| {
+        for attempt in 1..=20u32 {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            match set_desktop_icons_hidden(true) {
+                Ok(()) => {
+                    crate::blog(&format!("icon hide retry: succeeded on attempt {attempt}"));
+                    return;
+                }
+                Err(e) => crate::blog(&format!("icon hide retry {attempt}: {e}")),
+            }
+        }
+        crate::blog("icon hide retry: gave up after 20s");
+    });
+}
+
+/// Companion process that outlives the app: `NexDesk.exe --restore-guard <pid>`.
+///
+/// Nothing of ours runs when the process is killed, and that is exactly the
+/// case that left the desktop icon-less ("软件自己死了，怎么不显示我原本的桌面").
+/// The guard holds a synchronize handle on the app, blocks on it, and the
+/// moment it goes away — crash, Task Manager, logoff — puts the desktop back
+/// and brings the app up again unless the quit was a clean one.
+///
+/// The brake against a startup crash loop is the run marker: it stores when
+/// this run began, so a death within [`GUARD_MIN_UPTIME`] means the app never
+/// got far enough to be worth restarting.
+pub fn restore_guard(parent: u32) {
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
+        fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = u32::MAX;
+    /// Shorter than this and the app is crash-looping: one restart of a
+    /// two-second crash only doubles the crash.
+    const GUARD_MIN_UPTIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+    let began = std::time::Instant::now();
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, parent) };
+    if handle == 0 {
+        // Already gone before we attached — restore, then treat it as dirty.
+        crate::blog("restore guard: parent already gone on attach");
+        restore_desktop_icons();
+        reg_clear_hideicons();
+        return;
+    }
+    unsafe {
+        WaitForSingleObject(handle, INFINITE);
+        let mut code = 0u32;
+        let _ = GetExitCodeProcess(handle, &mut code);
+        let _ = CloseHandle(handle);
+        crate::blog(&format!(
+            "restore guard: parent {parent} exited code={code} after {}s",
+            began.elapsed().as_secs()
+        ));
+        // Clean quit: the app deletes the marker itself and exits 0.
+        let marker = crate::config::read_run_marker();
+        let clean = code == 0 && marker.is_none();
+        if clean {
+            restore_desktop_icons();
+            reg_clear_hideicons();
+        } else {
+            // A death, not a quit: put the desktop back the way it was before
+            // NexDesk touched it — original wallpaper, icons, stock taskbar.
+            crate::restore_system_state("restore guard");
+        }
+        crate::blog("restore guard: desktop handed back");
+        if clean {
+            return;
+        }
+        let ran = marker
+            .map(|m| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                std::time::Duration::from_millis(now.saturating_sub(m.started_ms))
+            })
+            .unwrap_or_else(|| began.elapsed());
+        if ran < GUARD_MIN_UPTIME {
+            crate::blog(&format!(
+                "restore guard: app ran only {}s — not restarting it",
+                ran.as_secs()
+            ));
+            return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            crate::blog(&format!("restore guard: restarting {}", exe.display()));
+            let _ = std::process::Command::new(exe)
+                .current_dir(crate::paths::root())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+}
+
+/// Hand the icon layer back to whoever owns it: quit / dirty-exit repair, the
+/// launch-time reset, and turning the boxes layer off.
+///
+/// Unlike the interactive toggle this must not fight a third-party desktop
+/// manager. Coodesker parks its own surface (`_cls_desk_`) inside
+/// `SHELLDLL_DefView` and keeps Explorer's `SysListView32` hidden while it draws
+/// the icons itself. Force-showing the list and clearing `HideIcons` here (what
+/// the plain toggle does) clobbers that manager and leaves the desktop blank
+/// after quit — the "desktop doesn't restore" report. When such a surface is
+/// present, hand the icon layer back untouched; only undo a leftover layered
+/// bit and ask for a repaint.
+pub fn restore_desktop_icons() {
+    // Registry first, and unconditionally: both forms outlive a shell restart,
+    // so undoing only the window state leaves the desktop blank the next time
+    // Explorer starts (measured 2026-11-17: three restarts came back empty).
+    reg_clear_hideicons();
+    reg_clear_view_noicons();
+    let progman_c = wide("Progman");
+    let progman = unsafe { FindWindowExW(0, 0, progman_c.as_ptr(), std::ptr::null()) };
+    let def_c = wide("SHELLDLL_DefView");
+    let mut def = if progman != 0 {
+        unsafe { FindWindowExW(progman, 0, def_c.as_ptr(), std::ptr::null()) }
+    } else {
+        0
+    };
+    if def == 0 {
+        // Walk every WorkerW, not just the first one. Explorer can park the icon
+        // layer under a later WorkerW (a wallpaper engine, a secondary-monitor
+        // host), and stopping at the first one is why the restore silently gave
+        // up and left the desktop icon-less after a crash.
+        let worker_c = wide("WorkerW");
+        let mut worker: HWND = 0;
+        loop {
+            worker = unsafe { FindWindowExW(0, worker, worker_c.as_ptr(), std::ptr::null()) };
+            if worker == 0 {
+                break;
+            }
+            let found = unsafe { FindWindowExW(worker, 0, def_c.as_ptr(), std::ptr::null()) };
+            if found != 0 {
+                def = found;
+                break;
+            }
+        }
+    }
+    if def == 0 {
+        crate::blog("restore: SHELLDLL_DefView not found — icon layer untouched");
+        ICONS_HIDDEN.store(false, Ordering::SeqCst);
+        return;
+    }
+    let list_c = wide("SysListView32");
+    let list = unsafe { FindWindowExW(def, 0, list_c.as_ptr(), std::ptr::null()) };
+    unlayer_icon_window(def);
+    unlayer_icon_window(list);
+    // Show *both*. Hiding only `SysListView32` (what the toggle does) leaves a
+    // visible parent with a hidden list, and a third-party desk manager owning
+    // `_cls_desk_` used to make this function return early with just the parent
+    // re-shown — the exact "图标没回来" state. Showing the list is idempotent.
+    unsafe {
+        if list != 0 {
+            let _ = ShowWindow(list, SW_SHOW);
+        }
+        let _ = ShowWindow(def, SW_SHOW);
+        let _ = RedrawWindow(def, std::ptr::null(), 0, RDW_REFRESH);
+    }
+    ICONS_HIDDEN.store(false, Ordering::SeqCst);
+    crate::platform::emit_desktop_icons_event(false);
+    crate::blog("restore: desktop icons shown");
 }
 
 pub fn icons_hidden() -> bool {
@@ -1464,7 +1757,10 @@ fn shell_worker(rx: Receiver<()>) {
             // Same re-check the right-click path makes before it shows any UI —
             // it walks the Z-order past our transparent layers.
             let on_desktop = click_lands_on_desktop(Point { x, y });
-            let on_box = crate::platform::point_in_box(x, y);
+            // While the content is hidden there are no boxes on screen, whatever
+            // the cached geometry still says — a stale rect must not swallow the
+            // click that brings the desktop content back.
+            let on_box = !content_hidden() && crate::platform::point_in_box(x, y);
             // "Did it hit an icon?" is answered by Explorer's own hit test,
             // which needs no timing guess. Only when that probe cannot run does
             // the worker fall back to the selection the click left behind — and
@@ -1528,9 +1824,15 @@ fn shell_worker(rx: Receiver<()>) {
                 title_of(target)
             ));
             if verdict == "blank wallpaper" {
+                // Boxes and widgets are windows of their own now, floating
+                // above Explorer's icon list, so hiding the icons keeps both
+                // of them (and the weather layer) painted — the Wallpaper
+                // Engine gesture the user asked for. The old "hide the content
+                // layer" branch only existed because a full-screen surface used
+                // to paint the boxes *and* cover the icons at the same time.
                 if let Ok(hidden) = toggle_desktop_icons() {
                     crate::blog(&format!(
-                        "desktop_shell: dblclick toggled desktop icons -> {}",
+                        "desktop_shell: dblclick toggled desktop icons -> {} (boxes/widgets kept)",
                         if hidden { "hidden" } else { "shown" }
                     ));
                     crate::platform::emit_desktop_icons_event(hidden);
@@ -1553,7 +1855,7 @@ fn shell_worker(rx: Receiver<()>) {
                 class_of(raw),
                 class_of(target)
             ));
-            let inside_box = crate::platform::point_in_box(rx, ry);
+            let inside_box = !content_hidden() && crate::platform::point_in_box(rx, ry);
             // The hook only refuses our own interactive UI, so a request from
             // anywhere else arrives — and our click-through wallpaper layer
             // makes another app's pixel look like the desktop to a plain
@@ -1786,43 +2088,150 @@ pub fn spawn_hotkey_thread() {
     });
 }
 
-/// Write Explorer's HideIcons value directly — spawning powershell per
-/// toggle cost a cold ~1-2s burst on every startup/toggle.
+/// Clear Explorer's `HideIcons` value — and never write it.
 ///
-/// It has to be REG_DWORD: Explorer reads `HideIcons` as a DWORD, so the REG_SZ
-/// `"1"`/`"0"` written here before was accepted by the API and ignored by the
-/// shell, and the hidden-icons choice silently did not survive an Explorer
-/// restart. `RegSetValueExW` replaces the entry *including its type*, so this
-/// also repairs the bad REG_SZ that earlier builds left behind.
-fn reg_write_hideicons(hidden: bool) {
-    use crate::win32::{RegCloseKey, RegOpenKeyExW, RegSetValueExW};
+/// Hiding the icon layer is a *live-window* state of this app, not a preference
+/// of the shell. Writing `HideIcons` made it persistent: on 2026-11-17 the
+/// process died while the boxes layer owned the desktop, `HideIcons` stayed at
+/// `1`, and the desktop came up with no icons at all ("软件死了，怎么不显示我
+/// 原本的桌面"). Registry is also read by every *future* Explorer session, so a
+/// crash could blank the desktop across reboots. The value is therefore only
+/// ever deleted here — Explorer's startup default is "icons visible", which is
+/// exactly the state a quit or a crash should leave behind.
+fn reg_clear_hideicons() {
+    use crate::win32::{RegCloseKey, RegOpenKeyExW};
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegDeleteValueW(h: isize, name: *const u16) -> i32;
+    }
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
     const KEY_SET_VALUE: u32 = 0x0002;
-    const REG_DWORD: u32 = 4;
     unsafe {
         let mut hk = 0isize;
         let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced");
         if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut hk) != 0 || hk == 0
         {
-            crate::blog(
-                "desktop_shell: cannot open Explorer\\Advanced — icon choice will not persist",
-            );
+            crate::blog("desktop_shell: cannot open Explorer\\Advanced — HideIcons left as is");
             return;
         }
         let name = wide("HideIcons");
-        let data: u32 = u32::from(hidden);
-        if RegSetValueExW(
-            hk,
-            name.as_ptr(),
-            0,
-            REG_DWORD,
-            &data as *const u32 as *const u8,
-            4,
-        ) != 0
-        {
-            crate::blog("desktop_shell: HideIcons write failed — icon choice will not persist");
+        let r = RegDeleteValueW(hk, name.as_ptr());
+        // 2 = ERROR_FILE_NOT_FOUND: nothing to clear, which is the good case.
+        if r != 0 && r != 2 {
+            crate::blog(&format!("desktop_shell: HideIcons clear failed ({r})"));
         }
         RegCloseKey(hk);
+    }
+}
+
+/// Clear the shell's *persisted* "no icons" view flag.
+///
+/// `HideIcons` is only half of it. Explorer mirrors the desktop view's
+/// `FWF_NOICONS` bit into `Shell\Bags\<n>\Desktop` → `FFlags`, and that DWORD is
+/// what survives a shell restart. Measured 2026-11-17 after a clean quit: the
+/// icon windows had been shown again, yet the desktop stayed empty across three
+/// Explorer restarts, `FFlags` read `0x40201224` (NOICONS set) every time, and
+/// each `HideIcons=0` was rewritten back to `1` by the view that still carried
+/// the bit. Deleting the value alone can never fix that, so the bit is cleared
+/// here — and on every bag, because the desktop can be saved under any index.
+fn reg_clear_view_noicons() {
+    use crate::win32::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW};
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegEnumKeyExW(
+            h: isize,
+            i: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *const u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write: *mut u64,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+    const REG_DWORD: u32 = 4;
+    /// `FWF_NOICONS`, the folder-view flag behind "show desktop icons = off".
+    const FWF_NOICONS: u32 = 0x0000_1000;
+    unsafe {
+        let mut bags = 0isize;
+        let bags_sub = wide("Software\\Microsoft\\Windows\\Shell\\Bags");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, bags_sub.as_ptr(), 0, KEY_ENUMERATE_SUB_KEYS, &mut bags)
+            != 0
+            || bags == 0
+        {
+            crate::blog("desktop_shell: cannot open Shell\\Bags — view flag left as is");
+            return;
+        }
+        let mut cleared = 0usize;
+        for i in 0..64u32 {
+            let mut name = [0u16; 64];
+            let mut name_len = name.len() as u32;
+            let r = RegEnumKeyExW(
+                bags,
+                i,
+                name.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if r != 0 {
+                break;
+            }
+            let bag: String = name[..name_len as usize]
+                .iter()
+                .map(|&c| char::from_u32(c as u32).unwrap_or('?'))
+                .collect();
+            let path = wide(&format!(
+                "Software\\Microsoft\\Windows\\Shell\\Bags\\{bag}\\Desktop"
+            ));
+            let mut key = 0isize;
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                path.as_ptr(),
+                0,
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                &mut key,
+            ) != 0
+                || key == 0
+            {
+                continue;
+            }
+            let val_name = wide("FFlags");
+            let mut ty = 0u32;
+            let mut data = [0u8; 4];
+            let mut len = 4u32;
+            let q = RegQueryValueExW(
+                key,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                data.as_mut_ptr(),
+                &mut len,
+            );
+            if q == 0 && ty == REG_DWORD && len >= 4 {
+                let mut v = u32::from_le_bytes(data);
+                if v & FWF_NOICONS != 0 {
+                    v &= !FWF_NOICONS;
+                    let bytes = v.to_le_bytes();
+                    if RegSetValueExW(key, val_name.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4) == 0 {
+                        cleared += 1;
+                    }
+                }
+            }
+            RegCloseKey(key);
+        }
+        RegCloseKey(bags);
+        if cleared > 0 {
+            crate::blog(&format!(
+                "desktop_shell: cleared FWF_NOICONS in {cleared} desktop view bag(s)"
+            ));
+        }
     }
 }
 

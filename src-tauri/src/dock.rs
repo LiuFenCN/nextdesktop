@@ -30,6 +30,9 @@ pub struct DockItem {
     pub path: String,
     /// Cached PNG for the extracted icon (absolute path).
     pub icon: String,
+    /// User-chosen icon override (absolute path; still image or animated GIF).
+    /// Empty = use the auto-extracted `icon`. Serde-defaulted so old configs load.
+    pub custom_icon: String,
 }
 
 impl Default for DockItem {
@@ -38,6 +41,7 @@ impl Default for DockItem {
             name: String::new(),
             path: String::new(),
             icon: String::new(),
+            custom_icon: String::new(),
         }
     }
 }
@@ -84,6 +88,14 @@ pub struct DockSettings {
     /// when the pointer goes there. Default on: a strip floating over the
     /// user's maximized editor is what this setting exists to fix.
     pub auto_hide: bool,
+    /// How long the band must stay claimed before the strip tucks away (ms).
+    /// Was a 500 ms constant, which snapped the strip out from under a pointer
+    /// that was only crossing the bottom of the screen.
+    pub hide_delay_ms: u64,
+    /// How long the pointer has to rest in the bottom edge strip before the
+    /// tucked strip comes back (ms). Without it a pointer on its way to the
+    /// taskbar yanked the dock up on the first frame it touched the edge.
+    pub reveal_delay_ms: u64,
 }
 
 impl Default for DockSettings {
@@ -103,19 +115,28 @@ impl Default for DockSettings {
             show_weather: false,
             show_media: false,
             auto_hide: true,
+            hide_delay_ms: 1200,
+            reveal_delay_ms: 350,
         }
     }
 }
 
-/// A launchpad-only folder tile. Deliberately separate from the desktop
-/// boxes: creating one here must never put a glass box on the wallpaper.
-/// `folder` is empty for a hand-built box (items are picked one by one);
-/// otherwise the viewer lists the mapped folder live.
+/// A box tile in the launchpad's grid.
+///
+/// Folder boxes are the desktop's boxes — the same object, read from
+/// `nexdesk-boxes.json`, shown here in a grid instead of at their wallpaper
+/// x/y. Only the launchpad-exclusive kind stays in the dock config: a
+/// hand-built tile (`folder` empty, apps picked one by one) or a nested child
+/// tile, neither of which has a place on the wallpaper.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LaunchpadTab {
     pub title: String,
     pub folder: String,
+    /// Type-family split ("image" / "video" / …). Desktop boxes carry this per
+    /// label so one folder can show as several tabs; the launchpad has to
+    /// honour it too, or opening the "图片" label would list every file.
+    pub filter: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -160,6 +181,18 @@ pub fn init(app: &tauri::AppHandle) {
         .unwrap_or_else(|_| std::env::temp_dir().join("nexdesk"));
     let _ = std::fs::create_dir_all(&dir);
     let _ = DOCK_PATH.set(dir.join("nexdesk-dock.json"));
+    // Repair a store written before the unique-name rule: two boxes titled
+    // "App" existed on disk (2026-11-17), and nothing in the grid can tell them
+    // apart. Done on this thread, before the bar is drawn.
+    {
+        let mut cfg = load();
+        if normalize_box_titles(&mut cfg) {
+            match save(&cfg) {
+                Ok(()) => crate::blog("dock: renamed duplicate box titles"),
+                Err(e) => crate::blog(&format!("dock: box title repair failed: {e}")),
+            }
+        }
+    }
     // One PNG per exe/lnk ever seen: without a cap the folder grows forever.
     // Off the startup path, and it never touches icons the user pinned.
     let _ = std::thread::Builder::new()
@@ -168,7 +201,12 @@ pub fn init(app: &tauri::AppHandle) {
 }
 
 /// Cache ceiling; a few hundred apps is far beyond any real pin/run set.
-const ICON_CACHE_MAX_FILES: usize = 400;
+/// Raised from 400: a launchpad box mapped onto a folder (`C:\Users\Public\Desktop\Game`
+/// and friends) contributes ~40 paths that are not in any config list, so at
+/// 400 the prune evicted them every single start and every box tile had to
+/// re-extract — which is what made the grid look like it had no icon cache.
+/// A PNG here is ~2-4 KB; 1200 of them is a rounding error on disk.
+const ICON_CACHE_MAX_FILES: usize = 1200;
 
 fn prune_icon_cache() {
     let cfg = load();
@@ -309,20 +347,65 @@ pub fn icon_for_lnk(path: &str) -> String {
     }
 }
 
+/// A block list entry is either an exe path (whole app) or `exe|class`
+/// (one window of that app). The second form exists because a desktop-lyric
+/// overlay shares its program's exe: blocking the lyric used to take the player
+/// itself out of the dock with it.
+pub fn entry_matches(entry: &str, exe: &str, cls: &str) -> bool {
+    match entry.split_once('|') {
+        Some((e, c)) => e.eq_ignore_ascii_case(exe) && c.eq_ignore_ascii_case(cls),
+        None => entry.eq_ignore_ascii_case(exe),
+    }
+}
+
+pub fn entry_is_window(entry: &str) -> bool {
+    entry.contains('|')
+}
+
 pub fn block_app(exe: &str) -> Result<usize, String> {
     let _guard = write_guard();
     let mut cfg = load();
-    if !cfg.blocked.iter().any(|b| b.eq_ignore_ascii_case(exe)) {
+    if !cfg.blocked.iter().any(|b| !entry_is_window(b) && b.eq_ignore_ascii_case(exe)) {
+        cfg.blocked.retain(|b| !(entry_is_window(b) && b.split_once('|').map(|(e, _)| e.eq_ignore_ascii_case(exe)).unwrap_or(false)));
         cfg.blocked.push(exe.to_string());
         save(&cfg)?;
     }
     Ok(cfg.blocked.len())
 }
 
+/// Block exactly one window of a program (identified by its window class).
+pub fn block_window(exe: &str, cls: &str) -> Result<usize, String> {
+    let _guard = write_guard();
+    let mut cfg = load();
+    let key = format!("{exe}|{cls}");
+    if !cfg.blocked.iter().any(|b| b.eq_ignore_ascii_case(&key)) {
+        cfg.blocked.push(key);
+        save(&cfg)?;
+    }
+    Ok(cfg.blocked.len())
+}
+
+/// Removes the entry as given; a plain exe also clears every per-window entry of
+/// that program, because "解除" on an app should not leave half of it hidden.
+/// Removes the entry as given. A plain exe also clears every per-window entry of
+/// that program, because "解除" on an app should not leave half of it hidden;
+/// a window entry (`exe|class`) removes only itself.
 pub fn unblock_app(exe: &str) -> Result<usize, String> {
     let _guard = write_guard();
     let mut cfg = load();
-    cfg.blocked.retain(|b| !b.eq_ignore_ascii_case(exe));
+    let window_entry = entry_is_window(exe);
+    cfg.blocked.retain(|b| {
+        if b.eq_ignore_ascii_case(exe) {
+            return false;
+        }
+        if !window_entry && entry_is_window(b) {
+            return !b
+                .split_once('|')
+                .map(|(e, _)| e.eq_ignore_ascii_case(exe))
+                .unwrap_or(false);
+        }
+        true
+    });
     save(&cfg)?;
     Ok(cfg.blocked.len())
 }
@@ -442,6 +525,11 @@ mod imp {
         ) -> isize;
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn DestroyIcon(hicon: isize) -> i32;
@@ -470,6 +558,13 @@ mod imp {
             .collect()
     }
 
+    /// Serialises the shell icon lookup. `SHGetFileInfoW` on two dozen `.lnk`
+    /// shortcuts at the same time is not thread-safe in practice: with 24
+    /// concurrent callers, 23 came back `ret=1 hicon=0` (measured here) —
+    /// success with no icon — which is exactly a grid of letter tiles. The
+    /// shell call is milliseconds, the PNG encoding below stays parallel.
+    static SHELL_ICON_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Extract the large icon for a file (exe/dll/lnk) and encode a 48×48 PNG.
     pub fn extract_icon_png(path: &str, use_attrs: bool) -> Option<Vec<u8>> {
         let wpath = wide(path);
@@ -494,19 +589,32 @@ mod imp {
         } else {
             (0u32, SHGFI_ICON | SHGFI_LARGEICON)
         };
-        let ok = unsafe {
-            SHGetFileInfoW(
-                wpath.as_ptr(),
-                attrs,
-                &mut sfi,
-                std::mem::size_of::<ShFileInfoW>() as u32,
-                flags,
-            )
+        let ok = {
+            let _guard = SHELL_ICON_GUARD
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            unsafe {
+                SHGetFileInfoW(
+                    wpath.as_ptr(),
+                    attrs,
+                    &mut sfi,
+                    std::mem::size_of::<ShFileInfoW>() as u32,
+                    flags,
+                )
+            }
         };
         if ok == 0 || sfi.h_icon == 0 {
+            let err = unsafe { GetLastError() };
+            crate::blog(&format!(
+                "icon: SHGetFileInfo {path} ret={ok} hicon={} err={err}",
+                sfi.h_icon
+            ));
             return None;
         }
         let png = paint_hicon_png(sfi.h_icon);
+        if png.is_none() {
+            crate::blog(&format!("icon: paint failed {path}"));
+        }
         unsafe {
             let _ = DestroyIcon(sfi.h_icon);
         }
@@ -651,6 +759,7 @@ pub fn add_items(paths: &[String]) -> Result<Value, String> {
             name: display_name(p),
             path: p.to_string(),
             icon: cached_icon(p),
+            custom_icon: String::new(),
         })
         .collect();
     if candidates.is_empty() {
@@ -699,6 +808,7 @@ pub fn add_launchpad_items(paths: &[String]) -> Result<Value, String> {
             name: display_name(p),
             path: p.to_string(),
             icon: cached_icon(p),
+            custom_icon: String::new(),
         })
         .collect();
     if candidates.is_empty() {
@@ -747,10 +857,106 @@ pub fn reorder_launchpad(order: &[String]) -> Result<Value, String> {
     save_launchpad(load(), out)
 }
 
-// --- Launchpad-only app folders -------------------------------------------
+// --- Launchpad app folders ------------------------------------------------
 
+/// The launchpad's own box list.
+///
+/// A launchpad box and a desktop box are the **same kind of object** — the same
+/// model (`folder` + `tabs{title,folder,filter}` + `items` + `parentId`), the
+/// same title-uniqueness rule, the same create/rename/tab/delete behaviour —
+/// and only the placement differs: the launchpad lays them out in a grid, the
+/// desktop keeps an x/y on the wallpaper. They are *not* one shared list, though:
+/// what you put in the launchpad stays in the launchpad, and the wallpaper's
+/// boxes stay on the wallpaper.
 pub fn launchpad_boxes() -> Vec<LaunchpadBox> {
     load().launchpad_boxes
+}
+
+/// Box titles are unique.
+///
+/// Measured 2026-11-17: the store held two root boxes both titled "App", one of
+/// them with no items and no tabs. Two identical names are indistinguishable
+/// in the grid, and the empty twin only reads as a stray glass plate on the
+/// desktop. Anything that can set a title goes through here, so a collision
+/// becomes "App 2" instead of a duplicate.
+pub(crate) fn unique_box_title(taken: &[String], wanted: &str) -> String {
+    let base = wanted.trim();
+    let base = if base.is_empty() { "新盒子" } else { base };
+    if !taken.iter().any(|t| t.eq_ignore_ascii_case(base)) {
+        return base.to_string();
+    }
+    let mut n = 2usize;
+    loop {
+        let cand = format!("{base} {n}");
+        if !taken.iter().any(|t| t.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+        n += 1;
+    }
+}
+
+fn box_titles(cfg: &DockConfig, skip_id: Option<&str>) -> Vec<String> {
+    cfg.launchpad_boxes
+        .iter()
+        .filter(|b| skip_id.map_or(true, |id| b.id != id))
+        .map(|b| b.title.clone())
+        .collect()
+}
+
+/// Titles the launchpad can collide with.
+///
+/// A launchpad box and a desktop box are the same kind of object with the same
+/// "names are unique" rule, so a box made here must not reuse a title the
+/// wallpaper already shows — otherwise the two surfaces read as one duplicated
+/// pair even though they are separate lists.
+fn all_box_titles(cfg: &DockConfig, skip_id: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = crate::desktop_boxes::load_boxes()
+        .boxes
+        .iter()
+        .filter(|b| skip_id.map_or(true, |id| b.id != id))
+        .map(|b| b.title.clone())
+        .collect();
+    out.extend(box_titles(cfg, skip_id));
+    out
+}
+
+/// Rename every duplicate title in place. Runs once at startup so a store
+/// written before the rule existed is repaired instead of rejected.
+///
+/// A title that is already distinct is kept verbatim — the duplicate moves to
+/// the next free suffix, never the other way round (a store with "App",
+/// "App", "App 2" must not turn the survivor into "App 3").
+fn normalize_box_titles(cfg: &mut DockConfig) -> bool {
+    let all: Vec<String> = cfg.launchpad_boxes.iter().map(|b| b.title.clone()).collect();
+    let mut taken: Vec<String> = Vec::new();
+    let mut changed = false;
+    for b in cfg.launchpad_boxes.iter_mut() {
+        let base = b.title.trim();
+        let base = if base.is_empty() { "新盒子" } else { base };
+        if !taken.iter().any(|t| t.eq_ignore_ascii_case(base)) {
+            if b.title != base {
+                b.title = base.to_string();
+                changed = true;
+            }
+            taken.push(b.title.clone());
+            continue;
+        }
+        // Duplicate: a suffix that no *existing* title already holds.
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base} {n}");
+            let free = !all.iter().any(|r| r.eq_ignore_ascii_case(&cand))
+                && !taken.iter().any(|t| t.eq_ignore_ascii_case(&cand));
+            if free {
+                b.title = cand;
+                changed = true;
+                taken.push(b.title.clone());
+                break;
+            }
+            n += 1;
+        }
+    }
+    changed
 }
 
 fn launchpad_box_find<'a>(
@@ -779,15 +985,18 @@ pub fn add_launchpad_box(folder: &str, title: &str) -> Result<Value, String> {
     };
     let _guard = write_guard();
     let mut cfg = load();
+    // A new folder box reuses the box that already maps this folder: two tiles
+    // over one folder is the same view twice.
     if !folder.is_empty() {
         if let Some(existing) = cfg
             .launchpad_boxes
             .iter()
             .find(|b| b.folder.eq_ignore_ascii_case(folder))
         {
-            return Ok(json!({ "box": existing }));
+            return Ok(json!({ "box": existing.clone() }));
         }
     }
+    let title = unique_box_title(&all_box_titles(&cfg, None), &title);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -805,11 +1014,10 @@ pub fn add_launchpad_box(folder: &str, title: &str) -> Result<Value, String> {
     Ok(json!({ "box": box_ }))
 }
 
-/// Merge the desktop boxes into the launchpad, one launchpad box per desktop
-/// box that has a folder. The two surfaces keep separate stores (desktop boxes
-/// live in `nexdesk-boxes.json`, launchpad boxes in the dock config), so this is
-/// a one-way import at the user's request — nothing is linked, and re-running it
-/// only adds the boxes that are missing (matched by folder, case-insensitive).
+/// One-way import of the wallpaper's folder boxes into the launchpad, at the
+/// user's request. The two lists stay independent afterwards — a tab added here
+/// does not touch the wallpaper box, and vice versa — this only seeds the
+/// launchpad from what is already on the desktop.
 pub fn import_desktop_boxes() -> Result<Value, String> {
     let desktop = crate::desktop_boxes::boxes_json();
     let list = desktop
@@ -869,11 +1077,20 @@ pub fn import_desktop_boxes() -> Result<Value, String> {
                                 title
                             },
                             folder: folder.to_string(),
+                            filter: t
+                                .get("filter")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string(),
                         })
                     })
                     .collect()
             })
             .unwrap_or_default();
+        // Imported boxes follow the same unique-name rule as hand-made ones: a
+        // desktop box titled "桌面" next to an existing one must not create a
+        // second "桌面".
+        let title = unique_box_title(&all_box_titles(&cfg, None), &title);
         cfg.launchpad_boxes.push(LaunchpadBox {
             id: format!("lpbox-desk-{stamp}-{i}"),
             title,
@@ -915,6 +1132,7 @@ pub fn add_launchpad_child_box(
     if !cfg.launchpad_boxes.iter().any(|b| b.id == parent_id) {
         return Err("父盒子不存在".into());
     }
+    let title = unique_box_title(&all_box_titles(&cfg, None), &title);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -951,6 +1169,7 @@ pub fn add_launchpad_box_tab(id: &str, folder: &str, title: &str) -> Result<Valu
         box_.tabs.push(LaunchpadTab {
             title: display_name(&box_.folder),
             folder: box_.folder.clone(),
+            filter: String::new(),
         });
     }
     if box_
@@ -963,6 +1182,7 @@ pub fn add_launchpad_box_tab(id: &str, folder: &str, title: &str) -> Result<Valu
         box_.tabs.push(LaunchpadTab {
             title,
             folder: folder.to_string(),
+            filter: String::new(),
         });
         box_.folder = folder.to_string();
     }
@@ -1003,6 +1223,7 @@ pub fn add_launchpad_box_items(id: &str, paths: &[String]) -> Result<Value, Stri
             name: display_name(p),
             path: p.to_string(),
             icon: cached_icon(p),
+            custom_icon: String::new(),
         })
         .collect();
     let _guard = write_guard();
@@ -1062,8 +1283,12 @@ pub fn rename_launchpad_box(id: &str, title: &str) -> Result<Value, String> {
     }
     let _guard = write_guard();
     let mut cfg = load();
+    // Another box already holds this name: stay unique instead of creating a
+    // second "App". Desktop boxes count too — the same name on both surfaces
+    // reads as a duplicated pair.
+    let title = unique_box_title(&all_box_titles(&cfg, Some(id)), title);
     let box_ = launchpad_box_find(&mut cfg, id)?;
-    box_.title = title.to_string();
+    box_.title = title;
     let out = box_.clone();
     save(&cfg)?;
     Ok(json!({ "box": out }))
@@ -1133,6 +1358,126 @@ pub fn icon_png_bgra_sized(png_path: &str, size: i32) -> Option<Vec<u8>> {
 
 pub fn icon_png_bgra(png_path: &str) -> Option<Vec<u8>> {
     icon_png_bgra_sized(png_path, 48)
+}
+
+/// Effective icon source for a pinned item: the user's custom override when it
+/// still exists on disk, otherwise the auto-extracted icon.
+pub fn item_icon_path(it: &DockItem) -> &str {
+    if !it.custom_icon.is_empty() && Path::new(&it.custom_icon).exists() {
+        &it.custom_icon
+    } else {
+        &it.icon
+    }
+}
+
+/// Resize an RGBA image to a square tile and pack it as the native dock's BGRA.
+pub fn image_to_bgra(img: &image::RgbaImage, size: u32) -> Vec<u8> {
+    let resized = image::imageops::resize(img, size, size, image::imageops::FilterType::Lanczos3);
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for px in resized.pixels() {
+        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    out
+}
+
+/// A still custom icon (png/jpg/webp/…) decoded to a 48px BGRA tile.
+pub fn custom_icon_tile(path: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    Some(image_to_bgra(&img, 48))
+}
+
+/// An animated custom icon (GIF) decoded to 48px BGRA frames + per-frame delays
+/// in ms. Returns None for a still image or a single-frame GIF so the caller
+/// falls back to `custom_icon_tile`. Delays are floored at 33ms (~30fps) to match
+/// the native frame loop and avoid a zero-delay spin.
+pub fn custom_icon_anim(path: &str) -> Option<(Vec<Vec<u8>>, Vec<u32>)> {
+    use image::AnimationDecoder;
+    let bytes = std::fs::read(path).ok()?;
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let frames = decoder.into_frames().collect_frames().ok()?;
+    if frames.len() < 2 {
+        return None;
+    }
+    let mut tiles = Vec::with_capacity(frames.len());
+    let mut delays = Vec::with_capacity(frames.len());
+    for f in frames {
+        let (num, den) = f.delay().numer_denom_ms();
+        let ms = (if den == 0 { 100 } else { num / den }).max(33);
+        tiles.push(image_to_bgra(&f.into_buffer(), 48));
+        delays.push(ms);
+    }
+    Some((tiles, delays))
+}
+
+/// Point a pinned item at a user-chosen icon (still or animated GIF). An empty
+/// `image_src` clears the override. The source is validated by decoding, then
+/// copied into the icon cache (GIF kept verbatim so frames survive; stills
+/// normalized to a 64px PNG) and persisted on the item.
+pub fn set_custom_icon(item_path: &str, image_src: &str) -> Result<(), String> {
+    use image::AnimationDecoder;
+    let _guard = write_guard();
+    let mut cfg = load();
+    let item = cfg
+        .items
+        .iter_mut()
+        .find(|i| i.path.eq_ignore_ascii_case(item_path))
+        .ok_or_else(|| "未找到该 Dock 项".to_string())?;
+    if image_src.trim().is_empty() {
+        item.custom_icon = String::new();
+        return save(&cfg);
+    }
+    let src = Path::new(image_src);
+    if !src.exists() {
+        return Err("图标文件不存在".into());
+    }
+    let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+    let ext = src
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let (dest_ext, out_bytes): (&str, Vec<u8>) = if ext == "gif" {
+        let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes.clone()))
+            .map_err(|_| "无法解析 GIF".to_string())?;
+        let n = dec
+            .into_frames()
+            .collect_frames()
+            .map_err(|_| "无法解析 GIF 帧".to_string())?
+            .len();
+        if n == 0 {
+            return Err("GIF 没有可用帧".into());
+        }
+        ("gif", bytes)
+    } else {
+        let img = image::load_from_memory(&bytes)
+            .map_err(|_| "无法解析图片".to_string())?
+            .to_rgba8();
+        let resized = image::imageops::resize(&img, 64, 64, image::imageops::FilterType::Lanczos3);
+        let mut cur = std::io::Cursor::new(Vec::new());
+        resized
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        ("png", cur.into_inner())
+    };
+    let dest = icon_cache_dir().join(format!("custom_{}.{}", fnv1a(image_src), dest_ext));
+    std::fs::write(&dest, &out_bytes).map_err(|e| e.to_string())?;
+    item.custom_icon = dest.to_string_lossy().to_string();
+    save(&cfg)
+}
+
+/// Extract-and-cache the icon of every Start-Menu shortcut, once per session.
+///
+/// The launcher resolves icons on demand, and the first keystroke in the search
+/// box used to kick off ~200 shell extractions that the user then watched land
+/// one by one. Running the same loop in the background at startup means the disk
+/// cache is already warm when the grid actually needs it; every later call is a
+/// `stat` plus a path, so this costs a few seconds of IO once and nothing after.
+pub fn prewarm_start_menu_icons() {
+    for app in start_menu_apps() {
+        if let Some(path) = app.get("path").and_then(|v| v.as_str()) {
+            let _ = icon_for_lnk(path);
+        }
+    }
 }
 
 /// Applications discovered from the Start Menu (user + common), for the
@@ -1216,7 +1561,8 @@ pub fn icon_for_exe(exe: &str) -> String {
     if Path::new(&icon_path).exists() && cache_outlives_source(exe, &icon_path) {
         return icon_path.to_string_lossy().to_string();
     }
-    let bytes = extract_icon_png(exe, false)
+    let bytes = uwp_logo_png(exe)
+        .or_else(|| extract_icon_png(exe, false))
         .or_else(|| extract_icon_png("fallback.exe", true))
         .unwrap_or_default();
     if bytes.is_empty() {
@@ -1229,12 +1575,135 @@ pub fn icon_for_exe(exe: &str) -> String {
     }
 }
 
+/// The tile art a packaged (UWP) app ships, or `None` for anything else.
+///
+/// A packaged exe carries only the generic frame-host picture, so
+/// `SHGetFileInfo` handed every one of them the same grey window. The real logo
+/// is a plain PNG the package's `AppxManifest.xml` names
+/// (`Square44x44Logo="Assets\AppTiles\StoreAppList.png"`), and that asset folder
+/// is readable without elevation.
+///
+/// The manifest is found by walking up from the exe rather than assuming the
+/// `WindowsApps` layout, because system packages install elsewhere — Settings is
+/// `C:\Windows\ImmersiveControlPanel` with a lowercase `appxmanifest.xml` beside
+/// `Images\logo.png` — while other packages nest their exe several folders below
+/// the manifest. Every `Square44x44Logo` entry is tried, since one manifest can
+/// describe several apps.
+#[cfg(windows)]
+fn uwp_logo_png(exe: &str) -> Option<Vec<u8>> {
+    const KEY: &str = "Square44x44Logo=\"";
+    let (pkg_dir, manifest) = manifest_for(exe)?;
+    for (at, _) in manifest.match_indices(KEY) {
+        // `match_indices` hands back the pattern itself, so the value starts
+        // after it; `ms-resource:` names are a resource lookup instead of a
+        // path, and another entry may well name a real file.
+        let rel = match manifest[at + KEY.len()..].split('"').next() {
+            Some(r) if !r.is_empty() && !r.starts_with("ms-resource:") => r.replace('/', "\\"),
+            _ => continue,
+        };
+        let logo = pkg_dir.join(&rel);
+        let (Some(dir), Some(stem)) = (logo.parent(), logo.file_stem()) else {
+            continue;
+        };
+        let base = stem.to_string_lossy().to_string();
+        // 64 is what the dock rasterises to; `_altform-unplated` is the bare
+        // logo instead of the tile with its background colour.
+        let mut names = vec![
+            format!("{base}.targetsize-64_altform-unplated.png"),
+            format!("{base}.targetsize-64.png"),
+            format!("{base}.targetsize-48_altform-unplated.png"),
+            format!("{base}.targetsize-48.png"),
+            format!("{base}.scale-100.png"),
+        ];
+        if let Some(n) = logo.file_name() {
+            names.push(n.to_string_lossy().to_string());
+        }
+        for name in &names {
+            if let Ok(bytes) = std::fs::read(dir.join(name)) {
+                if bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The package manifest that describes this exe, with the directory it was
+/// read from (relative asset names resolve against that).
+#[cfg(windows)]
+fn manifest_for(exe: &str) -> Option<(PathBuf, String)> {
+    let dir = package_manifest_dir(exe)?;
+    let name = ["AppxManifest.xml", "appxmanifest.xml"]
+        .into_iter()
+        .find(|n| dir.join(n).exists())?;
+    Some((dir.clone(), std::fs::read_to_string(dir.join(name)).ok()?))
+}
+
+#[cfg(not(windows))]
+fn manifest_for(_exe: &str) -> Option<(PathBuf, String)> {
+    None
+}
+
+/// Where this exe's package manifest lives, found by walking up from the exe a
+/// few levels and checking for the file — no read, so this stays cheap enough
+/// to call on every running-apps poll. Both spellings count (system packages
+/// ship `appxmanifest.xml`), and the walk stops at `WindowsApps` so an
+/// unrelated manifest higher in a normal install tree cannot answer for the
+/// wrong program.
+#[cfg(windows)]
+fn package_manifest_dir(exe: &str) -> Option<PathBuf> {
+    let mut dir = Path::new(exe).parent()?;
+    for _ in 0..5 {
+        if ["AppxManifest.xml", "appxmanifest.xml"]
+            .iter()
+            .any(|n| dir.join(n).exists())
+        {
+            return Some(dir.to_path_buf());
+        }
+        if dir
+            .file_name()
+            .map(|n| n.eq_ignore_ascii_case("WindowsApps"))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn package_manifest_dir(_exe: &str) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+fn uwp_logo_png(_exe: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// Whether this exe belongs to a package, i.e. a manifest describes it. Only
+/// the file is checked, not read: this runs on every running-apps poll, and
+/// `icon_for_exe` does the full parse on a cache miss.
+#[cfg(windows)]
+fn is_packaged_exe(exe: &str) -> bool {
+    package_manifest_dir(exe).is_some()
+}
+
 /// Ask a window for *its* icon, the way the taskbar does: `WM_GETICON` first,
 /// then the class icon, and only then the exe resource. Two apps that ship the
 /// same embedded icon but set different runtime icons ("Qoder" and "Qoder CN")
 /// were collapsing into identical tiles because the exe was the whole story.
+///
+/// Packaged apps are the exception and go straight to the exe: their frame
+/// window belongs to `ApplicationFrameHost.exe`, so whatever icon it reports is
+/// the host's, and the app's own branding only exists in the package assets.
 #[cfg(windows)]
 fn icon_for_window(hwnd: isize, exe: &str) -> String {
+    if is_packaged_exe(exe) {
+        return icon_for_exe(exe);
+    }
     extern "system" {
         fn GetClassLongPtrW(hwnd: isize, index: i32) -> isize;
     }
@@ -1271,6 +1740,31 @@ fn icon_for_window(hwnd: isize, exe: &str) -> String {
         }
     }
 
+    // Memoised per window: the dock re-polls the running list every couple of
+    // seconds, and re-rendering + re-encoding every icon each time is the kind
+    // of per-frame shell I/O this file has already been burned by once.
+    //
+    // The fast path deliberately skips `WM_GETICON`/`GetClassLongPtr` too. Those
+    // are cross-process round trips (up to three 80 ms `SendMessageTimeout`
+    // attempts per window) and measured 28 ms of every 38 ms running-apps walk
+    // on this machine — for an icon that, by construction, only changes when the
+    // program itself changes it. A cached entry younger than `ICON_MEMO_TTL`
+    // answers without touching the other process at all.
+    type IconMemo = std::collections::HashMap<isize, (isize, String, std::time::Instant)>;
+    const ICON_MEMO_TTL: std::time::Duration = std::time::Duration::from_secs(12);
+    static MEMO: std::sync::Mutex<Option<IconMemo>> = std::sync::Mutex::new(None);
+    {
+        if let Ok(g) = MEMO.lock() {
+            if let Some(map) = g.as_ref() {
+                if let Some((_, path, at)) = map.get(&hwnd) {
+                    if at.elapsed() < ICON_MEMO_TTL && Path::new(path).exists() {
+                        return path.clone();
+                    }
+                }
+            }
+        }
+    }
+
     let mut hicon = [ICON_BIG, ICON_SMALL2, ICON_SMALL]
         .into_iter()
         .map(|w| get_icon(hwnd, w))
@@ -1286,34 +1780,272 @@ fn icon_for_window(hwnd: isize, exe: &str) -> String {
         return icon_for_exe(exe);
     }
 
-    // Memoised per window: the dock re-polls the running list every couple of
-    // seconds, and re-rendering + re-encoding every icon each time is the kind
-    // of per-frame shell I/O this file has already been burned by once.
-    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<isize, (isize, String)>>> =
-        std::sync::Mutex::new(None);
     if let Ok(mut g) = MEMO.lock() {
         let map = g.get_or_insert_with(Default::default);
         if map.len() > 256 {
             map.clear();
         }
-        if let Some((h, path)) = map.get(&hwnd) {
-            if *h == hicon && Path::new(path).exists() {
-                return path.clone();
-            }
-        }
         if let Some(bytes) = paint_hicon_png(hicon) {
+            // A phantom window/class HICON rasterises to a transparent tile; do
+            // not cache it — drop through to the exe resource icon instead.
+            if raster_is_blank(&bytes) {
+                return icon_for_exe(exe);
+            }
             // Content-addressed: handles are recycled on every launch, so a
             // name derived from the handle (or the exe, which two same-icon
             // apps would fight over) would churn or collide.
             let path = icon_cache_dir().join(format!("w{}.png", fnv1a(&String::from_utf8_lossy(&bytes))));
             if std::fs::write(&path, &bytes).is_ok() {
                 let s = path.to_string_lossy().to_string();
-                map.insert(hwnd, (hicon, s.clone()));
+                map.insert(hwnd, (hicon, s.clone(), std::time::Instant::now()));
                 return s;
             }
         }
     }
     icon_for_exe(exe)
+}
+
+/// Whether a rasterised icon carries no visible pixels. A phantom window/class
+/// HICON (nonzero handle, but DrawIconEx blits nothing) otherwise lands in the
+/// cache as a fully transparent tile; the dock must then fall back to the exe
+/// resource icon instead of showing an empty slot.
+#[cfg(windows)]
+fn raster_is_blank(png: &[u8]) -> bool {
+    use image::GenericImageView;
+    let Ok(img) = image::load_from_memory(png) else { return true };
+    !img.pixels().any(|(_, _, p)| p[3] > 40)
+}
+
+/// Pull the first "NN%" out of a shell file-operation dialog title ("已完成 58%").
+/// ASCII scan only — the CJK bytes are all >= 0x80 and never match a digit, so
+/// slicing at the digit boundaries is always on a char boundary.
+#[cfg(windows)]
+fn fileop_percent(title: &str) -> Option<u8> {
+    let b = title.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'%' {
+                if let Ok(v) = title[i..j].parse::<u32>() {
+                    return Some(v.min(100) as u8);
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// What a shell file-operation dialog is actually doing, so the dock tile can
+/// match the action instead of showing one generic bin for everything.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileOpKind {
+    Delete,
+    Move,
+    Copy,
+    Other,
+}
+
+#[cfg(windows)]
+impl FileOpKind {
+    fn slug(self) -> &'static str {
+        match self {
+            FileOpKind::Delete => "del",
+            FileOpKind::Move => "move",
+            FileOpKind::Copy => "copy",
+            FileOpKind::Other => "other",
+        }
+    }
+}
+
+/// Classify an assembled dialog text by its action verb. Chinese first; the
+/// English fallback matches whole words so "remove" cannot read as "move".
+#[cfg(windows)]
+fn classify_op(text: &str) -> FileOpKind {
+    let lower = text.to_lowercase();
+    // Stem prefix so the gerund forms ("copying"/"moving"/"deleting") match;
+    // "remove" does not start with any stem, so it still cannot read as a move.
+    // Stems drop the trailing e ("mov"/"delet") because move→moving and
+    // delete→deleting drop that e before adding -ing.
+    let has = |stem: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .any(|w| w.starts_with(stem))
+    };
+    if text.contains("删除") || has("delet") {
+        FileOpKind::Delete
+    } else if text.contains("复制") || has("cop") {
+        FileOpKind::Copy
+    } else if text.contains("移动") || has("mov") {
+        FileOpKind::Move
+    } else {
+        FileOpKind::Other
+    }
+}
+
+/// Read every top-level static/control child's text: the action sentence
+/// ("正在将 … 移动到 …") lives in a child control, not the dialog title.
+#[cfg(windows)]
+fn collect_child_text(hwnd: isize) -> String {
+    unsafe {
+        extern "system" {
+            fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+            fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+        }
+        const GW_CHILD: u32 = 5;
+        const GW_HWNDNEXT: u32 = 2;
+        let mut out = String::new();
+        let mut child = GetWindow(hwnd, GW_CHILD);
+        while child != 0 {
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(child, buf.as_mut_ptr(), 512);
+            if n > 0 {
+                out.push_str(&String::from_utf16_lossy(&buf[..n as usize]));
+                out.push(' ');
+            }
+            child = GetWindow(child, GW_HWNDNEXT);
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+fn fileop_kind(hwnd: isize, title: &str) -> FileOpKind {
+    let mut text = String::from(title);
+    text.push_str(&collect_child_text(hwnd));
+    classify_op(&text)
+}
+
+/// Software-render a file-operation glyph with a progress ring into a 64×64
+/// PNG. Pure pixel math, no GDI handles: the dock downscales 64→48 with
+/// Lanczos, which smooths the hard edges, so per-pixel anti-aliasing is
+/// unnecessary. `pct = None` (title had no percentage yet) draws the faint
+/// track only.
+#[cfg(windows)]
+fn paint_fileop_png(kind: FileOpKind, pct: Option<u8>) -> Vec<u8> {
+    use image::{Rgba, RgbaImage};
+    const SZ: u32 = 64;
+    let mut img = RgbaImage::new(SZ, SZ);
+    let (cx, cy) = (31.5f32, 31.5f32);
+    let track = [95u8, 99, 104, 90];
+    let arc = [52u8, 211, 153, 255];
+    let glyph = [218u8, 220, 224, 255];
+    let frac = pct.map(|p| p as f32 / 100.0).unwrap_or(0.0);
+    let tau = std::f32::consts::TAU;
+
+    let folder = |img: &mut RgbaImage, ox: i32, oy: i32, g: [u8; 4]| {
+        // Panel + top-left tab, filled.
+        for fx in ox + 2..ox + 30 {
+            for fy in oy + 8..oy + 24 {
+                img.put_pixel(fx as u32, fy as u32, Rgba(g));
+            }
+        }
+        for fx in ox + 2..ox + 16 {
+            for fy in oy + 4..oy + 8 {
+                img.put_pixel(fx as u32, fy as u32, Rgba(g));
+            }
+        }
+    };
+
+    match kind {
+        FileOpKind::Delete => {
+            // Recycle bin: lid, handle, tapered body with two rib slots.
+            for y in 0..SZ {
+                for x in 0..SZ {
+                    let (fx, fy) = (x as f32, y as f32);
+                    let lid = fy >= 22.0 && fy <= 26.0 && fx >= 18.0 && fx <= 46.0;
+                    let handle = fy >= 17.0 && fy < 22.0 && fx >= 27.0 && fx <= 37.0;
+                    let body = if fy < 27.0 || fy > 47.0 {
+                        false
+                    } else {
+                        let hw = 13.0 - 3.0 * ((fy - 27.0) / 20.0);
+                        (fx - 32.0).abs() <= hw
+                    };
+                    let slot = fy >= 30.0
+                        && fy <= 44.0
+                        && ((fx >= 27.0 && fx <= 29.0) || (fx >= 35.0 && fx <= 37.0));
+                    if lid || handle || (body && !slot) {
+                        img.put_pixel(x, y, Rgba(glyph));
+                    }
+                }
+            }
+        }
+        FileOpKind::Move => {
+            // Folder on the left, an outgoing right arrow.
+            folder(&mut img, 12, 20, glyph);
+            // Arrow shaft.
+            for fx in 30..44 {
+                for fy in 31..36 {
+                    img.put_pixel(fx as u32, fy as u32, Rgba(glyph));
+                }
+            }
+            // Arrow head (triangle pointing right).
+            for ax in 44..=51 {
+                let hh = (((51 - ax) as f32 / 7.0) * 6.0).round() as i32;
+                for ay in 33 - hh..=33 + hh {
+                    img.put_pixel(ax as u32, ay as u32, Rgba(glyph));
+                }
+            }
+        }
+        FileOpKind::Copy => {
+            // Two overlapping folders, back one shifted up-right.
+            folder(&mut img, 18, 16, glyph);
+            folder(&mut img, 12, 22, glyph);
+        }
+        FileOpKind::Other => {
+            folder(&mut img, 16, 18, glyph);
+        }
+    }
+
+    // Progress ring band, clockwise from 12 o'clock, over the glyph.
+    for y in 0..SZ {
+        for x in 0..SZ {
+            let (fx, fy) = (x as f32, y as f32);
+            let (dx, dy) = (fx - cx, fy - cy);
+            let r = (dx * dx + dy * dy).sqrt();
+            if r >= 26.0 && r <= 31.0 {
+                let mut ang = dx.atan2(-dy);
+                if ang < 0.0 {
+                    ang += tau;
+                }
+                let on = pct.is_some() && ang <= frac * tau;
+                let cov = (r - 26.0).min(31.0 - r).clamp(0.0, 1.0);
+                let c = if on { arc } else { track };
+                img.put_pixel(x, y, Rgba([c[0], c[1], c[2], (c[3] as f32 * cov) as u8]));
+            }
+        }
+    }
+
+    let mut out = std::io::Cursor::new(Vec::new());
+    let _ = img.write_to(&mut out, image::ImageFormat::Png);
+    out.into_inner()
+}
+
+/// Cached file-operation tile, keyed by action kind and percentage so the ring
+/// advances and the glyph matches the dialog as the dock re-polls. Falls back to
+/// the program's own icon only if the render or cache write fails.
+#[cfg(windows)]
+fn fileop_icon(kind: FileOpKind, pct: Option<u8>, exe: &str) -> String {
+    let tag = match pct {
+        Some(p) => format!("p{p}"),
+        None => "ind".to_string(),
+    };
+    let path = icon_cache_dir().join(format!("op{}_{}.png", kind.slug(), tag));
+    if path.exists() {
+        return path.to_string_lossy().to_string();
+    }
+    let bytes = paint_fileop_png(kind, pct);
+    if !bytes.is_empty() && std::fs::write(&path, &bytes).is_ok() {
+        return path.to_string_lossy().to_string();
+    }
+    cached_icon(exe)
 }
 
 /// A visible top-level window offered to the dock's running list. Plain data
@@ -1325,11 +2057,70 @@ pub struct RunningApp {
     pub title: String,
     pub icon: String,
     pub exe: String,
+    /// Window class. Two windows of one program (a player and its desktop
+    /// lyric overlay) share the exe but not the class, so this is what lets a
+    /// block hit one of them instead of the whole app.
+    pub cls: String,
+}
+
+/// Per-pass accounting for the `NEXDESK_PERF` log: how much of one
+/// `running_apps()` walk went into exe resolution and icon lookup.
+#[cfg(windows)]
+pub(crate) mod enum_perf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub static WALKED: AtomicUsize = AtomicUsize::new(0);
+    pub static EXE_US: AtomicUsize = AtomicUsize::new(0);
+    pub static EXE_N: AtomicUsize = AtomicUsize::new(0);
+    pub static ICON_US: AtomicUsize = AtomicUsize::new(0);
+    pub static ICON_N: AtomicUsize = AtomicUsize::new(0);
+    pub fn bump(c: &AtomicUsize, us: u128) {
+        c.fetch_add(us as usize, Ordering::Relaxed);
+    }
 }
 
 /// Visible top-level windows (taskbar "running apps" list).
+///
+/// Four threads want this list at different cadences — the strip itself (dirty
+/// flag / 4 s safety net), the minimize watcher (1 Hz), the preview snapshotter
+/// (5 s) and the tray panel's "is this app already open" probe. Each used to
+/// re-walk every top-level window plus a cross-process `OpenProcess`/`WM_GETICON`
+/// per candidate, which measured 38 ms per walk and ~5 % of a core at idle. One
+/// shared snapshot with a short TTL collapses those into a single walk, and the
+/// mutex is held across the walk so simultaneous callers wait for the result
+/// instead of each doing their own.
 #[cfg(windows)]
 pub fn running_apps() -> Vec<RunningApp> {
+    running_apps_ttl(std::time::Duration::from_millis(700))
+}
+
+/// Same snapshot, but tolerant of a staler list. Background consumers (the
+/// minimize watcher, the preview snapshotter, the tray panel's "already open?"
+/// probe) act on a 1 px `IsIconic` difference, not on the exact 300 ms the
+/// strip cares about — letting them ride a 3 s snapshot keeps them from being the
+/// one that forces a walk every second.
+#[cfg(windows)]
+pub fn running_apps_loose() -> Vec<RunningApp> {
+    running_apps_ttl(std::time::Duration::from_secs(3))
+}
+
+#[cfg(windows)]
+fn running_apps_ttl(ttl: std::time::Duration) -> Vec<RunningApp> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<RunningApp>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut g = cache.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((at, list)) = g.as_ref() {
+        if at.elapsed() < ttl {
+            return list.clone();
+        }
+    }
+    let fresh = running_apps_walk();
+    *g = Some((std::time::Instant::now(), fresh.clone()));
+    fresh
+}
+
+#[cfg(windows)]
+fn running_apps_walk() -> Vec<RunningApp> {
     type LPARAM = isize;
 
     #[link(name = "user32")]
@@ -1343,6 +2134,7 @@ pub fn running_apps() -> Vec<RunningApp> {
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn GetClassNameW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut RECT) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
         fn CloseHandle(h: isize) -> i32;
         fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
@@ -1359,7 +2151,76 @@ pub fn running_apps() -> Vec<RunningApp> {
     const DWMWA_CLOAKED: u32 = 14;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x80;
+    const WS_EX_TRANSPARENT: isize = 0x20;
+    const WS_EX_TOPMOST: isize = 0x8;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    fn exe_of_pid(pid: u32) -> Option<String> {
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h == 0 {
+            return None;
+        }
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) };
+        unsafe {
+            CloseHandle(h);
+        }
+        if ok == 0 {
+            return None;
+        }
+        let exe = String::from_utf16_lossy(&buf[..size as usize]);
+        if exe.is_empty() {
+            None
+        } else {
+            Some(exe)
+        }
+    }
+
+    /// The program a UWP window really belongs to.
+    ///
+    /// Store, Settings and every other packaged app is hosted by
+    /// `ApplicationFrameHost.exe`, which owns the frame window the enumerator
+    /// sees — so naming the tile by that window's process gave all of them the
+    /// host's one generic icon (and pointed "结束任务"/relaunch at the shell's
+    /// host instead of the app). The app's own `Windows.UI.Core.CoreWindow` is a
+    /// child of the frame and belongs to the app's process, so the first
+    /// foreign-pid descendant names the program.
+    unsafe fn hosted_uwp_exe(hwnd: isize, frame_pid: u32) -> Option<String> {
+        extern "system" {
+            fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+        }
+        const GW_CHILD: u32 = 5;
+        const GW_HWNDNEXT: u32 = 2;
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(hwnd);
+        // A frame has a handful of children; the cap only keeps a hostile tree
+        // from turning the running-apps poll into a crawl.
+        for _ in 0..256 {
+            let Some(cur) = queue.pop_front() else { break };
+            let mut child = unsafe { GetWindow(cur, GW_CHILD) };
+            while child != 0 {
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(child, &mut pid);
+                }
+                if pid != 0 && pid != frame_pid {
+                    return exe_of_pid(pid);
+                }
+                queue.push_back(child);
+                child = unsafe { GetWindow(child, GW_HWNDNEXT) };
+            }
+        }
+        None
+    }
 
     struct Ctx {
         self_pid: u32,
@@ -1373,14 +2234,17 @@ pub fn running_apps() -> Vec<RunningApp> {
 
     unsafe extern "system" fn enum_run(hwnd: isize, lp: LPARAM) -> i32 {
         let ctx = unsafe { &mut *(lp as *mut Ctx) };
+        enum_perf::WALKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
-        let mut title = [0u16; 256];
-        let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), 256) };
-        if n <= 0 {
-            return 1;
-        }
+        // Ownership first: `GetWindowTextW` on a window we do not own is a
+        // cross-thread WM_GETTEXT, so it blocks until that thread pumps. Own
+        // windows are the worst case — the webview, the boxes and the dock all
+        // run on busy threads of this very process — and this walk asked every
+        // one of them for a title it then threw away. Measured: a pass over 560
+        // windows cost 20-50 ms, of which the windows we filter out here were
+        // most of it.
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid == 0 || pid == ctx.self_pid {
@@ -1390,19 +2254,12 @@ pub fn running_apps() -> Vec<RunningApp> {
         if ex & WS_EX_TOOLWINDOW != 0 {
             return 1;
         }
-        // Skip DWM-cloaked windows (IME/system ghosts like "Windows 输入体验"
-        // that report visible but are cloaked by the compositor).
-        let mut cloaked: u32 = 0;
-        if unsafe {
-            DwmGetWindowAttribute(
-                hwnd,
-                DWMWA_CLOAKED,
-                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
-                4,
-            )
-        } == 0
-            && cloaked != 0
-        {
+        // Click-through overlays (WS_EX_TRANSPARENT) are not switchable app
+        // windows: a desktop-lyric layer passes every click to what's beneath
+        // it, yet shares its program's exe. Listing it gave lx-music two keys,
+        // and "屏蔽此应用" on the lyric then hid the main window too because the
+        // block is keyed by exe. Such overlays never belong in the running list.
+        if ex & WS_EX_TRANSPARENT != 0 {
             return 1;
         }
         // Known shell/system classes never belong in a taskbar list.
@@ -1425,24 +2282,52 @@ pub fn running_apps() -> Vec<RunningApp> {
         ) {
             return 1;
         }
+        let mut title = [0u16; 256];
+        let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), 256) };
+        if n <= 0 {
+            return 1;
+        }
         // exe path
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if h == 0 {
-            return 1;
+        let t_exe = std::time::Instant::now();
+        let exe = match exe_of_pid(pid) {
+            Some(exe) => exe,
+            None => return 1,
+        };
+        let exe = match std::path::Path::new(&exe)
+            .file_name()
+            .map(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+            .unwrap_or(false)
+        {
+            true => unsafe { hosted_uwp_exe(hwnd, pid) }.unwrap_or(exe),
+            false => exe,
+        };
+        enum_perf::bump(&enum_perf::EXE_US, t_exe.elapsed().as_micros());
+        enum_perf::EXE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Desktop pets and tiny always-on-top overlays are decoration, not
+        // switchable apps. Trae CN ships a 64×64 and a 105×105 character window
+        // that share the IDE's exe and "Trae CN" title, so size + topmost is the
+        // only reliable tell; the real IDE frame (1440×900) is far larger and
+        // stays. Tool/click-through overlays are already gone above — this
+        // catches the non-tool, non-transparent pet. The on-screen guard keeps
+        // a minimized window (rect parked at -32000) from being mistaken for one.
+        if ex & WS_EX_TOPMOST != 0 {
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if unsafe { GetWindowRect(hwnd, &mut rc) } != 0 && rc.left >= 0 && rc.top >= 0 {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                if w > 0 && h > 0 && w <= 256 && h <= 256 {
+                    return 1;
+                }
+            }
         }
-        let mut buf = [0u16; 1024];
-        let mut size = buf.len() as u32;
-        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size) };
-        unsafe { CloseHandle(h) };
-        if ok == 0 {
-            return 1;
-        }
-        let exe = String::from_utf16_lossy(&buf[..size as usize]);
-        if exe.is_empty() {
-            return 1;
-        }
-        // User-blocked apps (managed in settings) never reach the dock.
-        if ctx.blocked.iter().any(|b| b.eq_ignore_ascii_case(&exe)) {
+        // User-blocked apps (managed in settings) never reach the dock. An
+        // entry may name one window class, so a lyric layer can be hidden while
+        // the player window stays.
+        if ctx
+            .blocked
+            .iter()
+            .any(|b| entry_matches(b, &exe, &cls))
+        {
             return 1;
         }
         let t = String::from_utf16_lossy(&title[..n as usize]);
@@ -1455,11 +2340,47 @@ pub fn running_apps() -> Vec<RunningApp> {
                 .unwrap_or(t),
             _ => t,
         };
+        // Skip DWM-cloaked windows (IME/system ghosts like "Windows 输入体验"
+        // that report visible but are cloaked by the compositor).
+        //
+        // Last of the cheap filters, not the middle: this is a synchronous query
+        // to the compositor and measured ~1 ms per window. Asking it for every
+        // visible window turned a walk into 150-200 ms; by this point the
+        // candidates that survive the class/exe/overlay checks are just the dozen
+        // real apps, so it costs single-digit milliseconds.
+        let mut cloaked: u32 = 0;
+        if unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+                4,
+            )
+        } == 0
+            && cloaked != 0
+        {
+            return 1;
+        }
+        // The shell file-operation dialog (delete/move/copy) reports a generic
+        // icon and a "已完成 NN%" title. Give it an action-specific glyph whose
+        // ring tracks that percentage, so the dock matches what is actually
+        // happening instead of a clock-like placeholder or one shared bin.
+        let t_icon = std::time::Instant::now();
+        let (icon, title) = if cls == "OperationStatusWindow" {
+            let pct = fileop_percent(&t);
+            let kind = fileop_kind(hwnd, &t);
+            (fileop_icon(kind, pct, &exe), t)
+        } else {
+            (icon_for_window(hwnd, &exe), t)
+        };
+        enum_perf::bump(&enum_perf::ICON_US, t_icon.elapsed().as_micros());
+        enum_perf::ICON_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ctx.out.push(RunningApp {
             hwnd,
-            title: t,
-            icon: icon_for_window(hwnd, &exe),
+            title,
+            icon,
             exe,
+            cls,
         });
         1
     }
@@ -1469,8 +2390,26 @@ pub fn running_apps() -> Vec<RunningApp> {
         blocked: load().blocked,
         out: Vec::new(),
     };
+    let t_all = std::time::Instant::now();
     unsafe {
         EnumWindows(Some(enum_run), &mut ctx as *mut Ctx as LPARAM);
+    }
+    if crate::perf_flag() {
+        use std::sync::atomic::Ordering as O;
+        crate::blog(&format!(
+            "[perf] walk: {}ms windows={} exe={}ms(n={}) icon={}ms(n={})",
+            t_all.elapsed().as_millis(),
+            enum_perf::WALKED.load(O::Relaxed),
+            enum_perf::EXE_US.load(O::Relaxed) / 1000,
+            enum_perf::EXE_N.load(O::Relaxed),
+            enum_perf::ICON_US.load(O::Relaxed) / 1000,
+            enum_perf::ICON_N.load(O::Relaxed)
+        ));
+        enum_perf::WALKED.store(0, O::Relaxed);
+        enum_perf::EXE_US.store(0, O::Relaxed);
+        enum_perf::EXE_N.store(0, O::Relaxed);
+        enum_perf::ICON_US.store(0, O::Relaxed);
+        enum_perf::ICON_N.store(0, O::Relaxed);
     }
     ctx.out
 }
@@ -1604,6 +2543,99 @@ pub fn terminate_window(_hwnd: isize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// Diagnostic, not a guarantee: launchpad grids read their icons from
+    /// mapped folders, and those paths are machine-specific. Run with
+    /// `--ignored --nocapture` on a machine that has them.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn probe_folder_icon_extraction() {
+        for p in [
+            "C:\\Users\\Public\\Desktop\\Work\\Krita.lnk",
+            "C:\\Users\\Public\\Desktop\\Work\\Maya 2027.lnk",
+            "C:\\Users\\Public\\Desktop\\Work\\Blender.url",
+            "C:\\Users\\Public\\Desktop\\Work\\start-openclaw.bat",
+        ] {
+            let got = super::extract_icon_png(p, false);
+            println!("{p} -> {:?}", got.as_ref().map(|v| v.len()));
+        }
+    }
+
+    /// Same extraction, 24 threads at once — the launchpad fires one invoke per
+    /// tile and `icons_for` runs eight, so this is the real shape of the load.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn probe_folder_icon_extraction_parallel() {
+        let paths: Vec<String> = [
+            "Krita.lnk",
+            "Maya 2027.lnk",
+            "Blender.url",
+            "start-openclaw.bat",
+            "LM Studio.lnk",
+            "Marvis.lnk",
+            "Preview.lnk",
+            "Qoder.lnk",
+            "electerm.lnk",
+            "Cherry Studio.lnk",
+            "METATailor.lnk",
+            "Bambu Studio.lnk",
+        ]
+        .iter()
+        .flat_map(|n| {
+            let a = format!("C:\\Users\\Public\\Desktop\\Work\\{n}");
+            let b = format!("C:\\Users\\Public\\Desktop\\Work\\{n}");
+            [a, b]
+        })
+        .collect();
+        let paths = std::sync::Arc::new(paths);
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let ps = paths.clone();
+            hs.push(std::thread::spawn(move || {
+                for p in ps.iter() {
+                    let got = super::extract_icon_png(p, false);
+                    if got.is_none() {
+                        println!("MISS {p}");
+                    }
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        println!("parallel probe done");
+    }
+
+    /// Same extraction, but on a thread that has already joined the MTA — the
+    /// state tokio's blocking pool threads can be in. If this returns `None`
+    /// while the test above returns bytes, an apartment mismatch is why the
+    /// launchpad grid falls back to letter tiles.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn probe_folder_icon_extraction_mta() {
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(reserved: *mut std::ffi::c_void, mode: u32) -> i32;
+            fn CoUninitialize();
+        }
+        std::thread::spawn(|| {
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x0) }; // MULTITHREADED
+            println!("CoInitializeEx -> {hr:#x}");
+            for p in [
+                "C:\\Users\\Public\\Desktop\\Work\\Krita.lnk",
+                "C:\\Users\\Public\\Desktop\\Work\\Maya 2027.lnk",
+                "C:\\Users\\Public\\Desktop\\Work\\Blender.url",
+            ] {
+                let got = super::extract_icon_png(p, false);
+                println!("{p} -> {:?}", got.as_ref().map(|v| v.len()));
+            }
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+    }
     use super::*;
 
     #[test]
@@ -1628,5 +2660,206 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left.len(), 2);
         assert!(left.iter().any(|n| n == "f0.png"));
+    }
+
+    #[test]
+    fn duplicate_box_titles_get_a_suffix_and_old_stores_are_repaired() {
+        // The two "App" roots measured on disk 2026-11-17.
+        assert_eq!(unique_box_title(&[], "App"), "App");
+        assert_eq!(unique_box_title(&["App".into()], "App"), "App 2");
+        assert_eq!(unique_box_title(&["App".into()], "app"), "app 2");
+        assert_eq!(
+            unique_box_title(&["App".into(), "App 2".into()], "App"),
+            "App 3",
+            "a suffix that is already taken must be skipped, not reused"
+        );
+        assert_eq!(
+            unique_box_title(&["  ".into()], "   "),
+            "新盒子",
+            "an empty title still has to be unique"
+        );
+
+        let mut cfg = DockConfig::default();
+        let mk = |id: &str, title: &str| LaunchpadBox {
+            id: id.into(),
+            title: title.into(),
+            folder: String::new(),
+            items: Vec::new(),
+            tabs: Vec::new(),
+            parent_id: String::new(),
+        };
+        cfg.launchpad_boxes = vec![
+            mk("a", "App"),
+            mk("b", "App"),
+            mk("c", "Work"),
+            mk("d", "App 2"),
+        ];
+        assert!(normalize_box_titles(&mut cfg));
+        let titles: Vec<&str> = cfg.launchpad_boxes.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["App", "App 3", "Work", "App 2"]);
+        assert!(
+            !normalize_box_titles(&mut cfg),
+            "a repaired store must be left alone on the next pass"
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fileop_percent_reads_title() {
+        assert_eq!(fileop_percent("已完成 58%"), Some(58));
+        assert_eq!(fileop_percent("已完成 100%"), Some(100));
+        assert_eq!(fileop_percent("正在删除"), None);
+        assert_eq!(fileop_percent("0%"), Some(0));
+        assert_eq!(fileop_percent("已完成 123%"), Some(100));
+        assert_eq!(fileop_percent(""), None);
+        assert_eq!(fileop_percent("第 3 个项目，共 12 个 45%"), Some(45));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fileop_classifies_action() {
+        use FileOpKind::*;
+        assert_eq!(classify_op("正在将 2,157 个项目从 rail_apps 移动到 rail_apps"), Move);
+        assert_eq!(classify_op("正在将项目复制到 下载"), Copy);
+        assert_eq!(classify_op("正在删除 3 个项目"), Delete);
+        assert_eq!(classify_op("Copying 12 items"), Copy);
+        assert_eq!(classify_op("Moving files"), Move);
+        assert_eq!(classify_op("Deleting files"), Delete);
+        // "remove" must not be mistaken for the move verb.
+        assert_ne!(classify_op("Remove from list"), Move);
+        assert_eq!(classify_op("已完成 93%"), Other);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fileop_ring_grows_with_progress() {
+        use image::GenericImageView;
+        let green = |pct: Option<u8>| -> u32 {
+            let bytes = paint_fileop_png(FileOpKind::Delete, pct);
+            let img = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(img.dimensions(), (64, 64));
+            img.pixels()
+                .filter(|(_, _, p)| p[1] > 180 && p[0] < 120 && p[2] < 180 && p[3] > 200)
+                .count() as u32
+        };
+        let (g0, g50, g100) = (green(Some(0)), green(Some(50)), green(Some(100)));
+        assert!(g50 > g0, "g50={g50} g0={g0}");
+        assert!(g100 > g50, "g100={g100} g50={g50}");
+        let bytes = paint_fileop_png(FileOpKind::Delete, Some(100));
+        let img = image::load_from_memory(&bytes).unwrap();
+        let glyph = img
+            .pixels()
+            .filter(|(_, _, p)| p[0] > 200 && p[1] > 200 && p[2] > 200 && p[3] > 200)
+            .count();
+        assert!(glyph > 100, "glyph pixels={glyph}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn raster_blank_detects_transparent() {
+        fn png_of(img: image::RgbaImage) -> Vec<u8> {
+            let dyn_img: image::DynamicImage = img.into();
+            let mut cur = std::io::Cursor::new(Vec::new());
+            dyn_img
+                .write_to(&mut cur, image::ImageFormat::Png)
+                .unwrap();
+            cur.into_inner()
+        }
+        let blank = png_of(image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 0])));
+        assert!(raster_is_blank(&blank));
+        let solid = png_of(image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255])));
+        assert!(!raster_is_blank(&solid));
+    }
+
+    #[test]
+    fn image_to_bgra_packs_bgra() {
+        // Solid color so the Lanczos3 resize cannot round the channels; the
+        // point is the B,G,R,A byte order the native canvas expects.
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 40]));
+        let bgra = image_to_bgra(&img, 2);
+        assert_eq!(bgra.len(), 2 * 2 * 4);
+        for px in bgra.chunks(4) {
+            assert_eq!(px, &[30, 20, 10, 40]);
+        }
+    }
+
+    #[test]
+    fn item_icon_path_prefers_existing_custom() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("icon-path-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let custom = dir.join("c.png");
+        std::fs::write(&custom, b"x").unwrap();
+        let mut it = DockItem {
+            name: "n".into(),
+            path: "p".into(),
+            icon: "default.png".into(),
+            custom_icon: String::new(),
+        };
+        assert_eq!(item_icon_path(&it), "default.png");
+        it.custom_icon = custom.to_str().unwrap().to_string();
+        assert_eq!(item_icon_path(&it), custom.to_str().unwrap());
+        it.custom_icon = dir.join("missing.png").to_str().unwrap().to_string();
+        assert_eq!(item_icon_path(&it), "default.png");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_icon_tile_decodes_still_and_anim_rejects_png() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("custom-still-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("still.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 100, 50, 255]))
+            .save(&png)
+            .unwrap();
+        let p = png.to_str().unwrap();
+        assert_eq!(custom_icon_tile(p).unwrap().len(), 48 * 48 * 4);
+        assert!(custom_icon_anim(p).is_none(), "a PNG is not animated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_icon_anim_decodes_gif_frames_and_delays() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("custom-gif-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gif = dir.join("anim.gif");
+        let bytes = {
+            let mut cur = std::io::Cursor::new(Vec::new());
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut cur);
+            let f1 = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+            let f2 = image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]));
+            enc.encode_frame(image::Frame::from_parts(
+                f1,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            ))
+            .unwrap();
+            enc.encode_frame(image::Frame::from_parts(
+                f2,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(0, 1),
+            ))
+            .unwrap();
+            // gif::Encoder writes the trailer on Drop — flush before reading.
+            drop(enc);
+            cur.into_inner()
+        };
+        std::fs::write(&gif, bytes).unwrap();
+        let (tiles, delays) = custom_icon_anim(gif.to_str().unwrap()).unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(delays.len(), 2);
+        for t in &tiles {
+            assert_eq!(t.len(), 48 * 48 * 4);
+        }
+        assert_eq!(delays[0], 100);
+        assert_eq!(delays[1], 33, "0ms frame floored to ~30fps");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

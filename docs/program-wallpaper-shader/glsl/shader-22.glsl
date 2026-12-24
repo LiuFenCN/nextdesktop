@@ -1,0 +1,1 @@
+diffuseColor.a=opacity*texture2D(alphaMap,vAlphaMapUv).a;

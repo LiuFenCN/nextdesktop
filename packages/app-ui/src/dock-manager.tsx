@@ -8,9 +8,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 type DockItem = { name: string; path: string; icon: string };
 
 const btn: React.CSSProperties = {
-  border: "1px solid rgba(255,255,255,0.14)",
-  background: "rgba(255,255,255,0.06)",
-  color: "#e8eef7",
+  border: "1px solid rgba(var(--fg-rgb),0.14)",
+  background: "rgba(var(--fg-rgb),0.06)",
+  color: "var(--fg)",
   borderRadius: 8,
   padding: "5px 10px",
   cursor: "pointer",
@@ -19,8 +19,8 @@ const btn: React.CSSProperties = {
 
 const btnPrimary: React.CSSProperties = {
   ...btn,
-  background: "rgba(59,130,246,0.35)",
-  borderColor: "rgba(59,130,246,0.8)",
+  background: "rgba(var(--accent-rgb), 0.35)",
+  borderColor: "rgba(var(--accent-rgb), 0.8)",
 };
 
 type DockSettings = {
@@ -41,6 +41,10 @@ type DockSettings = {
   showMedia?: boolean;
   /** Tuck the strip away while another window owns its band. */
   autoHide?: boolean;
+  /** How long the band must stay claimed before the strip tucks away (ms). */
+  hideDelayMs?: number;
+  /** How long the pointer must rest on the bottom edge before it comes back. */
+  revealDelayMs?: number;
 };
 
 type DisplayInfo = {
@@ -75,6 +79,8 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
     showWeather: false,
     showMedia: false,
     autoHide: true,
+    hideDelayMs: 1200,
+    revealDelayMs: 350,
   });
   const [displays, setDisplays] = useState<DisplayInfo[]>([]);
 
@@ -132,6 +138,8 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
               yOffset: next.yOffset,
               autohideTaskbar: next.autohideTaskbar === true,
               monitor: next.monitor ?? -1,
+              hideDelayMs: next.hideDelayMs ?? 1200,
+              revealDelayMs: next.revealDelayMs ?? 350,
             });
             onLog("Dock 外观已更新");
           } catch (e) {
@@ -280,7 +288,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
       {menuOpen && (
         <div
           style={{
-            border: "1px solid rgba(255,255,255,0.14)",
+            border: "1px solid rgba(var(--fg-rgb),0.14)",
             borderRadius: 10,
             marginBottom: 12,
             maxHeight: 260,
@@ -303,7 +311,7 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
                 textAlign: "left",
                 border: "none",
                 background: "transparent",
-                color: "#e8eef7",
+                color: "var(--fg)",
                 padding: "6px 12px",
                 fontSize: 12,
                 cursor: "pointer",
@@ -324,10 +332,10 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           <div
             key={it.path}
             style={{
-              border: "1px solid rgba(255,255,255,0.1)",
+              border: "1px solid rgba(var(--fg-rgb),0.1)",
               borderRadius: 10,
               padding: 8,
-              background: "rgba(255,255,255,0.04)",
+              background: "rgba(var(--fg-rgb),0.04)",
               display: "flex",
               alignItems: "center",
               gap: 10,
@@ -415,7 +423,6 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
           <select
             value={settings.align}
             onChange={(e) => void saveSettings({ ...settings, align: e.target.value })}
-            style={{ ...btn, marginLeft: 8 }}
           >
             <option value="center">居中</option>
             <option value="left">左侧</option>
@@ -431,7 +438,6 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
               onChange={(e) =>
                 void saveSettings({ ...settings, monitor: Number(e.target.value) })
               }
-              style={{ ...btn, marginLeft: 8 }}
             >
               <option value={-1}>跟随拖放(当前屏幕)</option>
               {displays.map((d) => (
@@ -445,10 +451,13 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
         )}
 
         {[
-          { key: "iconSize" as const, label: "图标大小", min: 32, max: 72, step: 2 },
-          { key: "iconSpacing" as const, label: "图标间距", min: 2, max: 32, step: 1 },
-          { key: "cornerRadius" as const, label: "圆角", min: 0, max: 44, step: 1 },
-          { key: "yOffset" as const, label: "垂直位置偏移", min: -40, max: 40, step: 2 },
+          { key: "iconSize" as const, label: "图标大小", min: 32, max: 72, step: 2, unit: "" },
+          { key: "iconSpacing" as const, label: "图标间距", min: 2, max: 32, step: 1, unit: "" },
+          { key: "cornerRadius" as const, label: "圆角", min: 0, max: 44, step: 1, unit: "" },
+          { key: "yOffset" as const, label: "垂直位置偏移", min: -40, max: 40, step: 2, unit: "" },
+          // 收起/唤出的耐心: 拿到鼠标去点任务栏时, 别一碰就弹起来.
+          { key: "hideDelayMs" as const, label: "收起延迟", min: 200, max: 5000, step: 100, unit: "ms" },
+          { key: "revealDelayMs" as const, label: "唤出延迟", min: 0, max: 2000, step: 50, unit: "ms" },
         ].map((s) => (
           <label
             key={s.key}
@@ -460,14 +469,15 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
               min={s.min}
               max={s.max}
               step={s.step}
-              value={settings[s.key]}
+              value={settings[s.key] ?? s.min}
               onChange={(e) =>
                 void saveSettings({ ...settings, [s.key]: Number(e.target.value) })
               }
               style={{ flex: 1 }}
             />
-            <span style={{ width: 34, textAlign: "right", opacity: 0.8 }}>
-              {settings[s.key]}
+            <span style={{ width: 46, textAlign: "right", opacity: 0.8 }}>
+              {settings[s.key] ?? s.min}
+              {s.unit}
             </span>
           </label>
         ))}
@@ -526,35 +536,44 @@ export function DockManager({ onLog }: { onLog: (msg: string) => void }) {
         {blocked.length === 0 ? (
           <div style={{ fontSize: 12, opacity: 0.5 }}>暂无屏蔽项</div>
         ) : (
-          blocked.map((exe) => (
-            <div
-              key={exe}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                padding: "5px 0",
-                fontSize: 12,
-              }}
-            >
-              <span
+          blocked.map((entry) => {
+            // `exe|class` is a single window of a multi-window program (a
+            // player's desktop-lyric layer, for instance) — only that window
+            // stays hidden, the program itself keeps its icon.
+            const [exe, cls] = entry.split("|");
+            const name = exe.split(/[\\/]/).pop() || exe;
+            const isWindow = cls !== undefined;
+            return (
+              <div
+                key={entry}
                 style={{
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                  opacity: 0.85,
+                  alignItems: "center",
+                  display: "flex",
+                  gap: 10,
+                  fontSize: 12,
+                  padding: "5px 0",
                 }}
-                title={exe}
               >
-                {exe}
-              </span>
-              <button style={btn} onClick={() => void unblock(exe)}>
-                解除屏蔽
-              </button>
-            </div>
-          ))
+                <span
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    opacity: 0.85,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                  title={entry}
+                >
+                  {name}
+                  {isWindow ? ` · 仅隐藏窗口 ${cls}` : " · 整个应用"}
+                </span>
+                <button style={btn} onClick={() => void unblock(entry)}>
+                  解除屏蔽
+                </button>
+              </div>
+            );
+          })
         )}
       </div>
     </div>

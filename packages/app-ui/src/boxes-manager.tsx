@@ -19,9 +19,9 @@ type OrganizeCategory = {
 };
 
 const btn: React.CSSProperties = {
-  border: "1px solid rgba(255,255,255,0.14)",
-  background: "rgba(255,255,255,0.06)",
-  color: "#e8eef7",
+  border: "1px solid rgba(var(--fg-rgb),0.14)",
+  background: "rgba(var(--fg-rgb),0.06)",
+  color: "var(--fg)",
   borderRadius: 8,
   padding: "5px 10px",
   cursor: "pointer",
@@ -30,8 +30,8 @@ const btn: React.CSSProperties = {
 
 const btnPrimary: React.CSSProperties = {
   ...btn,
-  background: "rgba(59,130,246,0.35)",
-  borderColor: "rgba(59,130,246,0.8)",
+  background: "rgba(var(--accent-rgb), 0.35)",
+  borderColor: "rgba(var(--accent-rgb), 0.8)",
 };
 
 export function BoxesManager({ onLog }: { onLog: (msg: string) => void }) {
@@ -276,11 +276,11 @@ export function BoxesManager({ onLog }: { onLog: (msg: string) => void }) {
       {preview && (
         <div
           style={{
-            border: "1px solid rgba(255,255,255,0.12)",
+            border: "1px solid rgba(var(--fg-rgb),0.12)",
             borderRadius: 10,
             padding: 10,
             marginBottom: 12,
-            background: "rgba(255,255,255,0.04)",
+            background: "rgba(var(--fg-rgb),0.04)",
           }}
         >
           <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>
@@ -299,9 +299,9 @@ export function BoxesManager({ onLog }: { onLog: (msg: string) => void }) {
                 fontSize: 12,
                 padding: "5px 8px",
                 borderRadius: 8,
-                border: "1px solid rgba(255,255,255,0.16)",
+                border: "1px solid rgba(var(--fg-rgb),0.16)",
                 background: "rgba(0,0,0,0.35)",
-                color: "#e8eef7",
+                color: "var(--fg)",
               }}
             />
             <button style={btnPrimary} disabled={busy} onClick={() => void doOrganize()}>
@@ -324,10 +324,10 @@ export function BoxesManager({ onLog }: { onLog: (msg: string) => void }) {
           <div
             key={b.id}
             style={{
-              border: "1px solid rgba(255,255,255,0.1)",
+              border: "1px solid rgba(var(--fg-rgb),0.1)",
               borderRadius: 10,
               padding: 10,
-              background: "rgba(255,255,255,0.04)",
+              background: "rgba(var(--fg-rgb),0.04)",
               display: "flex",
               alignItems: "center",
               gap: 10,

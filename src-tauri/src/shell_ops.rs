@@ -21,6 +21,7 @@ mod imp {
     const TOKEN_ASSIGN_PRIMARY: u32 = 0x0001;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     const TOKEN_ELEVATION: u32 = 20;
+    const TOKEN_INTEGRITY_LEVEL: u32 = 25;
     const SECURITY_IMPERSONATION: u32 = 2;
     const TOKEN_PRIMARY: u32 = 1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -99,6 +100,8 @@ mod imp {
     #[link(name = "advapi32")]
     extern "system" {
         fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetSidSubAuthorityCount(sid: *mut u8) -> *mut u8;
+        fn GetSidSubAuthority(sid: *mut u8, sub: u32) -> *mut u32;
         fn GetTokenInformation(
             token: isize,
             class: u32,
@@ -145,6 +148,101 @@ mod imp {
             );
             CloseHandle(tok);
             ok != 0 && elevation != 0
+        }
+    }
+
+    /// UIPI compares integrity levels, not the UAC elevation flag: a process
+    /// can hold TokenElevation=1 and still run Medium when the exe's mandatory
+    /// label caps it. Only a High IL can control High windows.
+    fn is_high_il() -> bool {
+        unsafe {
+            let mut tok = 0isize;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+                return false;
+            }
+            let mut buf = [0u8; 256];
+            let mut ret = 0u32;
+            let ok = GetTokenInformation(
+                tok,
+                TOKEN_INTEGRITY_LEVEL,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut ret,
+            );
+            CloseHandle(tok);
+            if ok == 0 {
+                return false;
+            }
+            // TOKEN_MANDATORY_LABEL.Label.Sid — first pointer in the buffer.
+            let sid = *(buf.as_ptr() as *const *mut u8);
+            if sid.is_null() {
+                return false;
+            }
+            let count = *GetSidSubAuthorityCount(sid);
+            if count == 0 {
+                return false;
+            }
+            *GetSidSubAuthority(sid, (count - 1) as u32) >= 0x3000
+        }
+    }
+
+    /// The exe manifest only elevates shell/AppInfo launches; CreateProcess
+    /// paths (autostart, `cmd start`, pwsh Start-Process) land Medium, and UIPI
+    /// then silently rejects every dock ShowWindow/SetForegroundWindow aimed
+    /// at an elevated app. Returns true when an elevated copy is on its way
+    /// and the caller must exit before it reaches the single-instance mutex.
+    pub fn ensure_elevated() -> bool {
+        if is_high_il() {
+            return false;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let file: Vec<u16> = OsStr::new(&exe)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let verb: Vec<u16> = OsStr::new("runas")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Marker arg: the relaunched copy skips this check (call site gates on
+        // args), so a still-Medium result can never loop into another UAC.
+        let args: Vec<u16> = OsStr::new("--elevated-relaunched")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dir: Vec<u16> = exe
+            .parent()
+            .map(|d| {
+                OsStr::new(d)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let r = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                args.as_ptr(),
+                if dir.is_empty() { std::ptr::null() } else { dir.as_ptr() },
+                SW_SHOWNORMAL,
+            )
+        };
+        if r as usize > 32 {
+            crate::blog("startup: medium token -> elevated relaunch started, exiting");
+            true
+        } else {
+            // Declined UAC (or no admin at all): stay alive unelevated rather
+            // than leaving the desktop with no shell. Dock control of elevated
+            // apps stays broken in that case, and the log says why.
+            crate::blog(&format!(
+                "startup: elevation failed (code={r} err={}), continuing unelevated",
+                unsafe { GetLastError() }
+            ));
+            false
         }
     }
 
@@ -481,6 +579,9 @@ pub use imp::*;
 
 #[cfg(not(windows))]
 mod imp {
+    pub fn ensure_elevated() -> bool {
+        false
+    }
     pub fn shell_execute(verb: &str, file: &str, _params: Option<&str>) -> Result<(), String> {
         Err(format!("非 Windows 暂不支持 shell ({verb} {file})"))
     }

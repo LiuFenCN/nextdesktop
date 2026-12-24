@@ -13,6 +13,7 @@ export type WeatherCfg = {
 export type AppConfig = {
   imageDir: string;
   videoDir: string;
+  programDir: string;
   weather: WeatherCfg;
   sequence: SequenceLike[];
   sequenceIndex: number;
@@ -28,10 +29,12 @@ export type AppConfig = {
 
 export type PageId =
   | "general"
+  | "appearance"
   | "wallpaper"
   | "weather"
   | "dock"
   | "boxes"
+  | "widgets"
   | "backup"
   | "about";
 
@@ -56,6 +59,7 @@ export const INTERVALS = [
 export const emptyCfg = (): AppConfig => ({
   imageDir: "",
   videoDir: "",
+  programDir: "",
   weather: {
     enabled: false,
     mode: "auto",
@@ -73,10 +77,12 @@ export const emptyCfg = (): AppConfig => ({
 
 export const PAGES: [PageId, string][] = [
   ["general", "常规"],
+  ["appearance", "外观"],
   ["wallpaper", "壁纸"],
   ["weather", "天气"],
   ["dock", "Dock"],
   ["boxes", "桌面盒子"],
+  ["widgets", "小组件"],
   ["backup", "备份"],
   ["about", "关于"],
 ];

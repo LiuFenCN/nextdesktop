@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>NexDesk Box</title>
+    <style>
+      /* One box per window: outside the glass panel everything must be
+         transparent, otherwise the rectangle would paint over desktop icons. */
+      html, body, #root {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+      }
+      /* The plate itself comes from `.nx-plate` in glass.css: the same tone ramp,
+         alpha and rim the native dock paints, driven by the appearance tokens.
+         Nothing is overridden here — a hard-coded alpha is exactly what made a
+         box read as a different material than the dock next to it. */
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/box-main.tsx"></script>
+  </body>
+</html>
+
+

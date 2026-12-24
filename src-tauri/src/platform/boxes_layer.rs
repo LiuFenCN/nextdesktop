@@ -31,15 +31,22 @@ pub struct HitRect {
 
 #[derive(Default)]
 pub struct HitState {
+    /// Interactive boxes layer on/off.
     pub enabled: bool,
+    /// Widgets layer on/off. The wallpaper window is interactive when *either*
+    /// layer wants the mouse, so the two rect sets are evaluated as a union.
+    pub widgets_enabled: bool,
     pub force_interactive: bool,
-    /// A box context menu is open. A popup menu is positioned at the cursor
-    /// and routinely extends past the box it belongs to; the window must stay
-    /// interactive for the whole screen while it is up, otherwise every item
-    /// outside the box rect is painted but unclickable (the hit test would
-    /// hand those pixels to the desktop).
+    /// A box/widget context menu is open. A popup menu is positioned at the
+    /// cursor and routinely extends past the panel it belongs to; the window
+    /// must stay interactive for the whole screen while it is up, otherwise
+    /// every item outside the panel rect is painted but unclickable (the hit
+    /// test would hand those pixels to the desktop).
     pub menu_open: bool,
     pub rects: Vec<HitRect>,
+    /// Desktop widget rects. Kept separate from `rects` because each layer
+    /// reports on its own schedule and one must not wipe the other's rects.
+    pub widget_rects: Vec<HitRect>,
     /// Window origin + scale, refreshed by the hit-test loop. Caching them
     /// lets `point_in_box` answer with plain atomics — it is called from the
     /// desktop shell's click worker, where a Tauri IPC round trip is not an
@@ -50,9 +57,11 @@ pub struct HitState {
 
 pub static HIT: Mutex<HitState> = Mutex::new(HitState {
     enabled: false,
+    widgets_enabled: false,
     force_interactive: false,
     menu_open: false,
     rects: Vec::new(),
+    widget_rects: Vec::new(),
     origin: (0.0, 0.0),
     scale: 1.0,
 });
@@ -128,6 +137,29 @@ pub fn set_rects(rects: Vec<HitRect>) {
         g.rects = rects;
     }
     poke();
+}
+
+/// Widget layer on/off. The desktop wants the mouse back only when neither
+/// layer is interactive, so this is tracked separately from the boxes flag.
+pub fn set_widgets_enabled(enabled: bool) {
+    if let Ok(mut g) = HIT.lock() {
+        g.widgets_enabled = enabled;
+    }
+    poke();
+}
+
+pub fn set_widget_rects(rects: Vec<HitRect>) {
+    if let Ok(mut g) = HIT.lock() {
+        g.widget_rects = rects;
+    }
+    poke();
+}
+
+/// Any layer currently owning the wallpaper window's input?
+pub fn any_enabled() -> bool {
+    HIT.lock()
+        .map(|g| g.enabled || g.widgets_enabled)
+        .unwrap_or(false)
 }
 
 /// Hold interactivity during box move/resize drags (cursor may leave the box).
@@ -209,8 +241,15 @@ mod win {
             let Some(app) = super::super::current_app() else {
                 continue;
             };
-            let (enabled, force, menu, rects) = match HIT.lock() {
-                Ok(g) => (g.enabled, g.force_interactive, g.menu_open, g.rects.clone()),
+            let (enabled, widgets, force, menu, rects, widget_rects) = match HIT.lock() {
+                Ok(g) => (
+                    g.enabled,
+                    g.widgets_enabled,
+                    g.force_interactive,
+                    g.menu_open,
+                    g.rects.clone(),
+                    g.widget_rects.clone(),
+                ),
                 Err(_) => continue,
             };
             let Some(window) = app.get_webview_window("wallpaper") else {
@@ -238,13 +277,16 @@ mod win {
                     g.scale = scale;
                 }
             }
-            if !enabled {
+            if !enabled && !widgets {
                 if last_interactive != Some(false) {
                     let _ = window.set_ignore_cursor_events(true);
                     last_interactive = Some(false);
                 }
             } else {
-                let interactive = force || menu || cursor_inside(&rects);
+                let interactive = force
+                    || menu
+                    || (enabled && cursor_inside(&rects))
+                    || (widgets && cursor_inside(&widget_rects));
                 if last_interactive != Some(interactive) {
                     let _ = window.set_ignore_cursor_events(!interactive);
                     last_interactive = Some(interactive);
@@ -301,22 +343,30 @@ mod win {
     /// Runs on the shell worker, so it takes the cached geometry only — no
     /// window handle lookups, no IPC.
     pub fn point_in_box(cx: i32, cy: i32) -> bool {
-        let (enabled, rects, origin, scale) = match HIT.lock() {
-            Ok(g) => (g.enabled, g.rects.clone(), g.origin, g.scale),
+        let (enabled, widgets, rects, widget_rects, origin, scale) = match HIT.lock() {
+            Ok(g) => (
+                g.enabled,
+                g.widgets_enabled,
+                g.rects.clone(),
+                g.widget_rects.clone(),
+                g.origin,
+                g.scale,
+            ),
             Err(_) => return false,
         };
-        if !enabled || rects.is_empty() || scale <= 0.0 {
+        if (!enabled && !widgets) || scale <= 0.0 {
             return false;
         }
         let (cx, cy) = (cx as f64, cy as f64);
-        for r in &rects {
+        let hit = |r: &HitRect| {
             let x0 = origin.0 + r.x * scale;
             let y0 = origin.1 + r.y * scale;
-            if cx >= x0 && cx <= x0 + r.w * scale && cy >= y0 && cy <= y0 + r.h * scale {
-                return true;
-            }
-        }
-        false
+            cx >= x0 && cx <= x0 + r.w * scale && cy >= y0 && cy <= y0 + r.h * scale
+        };
+        // Union: a click on a widget also belongs to the layer, not the desktop,
+        // otherwise the desktop double-click hook would hide content underneath
+        // the widget.
+        rects.iter().any(hit) || widget_rects.iter().any(hit)
     }
 }
 
@@ -332,6 +382,14 @@ mod other {
     }
 
     pub fn notify_cursor_moved() {}
+
+    pub fn set_widgets_enabled(_enabled: bool) {}
+
+    pub fn set_widget_rects(_rects: Vec<HitRect>) {}
+
+    pub fn any_enabled() -> bool {
+        is_enabled()
+    }
 
     pub fn point_in_box(_cx: i32, _cy: i32) -> bool {
         false

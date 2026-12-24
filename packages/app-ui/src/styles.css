@@ -48,7 +48,7 @@ body {
      note on `.lp-panel` in launchpad.css; the measurement is the same. */
   box-shadow: none;
   isolation: isolate;
-  animation: nx-win-in 260ms var(--ease-mac-out) both;
+  animation: var(--ui-animation, nx-win-in) var(--dur) var(--ease-mac-out) both;
 }
 .nx-win::after {
   content: "";
@@ -96,8 +96,8 @@ body {
   pointer-events: none;
   background:
     var(--glass-tint),
-    linear-gradient(115deg, rgba(255, 255, 255, 0.1) 0%, transparent 26%, transparent 68%, rgba(255, 255, 255, 0.045) 100%),
-    radial-gradient(80% 55% at 50% 0%, rgba(255, 255, 255, 0.1), transparent 64%),
+    linear-gradient(115deg, rgba(var(--fg-rgb), 0.1) 0%, transparent 26%, transparent 68%, rgba(var(--fg-rgb), 0.045) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(var(--fg-rgb), 0.1), transparent 64%),
     radial-gradient(70% 50% at 6% 100%, rgba(150, 185, 255, 0.06), transparent 70%);
 }
 
@@ -110,53 +110,21 @@ body {
   flex-direction: column;
 }
 
-/* Frameless title bar: drag region + macOS traffic lights (close/zoom order
-   is the macOS one; the glyphs only appear while the group is hovered). */
+/* Frameless title bar: drag region + caption buttons.  The buttons are
+   glass pills that belong to this UI (soft fill, rounded corners, thin
+   glyph) instead of the square Windows chrome block that used to sit in
+   the corner like a leftover OS decoration. */
 .tb {
   position: relative;
   z-index: 3;
   flex-shrink: 0;
-  height: 38px;
+  height: 40px;
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 0 16px;
+  padding: 0 10px 0 16px;
   user-select: none;
 }
-.tb-lights {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-.tl {
-  position: relative;
-  width: 12px;
-  height: 12px;
-  min-width: 12px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.22);
-  cursor: default;
-  transition: filter var(--dur-fast) var(--ease-mac-out);
-}
-.tl-close { background: #ff5f57; }
-.tl-min { background: #febc2e; }
-.tl-max { background: #28c840; }
-.tl:hover { filter: brightness(1.12); }
-.tb-lights:hover .tl::after {
-  position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  font-size: 9px;
-  line-height: 1;
-  font-weight: 700;
-  color: rgba(0, 0, 0, 0.55);
-}
-.tb-lights:hover .tl-close::after { content: "✕"; }
-.tb-lights:hover .tl-min::after { content: "−"; }
-.tb-lights:hover .tl-max::after { content: "＋"; }
 .tb-title {
   flex: 1;
   min-width: 0;
@@ -168,6 +136,41 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.tb-captions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 0 auto;
+}
+.cp {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(var(--fg-rgb), 0.14);
+  border-radius: 9px;
+  background: rgba(var(--fg-rgb), 0.06);
+  color: rgba(233, 238, 247, 0.8);
+  cursor: pointer;
+  transition:
+    background-color var(--ui-feedback), border-color var(--ui-feedback),
+    color var(--ui-feedback), transform var(--ui-feedback);
+}
+.cp svg { opacity: 0.86; }
+.cp:hover {
+  background: rgba(var(--fg-rgb), 0.16);
+  border-color: rgba(var(--fg-rgb), 0.26);
+  color: rgba(var(--fg-rgb), 0.95);
+}
+.cp:hover svg { opacity: 1; }
+.cp:active { transform: var(--ui-press); background: rgba(var(--fg-rgb), 0.22); }
+.cp-close:hover {
+  background: rgba(228, 74, 74, 0.5);
+  border-color: rgba(255, 138, 138, 0.55);
+  color: #fff;
+}
+.cp-close:active { background: rgba(228, 74, 74, 0.68); color: #fff; }
 
 /* Resize edges. `decorations(false)` removes the OS hit area, so each edge
    gets a 6px strip that starts an OS resize drag. */
@@ -213,8 +216,8 @@ body {
   padding: 3px 10px;
   border-radius: 999px;
   font-size: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(var(--fg-rgb), 0.22);
+  background: rgba(var(--fg-rgb), 0.08);
   color: #d5dde8;
 }
 .pill.ok { color: #8dffb0; border-color: rgba(120, 255, 170, 0.22); background: rgba(70, 220, 140, 0.08); }
@@ -226,7 +229,7 @@ body {
   height: 180px;
   border-radius: 14px;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(var(--fg-rgb), 0.12);
   background: #0a1018;
   flex-shrink: 0;
 }
@@ -268,13 +271,13 @@ body {
 .card {
   position: relative;
   background:
-    linear-gradient(160deg, rgba(255, 255, 255, 0.085) 0%, rgba(255, 255, 255, 0.02) 42%, rgba(255, 255, 255, 0) 70%),
+    linear-gradient(160deg, rgba(var(--fg-rgb), 0.085) 0%, rgba(var(--fg-rgb), 0.02) 42%, rgba(var(--fg-rgb), 0) 70%),
     rgba(9, 13, 21, 0.32);
-  border: 1px solid rgba(255, 255, 255, 0.13);
+  border: 1px solid rgba(var(--fg-rgb), 0.13);
   border-radius: var(--glass-radius-sm);
   padding: 14px 16px 16px;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 1px 0 rgba(var(--fg-rgb), 0.14),
     0 10px 30px rgba(0, 0, 0, 0.32);
   backdrop-filter: blur(14px) saturate(1.2);
 }
@@ -300,7 +303,7 @@ body {
   width: 182px;
   flex-shrink: 0;
   padding: 4px 10px 16px;
-  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  border-right: 1px solid rgba(var(--fg-rgb), 0.1);
   overflow-y: auto;
   box-sizing: border-box;
 }
@@ -321,12 +324,12 @@ body {
   color: #aebcd2;
   transition: background var(--dur-fast) var(--ease-mac-out), color var(--dur-fast) var(--ease-mac-out);
 }
-.navbtn:hover { background: rgba(255, 255, 255, 0.07); }
+.navbtn:hover { background: rgba(var(--fg-rgb), 0.07); }
 .navbtn.on {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.3);
+  background: rgba(var(--fg-rgb), 0.16);
+  border-color: rgba(var(--fg-rgb), 0.3);
   color: #f1f4f9;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb), 0.16);
 }
 .content {
   flex: 1;
@@ -357,26 +360,43 @@ html[data-tone="light"] .nx-win__backdrop {
 html[data-tone="light"] .nx-win__tint {
   --glass-tint: linear-gradient(
     150deg,
-    rgba(255, 255, 255, 0.52) 0%,
+    rgba(var(--fg-rgb), 0.52) 0%,
     rgba(247, 250, 254, 0.4) 46%,
     rgba(226, 233, 243, 0.44) 100%
   );
   background:
     var(--glass-tint),
-    linear-gradient(115deg, rgba(255, 255, 255, 0.42) 0%, transparent 26%, transparent 68%, rgba(255, 255, 255, 0.16) 100%),
-    radial-gradient(80% 55% at 50% 0%, rgba(255, 255, 255, 0.4), transparent 64%);
+    linear-gradient(115deg, rgba(var(--fg-rgb), 0.42) 0%, transparent 26%, transparent 68%, rgba(var(--fg-rgb), 0.16) 100%),
+    radial-gradient(80% 55% at 50% 0%, rgba(var(--fg-rgb), 0.4), transparent 64%);
 }
 
 html[data-tone="light"] .nx-win::after {
-  border-color: rgba(255, 255, 255, 0.62);
+  border-color: rgba(var(--fg-rgb), 0.62);
 }
 
 html[data-tone="light"] .tb-title { color: #3a4a63; }
+html[data-tone="light"] .cp {
+  background: rgba(var(--fg-rgb), 0.5);
+  border-color: rgba(var(--fg-rgb), 0.62);
+  color: rgba(52, 68, 92, 0.86);
+}
+html[data-tone="light"] .cp:hover {
+  background: rgba(var(--fg-rgb), 0.82);
+  border-color: rgba(var(--fg-rgb), 0.9);
+  color: #24334a;
+}
+html[data-tone="light"] .cp:active { background: rgba(var(--fg-rgb), 0.95); }
+html[data-tone="light"] .cp-close:hover {
+  background: rgba(214, 72, 72, 0.32);
+  border-color: rgba(196, 78, 78, 0.42);
+  color: #8c1d1d;
+}
+html[data-tone="light"] .cp-close:active { background: rgba(214, 72, 72, 0.46); color: #7a1414; }
 html[data-tone="light"] .muted { color: #5c6d85; }
 
 html[data-tone="light"] .pill {
   border-color: rgba(20, 30, 45, 0.16);
-  background: rgba(255, 255, 255, 0.55);
+  background: rgba(var(--fg-rgb), 0.55);
   color: #33415a;
 }
 html[data-tone="light"] .pill.ok {
@@ -392,18 +412,18 @@ html[data-tone="light"] .pill.warn {
 
 html[data-tone="light"] .card {
   background:
-    linear-gradient(160deg, rgba(255, 255, 255, 0.55) 0%, rgba(255, 255, 255, 0.16) 42%, rgba(255, 255, 255, 0) 70%),
-    rgba(255, 255, 255, 0.42);
+    linear-gradient(160deg, rgba(var(--fg-rgb), 0.55) 0%, rgba(var(--fg-rgb), 0.16) 42%, rgba(var(--fg-rgb), 0) 70%),
+    rgba(var(--fg-rgb), 0.42);
   border-color: rgba(20, 30, 45, 0.1);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    inset 0 1px 0 rgba(var(--fg-rgb), 0.85),
     0 10px 30px rgba(40, 60, 90, 0.14);
 }
 html[data-tone="light"] .card h2 { color: #253247; }
 
 html[data-tone="light"] .preview-wrap { border-color: rgba(20, 30, 45, 0.16); }
 html[data-tone="light"] .preview-hud {
-  background: rgba(255, 255, 255, 0.7);
+  background: rgba(var(--fg-rgb), 0.7);
   color: #2b3a52;
 }
 
@@ -411,8 +431,836 @@ html[data-tone="light"] .sidenav { border-right-color: rgba(20, 30, 45, 0.1); }
 html[data-tone="light"] .navbtn { color: #4c5f79; }
 html[data-tone="light"] .navbtn:hover { background: rgba(20, 30, 45, 0.06); }
 html[data-tone="light"] .navbtn.on {
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(var(--fg-rgb), 0.72);
   border-color: rgba(20, 30, 45, 0.14);
   color: #17233a;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  box-shadow: inset 0 1px 0 rgba(var(--fg-rgb), 0.9);
+}
+
+/* ==========================================================================
+   Settings window — Apple / macOS System Settings language (2026-12-18).
+   Scoped to `.nx-win` so the dock, boxes, launchpad and flyout keep their
+   own glass material. Everything here uses literal colours: the old page
+   leaned on `--fg-rgb` + wallpaper-light tone rules, and a single missing
+   tone made every control transparent over a vivid wallpaper.
+   ========================================================================== */
+html body .nx-win {
+  --s-window: #1e1e20;
+  --s-sidebar: #252527;
+  --s-card: #2c2c2e;
+  --s-card-2: #3a3a3c;
+  --s-control: #3a3a3c;
+  --s-control-hover: #48484a;
+  --s-separator: rgba(255, 255, 255, 0.08);
+  --s-text: #f5f5f7;
+  --s-text-2: rgba(235, 235, 245, 0.62);
+  --s-text-3: rgba(235, 235, 245, 0.4);
+  --s-accent: #0a84ff;
+  --s-accent-hover: #2b95ff;
+  --s-radius: 12px;
+  color-scheme: dark;
+  background: var(--s-window);
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: var(--s-text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text",
+    "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+}
+html body .nx-win.maxed {
+  border-radius: 0;
+  border: 0;
+}
+/* The wallpaper behind the window is deliberately dropped: settings is an
+   opaque macOS-style sheet, never a washed-out transparent panel. */
+html body .nx-win .nx-win__backdrop,
+html body .nx-win .nx-win__tint {
+  display: none;
+}
+html body .nx-win::after { display: none; }
+
+/* Title bar with macOS traffic lights. */
+html body .nx-win .tb {
+  height: 44px;
+  padding: 0 14px;
+  gap: 10px;
+  background: var(--s-sidebar);
+  border-bottom: 1px solid var(--s-separator);
+  z-index: 5;
+}
+html body .nx-win .tb-title {
+  position: absolute;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--s-text-2);
+  pointer-events: none;
+}
+html body .nx-win .tb-captions {
+  margin: 0;
+  gap: 8px;
+}
+html body .nx-win .cp {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 0;
+  padding: 0;
+  background: #ff5f57;
+  color: rgba(0, 0, 0, 0.62);
+  box-shadow: inset 0 0 0 0.5px rgba(0, 0, 0, 0.28);
+  transition: filter 120ms ease;
+}
+html body .nx-win .cp svg { opacity: 0; transition: opacity 120ms ease; }
+html body .nx-win .cp-max { background: #febc2e; }
+html body .nx-win .cp-min { background: #febc2e; }
+html body .nx-win .cp-close { background: #ff5f57; }
+html body .nx-win .cp-max { background: #28c840; }
+html body .nx-win .cp:hover { filter: brightness(1.08); background-color: inherit; }
+html body .nx-win .cp-max:hover { background: #28c840; border: 0; color: rgba(0,0,0,.62); }
+html body .nx-win .cp-min:hover { background: #febc2e; border: 0; color: rgba(0,0,0,.62); }
+html body .nx-win .cp-close:hover { background: #ff5f57; border: 0; color: rgba(0,0,0,.62); }
+html body .nx-win .cp:active { transform: scale(0.94); }
+html body .nx-win .tb-captions:hover .cp svg { opacity: 0.72; }
+
+/* Shell: sidebar + content. */
+html body .nx-win .nx-win__body { background: var(--s-window); }
+html body .nx-win .shell2 {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 0;
+  background: var(--s-window);
+}
+html body .nx-win .sidenav {
+  width: 216px;
+  flex-shrink: 0;
+  padding: 14px 10px 18px;
+  background: var(--s-sidebar);
+  border-right: 1px solid var(--s-separator);
+  overflow-y: auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+html body .nx-win .sidenav-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+html body .nx-win .sidenav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--s-separator);
+}
+html body .nx-win .navbtn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--s-text);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+  line-height: 1;
+}
+html body .nx-win .navbtn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--s-text);
+}
+html body .nx-win .navbtn.on,
+html body .nx-win .navbtn.on:hover {
+  background: var(--s-accent);
+  color: #fff;
+  box-shadow: none;
+}
+html body .nx-win .navbtn .nav-ico {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.18);
+}
+html body .nx-win .navbtn.on .nav-ico {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.32), inset 0 0 0 0.5px rgba(255,255,255,.25);
+}
+
+/* Content column. */
+html body .nx-win .content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 22px 30px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  background: var(--s-window);
+}
+html body .nx-win .content > * {
+  width: 100%;
+  max-width: 760px;
+  margin-left: auto;
+  margin-right: auto;
+  box-sizing: border-box;
+}
+html body .nx-win .page-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 2px 0;
+}
+html body .nx-win .page-head h1 {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--s-text);
+}
+html body .nx-win .page-head .page-sub {
+  font-size: 12px;
+  color: var(--s-text-3);
+}
+
+/* Grouped inset cards. */
+html body .nx-win .card {
+  background: var(--s-card);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: var(--s-radius);
+  padding: 16px 18px 18px;
+  box-shadow: none;
+  backdrop-filter: none;
+  color: var(--s-text);
+}
+html body .nx-win .card h2 {
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--s-text);
+}
+html body .nx-win .muted { color: var(--s-text-2); font-size: 12.5px; }
+html body .nx-win .hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--s-text-2);
+}
+html body .nx-win .path {
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 11.5px;
+  color: var(--s-text-2);
+}
+html body .nx-win .status {
+  background: #1c1c1e;
+  border: 1px solid var(--s-separator);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--s-text-2);
+  min-height: 54px;
+  max-height: 140px;
+}
+html body .nx-win .pill {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--s-text);
+}
+html body .nx-win .pill.ok { color: #6ee7a8; border-color: rgba(110, 231, 168, 0.28); background: rgba(52, 199, 89, 0.12); }
+html body .nx-win .pill.warn { color: #ffd60a; border-color: rgba(255, 214, 10, 0.28); background: rgba(255, 214, 10, 0.1); }
+
+/* Controls. */
+html body .nx-win .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+html body .nx-win button {
+  appearance: none;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: var(--s-control);
+  color: var(--s-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  box-shadow: none;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, filter 120ms ease;
+}
+html body .nx-win button:hover {
+  background: var(--s-control-hover);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: var(--s-text);
+}
+html body .nx-win button:active { filter: brightness(0.86); }
+html body .nx-win button:disabled { opacity: 0.38; cursor: default; }
+html body .nx-win button.primary,
+html body .nx-win button.primary:hover {
+  background: var(--s-accent);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+html body .nx-win button.primary:hover { background: var(--s-accent-hover); }
+html body .nx-win :where(button, select, input):focus-visible {
+  outline: 3px solid rgba(10, 132, 255, 0.55);
+  outline-offset: 1px;
+}
+
+html body .nx-win select {
+  appearance: none;
+  -webkit-appearance: none;
+  min-width: 150px;
+  height: 30px;
+  padding: 0 30px 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: var(--s-control);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%23c7c7cc' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  color: var(--s-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  box-shadow: none;
+}
+html body .nx-win select:hover { background-color: var(--s-control-hover); }
+html body .nx-win select:focus {
+  outline: none;
+  border-color: rgba(10, 132, 255, 0.8);
+  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.25);
+}
+html body .nx-win select option,
+html body .nx-win select optgroup { background: #2c2c2e; color: #f5f5f7; }
+
+html body .nx-win .input {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: var(--s-control);
+  color: var(--s-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  box-shadow: none;
+}
+html body .nx-win .input:focus {
+  outline: none;
+  border-color: rgba(10, 132, 255, 0.8);
+  box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.25);
+}
+html body .nx-win .input--tight { height: 26px; padding: 0 8px; font-size: 12px; }
+html body .nx-win .file-row { display: flex; gap: 8px; align-items: center; }
+
+html body .nx-win label.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--s-text-2);
+  min-width: 140px;
+}
+html body .nx-win label.field.grow { flex: 1; min-width: 240px; }
+
+/* Checkbox → macOS style switch. */
+html body .nx-win input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  flex-shrink: 0;
+  margin: 0;
+  border-radius: 11px;
+  border: 0;
+  background: rgba(120, 120, 128, 0.36);
+  box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.1);
+  cursor: pointer;
+  transition: background-color 160ms ease;
+  vertical-align: middle;
+}
+html body .nx-win input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #f5f5f7;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform 160ms cubic-bezier(0.25, 0.1, 0.25, 1);
+}
+html body .nx-win input[type="checkbox"]:checked {
+  background: var(--s-accent);
+}
+html body .nx-win input[type="checkbox"]:checked::after {
+  transform: translateX(16px);
+}
+html body .nx-win input[type="checkbox"]:disabled { opacity: 0.4; cursor: default; }
+html body .nx-win input[type="checkbox"]:focus-visible {
+  outline: 3px solid rgba(10, 132, 255, 0.5);
+  outline-offset: 2px;
+}
+html body .nx-win input[type="range"] {
+  accent-color: var(--s-accent);
+  height: 4px;
+  cursor: pointer;
+}
+
+/* Apple-style setting rows for pages that use them. */
+html body .nx-win .set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--s-separator);
+  cursor: default;
+}
+html body .nx-win .set-row:first-of-type { border-top: 0; padding-top: 2px; }
+html body .nx-win .set-row__text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+html body .nx-win .set-row__title { font-size: 13px; font-weight: 500; color: var(--s-text); }
+html body .nx-win .set-row__desc { font-size: 11.5px; line-height: 1.45; color: var(--s-text-2); }
+html body .nx-win .set-row__control { flex-shrink: 0; display: flex; align-items: center; gap: 8px; }
+html body .nx-win label.set-row { cursor: pointer; }
+html body .nx-win .set-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 0 4px; }
+html body .nx-win .set-empty {
+  padding: 34px 16px;
+  text-align: center;
+  color: var(--s-text-2);
+  font-size: 12.5px;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+}
+
+/* Segmented control (wallpaper categories). */
+html body .nx-win .segmented {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 9px;
+  background: rgba(118, 118, 128, 0.24);
+}
+html body .nx-win .segmented button {
+  height: 28px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--s-text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+html body .nx-win .segmented button:hover {
+  background: transparent;
+  color: var(--s-text);
+}
+html body .nx-win .segmented button.on,
+html body .nx-win .segmented button.on:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--s-text);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+}
+html body .nx-win .segmented .seg-count {
+  font-size: 11px;
+  color: var(--s-text-3);
+  font-variant-numeric: tabular-nums;
+}
+html body .nx-win .segmented button.on .seg-count { color: var(--s-text-2); }
+
+/* Wallpaper grid. */
+html body .nx-win .seq {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+  max-height: 440px;
+  overflow-y: auto;
+  padding: 2px 4px 4px 2px;
+}
+html body .nx-win .seq-card {
+  position: relative;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #3a3a3c;
+  overflow: hidden;
+  box-shadow: none;
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+html body .nx-win .seq-card:hover {
+  border-color: rgba(255, 255, 255, 0.12);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+html body .nx-win .seq-card.on {
+  border-color: transparent;
+  box-shadow: 0 0 0 3px var(--s-accent), 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+/* The generic button rule above must not turn the wallpaper card's inner
+   button into a 30px control bar — it clips the thumbnail and the name. */
+html body .nx-win button.thumb-btn {
+  all: unset;
+  display: block;
+  position: relative;
+  width: 100%;
+  cursor: pointer;
+}
+html body .nx-win button.thumb-btn:focus-visible {
+  outline: 2px solid var(--s-accent);
+  outline-offset: -2px;
+}
+html body .nx-win .thumb {
+  display: block;
+  position: relative;
+  height: 82px;
+  background: #2c2c2e;
+  overflow: hidden;
+}
+html body .nx-win .thumb > img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* 3D wallpapers render a portrait cut-out (384×512): show the whole character
+   instead of cropping the head off in a 16:9 slot. */
+html body .nx-win .thumb--program {
+  height: auto;
+  aspect-ratio: 3 / 4;
+  background:
+    radial-gradient(120% 90% at 50% 8%, rgba(120, 160, 255, 0.16), transparent 62%),
+    linear-gradient(180deg, #313136, #26262a);
+}
+html body .nx-win .thumb--program > img { object-fit: contain; }
+html body .nx-win .thumb-fallback {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: rgba(235, 235, 245, 0.5);
+  font-size: 11px;
+  letter-spacing: 0.6px;
+}
+html body .nx-win .thumb-fallback em {
+  font-style: normal;
+  font-size: 10px;
+  letter-spacing: 0;
+  color: rgba(235, 235, 245, 0.34);
+}
+html body .nx-win .thumb-name {
+  padding: 6px 8px 7px;
+  font-size: 11px;
+  color: var(--s-text-2);
+  background: #333335;
+}
+html body .nx-win .seq-card.on .thumb-name { color: var(--s-text); }
+html body .nx-win .seq-card .del {
+  position: absolute;
+  z-index: 3;
+  /* 旧样式让 × 只在悬停时浮现（glass.css 里 opacity:0），结果是“想删却找不到按钮”。 */
+  opacity: 0.72;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  top: 6px;
+  right: 6px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 11px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 15px;
+  line-height: 1;
+  backdrop-filter: blur(8px);
+  transition: background-color 140ms ease, width 140ms ease, border-radius 140ms ease;
+}
+html body .nx-win .seq-card .del:hover { background: rgba(255, 69, 58, 0.9); opacity: 1; }
+html body .nx-win .seq-card:hover .del { opacity: 1; }
+/* Second click: the button widens into a red "确认" pill so the destructive
+   step is impossible to hit by accident and impossible to miss. */
+html body .nx-win .seq-card .del.armed {
+  width: auto;
+  min-width: 46px;
+  padding: 0 8px;
+  border-radius: 11px;
+  background: #ff453a;
+  font-size: 11px;
+  font-weight: 600;
+}
+html body .nx-win .seq-card.armed {
+  box-shadow: 0 0 0 2px #ff453a, 0 4px 14px rgba(0, 0, 0, 0.3);
+}
+html body .nx-win .seq-card.deleting { opacity: 0.55; }
+html body .nx-win .spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+  animation: nx-spin 700ms linear infinite;
+}
+@keyframes nx-spin { to { transform: rotate(360deg); } }
+html body .nx-win .seq-item {
+  border-radius: 8px;
+  font-size: 12px;
+}
+html body .nx-win .wp-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+html body .nx-win .wp-bar__info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--s-text-2);
+}
+html body .nx-win .wp-bar__info .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34c759;
+  flex-shrink: 0;
+}
+html body .nx-win .wp-current {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+html body .nx-win .wp-grid-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 2px;
+}
+html body .nx-win .wp-grid-head h2 { margin: 0; }
+html body .nx-win .wp-pager {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--s-text-2);
+}
+html body .nx-win .wp-badge {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.58);
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+html body .nx-win .wp-note {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--s-separator);
+  font-size: 12px;
+  color: var(--s-text-2);
+}
+html body .nx-win .wp-note strong { color: var(--s-text); font-weight: 600; }
+
+/* ------------------------------------------------------------------ */
+/* Unified Apple-style rows for the legacy pages (Dock, 桌面盒子, …).  */
+/* Those pages still emit inline flex rows; these selectors lift them  */
+/* into the same right-aligned switch / slider / popup language as the */
+/* rewritten pages, without touching their logic.                      */
+/* ------------------------------------------------------------------ */
+html body .nx-win label:not(.set-row):has(> input[type="checkbox"]) {
+  display: flex !important;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px !important;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 !important;
+  padding: 10px 0 !important;
+  border-top: 1px solid var(--s-separator);
+  font-size: 13px !important;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--s-text);
+  cursor: pointer;
+}
+html body .nx-win label:not(.set-row):has(> input[type="range"]) {
+  display: flex !important;
+  align-items: center;
+  gap: 12px !important;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 !important;
+  padding: 9px 0 !important;
+  border-top: 1px solid var(--s-separator);
+  font-size: 13px !important;
+  font-weight: 500;
+  color: var(--s-text);
+}
+html body .nx-win label:not(.set-row):has(> input[type="range"]) > span:first-of-type {
+  width: 112px !important;
+  flex-shrink: 0;
+  opacity: 0.92 !important;
+}
+html body .nx-win label:not(.set-row):has(> input[type="range"]) > span:last-of-type {
+  width: 52px !important;
+  flex-shrink: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--s-text-2);
+  opacity: 1 !important;
+}
+html body .nx-win label:not(.set-row):has(> select) {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px !important;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 !important;
+  padding: 10px 0 !important;
+  border-top: 1px solid var(--s-separator);
+  font-size: 13px !important;
+  font-weight: 500;
+  color: var(--s-text);
+}
+html body .nx-win .set-stack {
+  display: grid;
+  gap: 8px;
+  padding: 10px 0;
+  border-top: 1px solid var(--s-separator);
+}
+html body .nx-win label.field {
+  color: var(--s-text);
+  font-size: 13px;
+  font-weight: 500;
+  gap: 8px;
+}
+html body .nx-win label.field .set-row__desc {
+  margin: 0;
+  font-weight: 400;
+}
+
+/* Appearance page: theme list + preview plate. */
+html body .nx-win .theme-list {
+  display: grid;
+  gap: 2px;
+}
+html body .nx-win button.theme-item {
+  all: unset;
+  display: grid;
+  grid-template-columns: 14px 1fr auto;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--s-text);
+  box-sizing: border-box;
+}
+html body .nx-win button.theme-item:hover { background: rgba(255, 255, 255, 0.06); }
+html body .nx-win button.theme-item.on { background: rgba(10, 132, 255, 0.16); }
+html body .nx-win button.theme-item:focus-visible {
+  outline: 3px solid rgba(10, 132, 255, 0.55);
+  outline-offset: -1px;
+}
+html body .nx-win .theme-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3);
+}
+html body .nx-win .theme-text { display: grid; gap: 2px; min-width: 0; }
+html body .nx-win .theme-name { font-size: 13px; font-weight: 600; }
+html body .nx-win .theme-id {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--s-text-3);
+}
+html body .nx-win .theme-state {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--s-accent);
+}
+html body .nx-win input.theme-color {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 44px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}
+html body .nx-win input.theme-color::-webkit-color-swatch-wrapper { padding: 2px; }
+html body .nx-win input.theme-color::-webkit-color-swatch {
+  border: 0;
+  border-radius: 6px;
+}
+html body .nx-win .nx-glass {
+  background: #1c1c1e;
+  border: 1px solid var(--s-separator);
+  border-radius: 10px;
+  color: var(--s-text);
+  backdrop-filter: none;
+  box-shadow: none;
+}
+html body .nx-win code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  font-size: 11px;
+  color: var(--s-text);
 }

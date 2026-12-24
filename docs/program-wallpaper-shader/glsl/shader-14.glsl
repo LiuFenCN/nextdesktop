@@ -1,0 +1,2 @@
+
+uniform float Qnv2;uniform vec3 Qtky;uniform float Qvqb;uniform float Qs6l;uniform sampler2D Quxd;uniform vec4 Qbct;uniform float Qsbt;uniform float Qp9f;uniform vec3 Q9qv;float Q8z6(vec3 Qsfn,vec2 uv){if(Qnv2<0.5)return 0.0;float d=Qvqb-dot(Qsfn,Qtky);if(Qs6l>0.0){d+=Qs6l*texture2D(Quxd,vec2(uv.x,1.0-uv.y)*Qbct.xy+Qbct.zw).r;}if(clamp(d*Qsbt,0.0,1.0)<0.01)discard;return clamp((Qp9f-d)*Qsbt,0.0,1.0);}

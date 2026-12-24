@@ -1,6 +1,6 @@
 # NexDesk
 
-桌面美化引擎：壁纸 + 天气特效 + **桌面盒子(DeskBox 式)** + Dock。
+桌面美化引擎：壁纸 + 天气特效 + **程序壁纸（3D 角色）** + **桌面盒子(DeskBox 式)** + **桌面小组件(Rainmeter 式)** + Dock。
 当前实现面向 Windows（raw Win32/Shell FFI）；Linux/macOS 仅有窗口层回退，尚未实现。
 
 ## 技术栈
@@ -49,24 +49,56 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
 
 ## 功能
 
-### 桌面盒子（对标 DeskBox）
+### 桌面盒子（对标 DeskBox，一盒一窗）
 
-- 盒子直接渲染在引擎壁纸窗口内(不是独立透明窗口——WebView2 透明窗在 Windows 上不可靠)
-- **光标命中测试**：WH_MOUSE_LL 钩子唤醒(Rust 侧)，移入盒子→壁纸窗口接收鼠标(可交互)，
-  移出→点击穿透到桌面图标；空闲光标零开销，另有 1s 安全节拍兜住无鼠标事件的变更
+- **每个盒子是一个独立的无边框透明窗**（`box_windows.rs` + `box.html`），矩形即命中区，
+  壁纸由系统画，盒子**不再遮挡桌面图标**
+- 窗口带 `WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`：点盒子不抢焦点、不进 Alt+Tab、
+  不会盖到正在用的程序前面
+- 标题栏拖动 = 拖窗口（`startDragging`），右下角把手 = 直接用 `screenX/Y` 增量拉窗口，
+  落地后写回 `nexdesk-boxes.json`（`box_move` / `box_resize`）
 - 图标/列表两种布局、按名称/类型/大小/时间排序、导航栏可进入子文件夹/返回上级
-- 右键菜单:打开、资源管理器定位、重命名(回收站)、删除、新建文件夹、切换布局/排序、换强调色
+- 右键菜单:打开、资源管理器定位、重命名、删除、新建文件夹、切换布局/排序、换强调色
 - 盒子间拖拽移动文件(Shell移动,同名自动加 `_1` 后缀),从资源管理器拖入自动刷新
-- 双击标题栏折叠为**胶囊模式**(DeskBox capsule)
-- 标题栏拖动移动、右下角把手缩放;拖动期间强制保持交互(override)
+- 双击标题栏折叠为**胶囊模式**(DeskBox capsule)，胶囊也是一个小窗，高度 36
 - 主窗口「桌面盒子」卡:开启/关闭层、添加/重命名/删除盒子、**整理桌面**(按类型分桶,先预览后执行)
 - 配置存于 `%APPDATA%\com.nexdesk.app\nexdesk-boxes.json`(兼容 UTF-8 BOM),重启自动恢复
+- 双击桌面空白只切 Explorer 的图标层，盒子/组件/天气层都不受影响
+
+### 桌面小组件（对标 Rainmeter，一项一窗）
+
+- **每个组件是一个独立的无边框透明小窗**（`widget_windows.rs` + `widget.html`），
+  浮在桌面图标层之上、只覆盖自己那一块矩形。壁纸仍由系统绘制，所以**图标始终可见、
+  可点**——这就是 Wallpaper Engine / Rainmeter 的实际排布（实测把 WebView2 挂进
+  `SHELLDLL_DefView` 底层会画出黑屏，那条路已废弃）
+- 窗口带 `WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW`：点它不抢焦点、不进 Alt+Tab，
+  不会跳到正在用的程序前面
+- 8 类组件：时钟（数字/指针双表盘）、天气（复用引擎缓存的 Open-Meteo 读数）、
+  系统监控（CPU/内存环形仪表 + 60s CPU 曲线 + 磁盘/电量/开机时长）、日历、便签、
+  媒体（正在播放 + 主音量 + 上/下一首）、倒计时、启动器（文件/程序磁贴）
+- 雨滴式外观：毛玻璃 + 强调色发丝线 + 投影；页面根节点透明，窗体四周是真桌面
+- 拖动走原生 `startDragging`，窗口 `Moved` 事件回写配置（220ms 防抖）
+- 控制面板「小组件」页：总开关、组件库、逐组件显示/固定/穿透/不透明度、
+  便签内容、主题不透明度与模糊、投影/吸附/类型小字
+- 首次开启自动放置时钟、天气、系统监控三个默认组件（Rainmeter 套件的信息列布局）
+- 配置存于 `%APPDATA%\com.nexdesk.app\nexdesk-widgets.json`，重启自动恢复；
+  分辨率变化时越界组件会被钳回屏内
+- 双击桌面空白 → 只切 Explorer 的图标层，组件与天气层不受影响
+
+### 程序壁纸（3D 角色）
+
+- 壁纸分类支持静态图片、动态壁纸与 3D 程序壁纸；程序壁纸使用 three.js + 自研 NPR 着色器渲染 GLB 角色
+- 桌面壁纸底部 HUD 直接操作动画：动作/状态分组切换、中文精选状态标签、干员切换面板（中文名 / 星级 / 预览图）
+- 模型姿态控件：水平位置、垂直位置、旋转、缩放，修改按角色持久化
+- 运行时抓帧生成预览缩略图；材质按 skin / hair / cloth / eye 等族注入 NPR 着色
+- 角色模型与贴图属于第三方粉丝站资源，**不随仓库分发**；可用 `scripts/fetch-warfarin.mjs` 按需下载到本地 `programs/`
 
 ### 壁纸引擎
 
 - 图片(系统 SPI)/ 视频/网页(引擎窗口)/ 渐变演示
 - 盒子层开启时图片壁纸也走引擎窗口(保住盒子交互面)
 - 壁纸序列轮播、缩略图、回收站删除
+- 设置界面采用 Apple 设计语言：中性石墨配色 + 单一强调蓝
 
 ### 天气特效
 
@@ -92,10 +124,10 @@ Rust 侧需要 MSVC 环境（`cl.exe`/`INCLUDE`/`LIB`）。脚本会自动定位
 
 ```
 packages/shared     共享类型与 WMO 映射
-packages/app-ui     主界面 / 壁纸层(含 boxes-layer 盒子交互层)/ 面板 / FX 渲染页
-src-tauri           Rust:壁纸/天气/IPC/盒子(shell_ops、desktop_boxes、platform/boxes_layer)
-docs                开发日志、ADR
-scripts             构建/测试辅助 PowerShell
+packages/app-ui     主界面 / 壁纸层(静态/动态/程序壁纸、boxes-layer 盒子交互层、widgets 小组件层、HUD)/ 面板 / FX 渲染页
+src-tauri           Rust:壁纸/天气/IPC/盒子(shell_ops、desktop_boxes、platform/boxes_layer)/小组件(widgets)/HUD 窗口
+docs                开发日志、ADR、程序壁纸着色器反推记录
+scripts             构建/测试辅助脚本、程序壁纸资源抓取脚本(fetch-warfarin.mjs)
 ```
 
 ## 桌面盒子数据流
@@ -109,8 +141,8 @@ platform/boxes_layer.rs — WH_MOUSE_LL 钩子唤醒,盒内↔盒外切换 WS_EX
 wry set_ignore_cursor_events — 只有点击进盒子的鼠标到达 WebView
 ```
 
-## 开源使用策略
+## 开源许可
 
-- 优先 MIT / Apache-2.0 组件
-- GPL 项目(DeskBox、Lively 等)只作架构参考,不直接拷贝进主仓
-- 许可:MIT
+- 本项目以 **GNU Affero General Public License v3.0（AGPL-3.0-only）** 授权，全文见 [LICENSE](LICENSE)，中文要点导读见 [LICENSE.zh-CN.md](LICENSE.zh-CN.md)。
+- 优先使用 MIT / Apache-2.0 等宽松许可依赖；GPL 项目（DeskBox、Lively 等）只作架构参考，不直接拷贝进主仓。
+- 程序壁纸使用的第三方角色模型、贴图与动作资源不包含在本仓库中，其版权归原权利方所有；请勿将抓取脚本用于商业分发。

@@ -1,0 +1,2 @@
+ *(Qc1c-Q8uz),0.0);vec3 Q4yz=min(Qc1c*(2.785085*Qc1c+0.107772)/max(Qc1c*(2.936045*Qc1c+0.887122)+0.806889,1e-4),1.0);float Q62x=dot(Qbfc,Q4yz);Q4yz=Q62x+0.93*(Q4yz-Q62x);vec3 Qmmc=vec3(dot(vec3(1.705052,-0.621791,-0.083259),Q4yz),dot(vec3(-0.130257,1.140803,-0.010548),Q4yz),dot(vec3(-0.024003,-0.128969,1.152972),Q4yz));float Qslr=clamp((dot(Qbfc,Qc1c)-0.5)/1.5,0.0,1.0);vec3 Q4t3=clamp(Qmmc/max(max(Qmmc.r,max(Qmmc.g,Qmmc.b)),1e-5),0.0,1.0);gl_FragColor.rgb=clamp(Qmmc+Qslr*(Q4t3-Qmmc),0.0,1.0);}
+#endif

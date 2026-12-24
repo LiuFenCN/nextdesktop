@@ -6,6 +6,12 @@ mod rain_native;
 mod wallpaper_fx;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod peripheral;
+#[cfg(windows)]
+mod taskbar_patch;
+#[cfg(windows)]
+mod bt;
 
 #[cfg(windows)]
 pub mod monitors;
@@ -40,13 +46,14 @@ pub use windows::weather_occluders_debug;
 pub use windows::windows_default_wallpaper;
 #[cfg(windows)]
 pub use windows::{
-    current_wallpaper_path, pid_alive, power_status, raise_taskbar, set_wallpaper_viewport,
-    taskbar_accent_set, taskbar_autohide_set,
+    current_wallpaper_path, pid_alive, power_status, raise_taskbar, set_app_user_model_id,
+    set_wallpaper_viewport, taskbar_accent_set, taskbar_autohide_set,
 };
 #[cfg(windows)]
 pub use windows::{
-    adopt_active, adopt_into_desktop, adopt_requested, find_defview, is_adopted, set_adopt_active,
-    unadopt_from_desktop,
+    adopt_active, adopt_into_desktop, adopt_requested, allow_activate, find_defview,
+    hide_from_taskbar, is_adopted, make_desktop_item, make_webview_transparent, set_adopt_active,
+    set_noactivate, drag_by_cursor, resize_by_cursor, unadopt_from_desktop,
 };
 /// Non-Windows has no foreign-process probe, so a leftover run marker is
 /// always treated as a dirty exit — the restore steps are no-ops there.
@@ -65,6 +72,69 @@ pub fn adopt_active() -> bool {
 pub fn power_status() -> (bool, u8, bool) {
     (false, 0, true)
 }
+
+/// Is this a Remote Desktop session?
+///
+/// An animated full-screen layer is the worst possible thing to run over RDP:
+/// every frame is captured, encoded and shipped down the wire for a desktop the
+/// client is probably not even looking at. The weather layer parks while this
+/// is true (same as "covered by windows"), and resumes on the next local frame.
+#[cfg(windows)]
+pub fn session_is_remote() -> bool {
+    extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const SM_REMOTESESSION: i32 = 0x1000;
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+#[cfg(not(windows))]
+pub fn session_is_remote() -> bool {
+    false
+}
+
+/// Broad device role, classified from the Bluetooth advertised name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtKind {
+    Mouse,
+    Keyboard,
+    Headset,
+    Controller,
+    /// A USB dongle/receiver. Its wireless link state is not known to Windows,
+    /// even though the USB half is necessarily present.
+    Receiver,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtBatterySource {
+    Gatt,
+    WindowsCached,
+}
+
+/// 蓝牙设备快照。选择项以 id 为键；仅在 connection_known 时解释 connected。
+/// battery 与 battery_source 同时有值或同时为空，仅已确认在线的设备可有电量。
+#[derive(Clone, Debug, PartialEq)]
+pub struct BtDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: BtKind,
+    pub connected: bool,
+    pub connection_known: bool,
+    pub battery: Option<u8>,
+    pub battery_source: Option<BtBatterySource>,
+    /// Short, truthful note shown in the tooltip (USB VID:PID, link caveat).
+    pub detail: Option<String>,
+}
+
+#[cfg(windows)]
+pub use bt::{bt_devices, bt_watch_start};
+
+#[cfg(not(windows))]
+pub fn bt_devices() -> Vec<BtDevice> {
+    Vec::new()
+}
+#[cfg(not(windows))]
+pub fn bt_watch_start() {}
 
 /// `(label, app)` of the window that looks like it is playing media.
 /// Deliberately returns plain strings, not the Windows-only probe type.
@@ -88,8 +158,8 @@ pub fn media_command(cmd: &str) -> Result<(), String> {
     Err(format!("此平台没有媒体按键: {cmd}"))
 }
 pub use boxes_layer::{
-    is_enabled, notify_cursor_moved, point_in_box, set_enabled, set_menu_open, set_override,
-    set_rects, start, HitRect,
+    any_enabled, is_enabled, notify_cursor_moved, point_in_box, set_enabled, set_menu_open,
+    set_override, set_rects, set_widget_rects, set_widgets_enabled, start, HitRect,
 };
 #[cfg(windows)]
 pub use display_watch::start as start_display_watch;
@@ -140,9 +210,26 @@ pub fn cleanup_temp_wallpapers() {
 }
 
 /// Events pushed to the main window for icon/panel toggles.
+/// Repaint every native surface after an appearance change: the painters cache
+/// their frames, and a preset the user just picked must not wait for a hover.
+pub fn repaint_native_surfaces() {
+    #[cfg(windows)]
+    crate::dock_native::native_force_repaint();
+}
+
 pub fn emit_desktop_icons_event(hidden: bool) {
     if let Some(app) = current_app() {
         let _ = app.emit("desktop://icons", serde_json::json!({ "hidden": hidden }));
+    }
+}
+
+/// Show / hide the desktop's content layer (the boxes). Same event shape as the
+/// icon toggle, its own channel: the wallpaper page keeps painting its
+/// background through this one — hiding the content must never blank the
+/// desktop.
+pub fn emit_desktop_content_event(hidden: bool) {
+    if let Some(app) = current_app() {
+        let _ = app.emit("desktop://content", serde_json::json!({ "hidden": hidden }));
     }
 }
 
@@ -356,6 +443,7 @@ pub fn ensure_window(
             // `.resizable(true)` above makes tao re-add WS_CAPTION, and DWM
             // then paints a live title bar over the top of the glass.
             windows::strip_window_frame(h.0 as isize);
+            windows::install_nc_shield(h.0 as isize);
         }
         // Deliberately NO `SetWindowRgn` here. Cutting the window round looks
         // like the safe belt, but on Win11 it makes DWM composite the whole
@@ -626,7 +714,22 @@ fn start_focus_guard() {
         fn IsWindowVisible(h: isize) -> i32;
         fn ShowWindow(h: isize, cmd: i32) -> i32;
         fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
     }
+    /// The foreground window is one of *ours* (dock, a desktop box layer, the
+    /// settings panel, a preview). Switching boxes or clicking a dock tile
+    /// hands the foreground to another NexDesk window; that is still "inside
+    /// the app" and must not count as focus lost, or the launchpad vanishes
+    /// the moment the user reaches for something in it.
+    let own_window = |h: isize| -> bool {
+        if h == 0 {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut pid) };
+        pid != 0 && pid == unsafe { GetCurrentProcessId() }
+    };
     // The desktop under the launchpad is NexDesk's OWN non-activating
     // wallpaper/boxes windows — clicking it never changes the foreground, so
     // focus-loss alone cannot detect a click-away. Poll the mouse instead:
@@ -709,7 +812,7 @@ fn start_focus_guard() {
                 // also the dock's own start-button click (down lands outside
                 // the rect a beat before the toggle shows the window).
                 let fg = unsafe { GetForegroundWindow() };
-                if fg == hwnd {
+                if fg == hwnd || own_window(fg) {
                     START_EVER_FOCUSED.store(true, AtomicOrdering::SeqCst);
                     if shown_for >= Duration::from_millis(700) && unsafe { click_outside(hwnd) } {
                         unsafe {
@@ -1039,7 +1142,11 @@ fn toggle_start_menu_on_main(app: &tauri::AppHandle) {
     if let Some(corners) = capture_launchpad_corners(&app, true) {
         let _ = app.emit_to("start", "launchpad://corners", corners);
     }
+    // Same caption race as the flyout: tao's resizable frame is re-applied on
+    // the way to visible, so strip it on both sides of the show.
+    windows::keep_frameless(hwnd);
     let _ = w.show();
+    windows::keep_frameless(hwnd);
     let _ = w.set_focus();
     #[cfg(windows)]
     {
@@ -1082,10 +1189,6 @@ fn position_above_dock_raw(start_hwnd: isize) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let dock = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
-    if dock == 0 {
-        return;
-    }
     let mut mrc = RectW {
         l: 0,
         t: 0,
@@ -1100,12 +1203,27 @@ fn position_above_dock_raw(start_hwnd: isize) {
     };
     unsafe {
         GetWindowRect(start_hwnd, &mut mrc);
-        GetWindowRect(dock, &mut drc);
     }
+    // Anchor on the dock's REST position, never its live rect: with the strip
+    // tucked away the HWND sits a full slide lower (off the bottom of the
+    // display), so "above the dock" collapsed onto the taskbar at the bottom
+    // of the screen. The rest rect is where the launchpad looks right.
+    let live = unsafe {
+        let dock = FindWindowW(cls.as_ptr(), std::ptr::null());
+        if dock != 0 {
+            GetWindowRect(dock, &mut drc);
+            Some((drc.l, drc.t, drc.r - drc.l, drc.b - drc.t))
+        } else {
+            None
+        }
+    };
+    let Some((dl, dt, dw, _dh)) = crate::dock_native::rest_rect().or(live) else {
+        return;
+    };
     let menu_w = mrc.r - mrc.l;
     let menu_h = mrc.b - mrc.t;
-    let x = drc.l + ((drc.r - drc.l) - menu_w) / 2;
-    let y = drc.t - menu_h - 8;
+    let x = dl + (dw - menu_w) / 2;
+    let y = dt - menu_h - 8;
     unsafe {
         SetWindowPos(start_hwnd, 0, x, y, 0, 0, 0x0001 | 0x0004 | 0x0010);
     }
@@ -1137,7 +1255,15 @@ pub const FLYOUT_H: f64 = 460.0;
 /// A context menu is a narrow column, not a panel — but it shares this one
 /// window, so every show has to set the width it wants. See `place_flyout_raw`.
 pub const FLYOUT_MENU_W: f64 = 224.0;
-const FLYOUT_RADIUS_CSS: f64 = 18.0;
+/// The tray plate is a bare 5-column icon grid (5*44 + 4*2 gap + 2*16 padding),
+/// narrower than the text panels so the tiles read as the reference mock.
+pub const FLYOUT_TRAY_W: f64 = 260.0;
+/// Transparent headroom inside the dock's own window, above its glass capsule
+/// (measured: capsule top = window top + 16). A hovered icon magnifies upward
+/// into it, so the window rect is not where the bar visibly starts.
+pub const DOCK_CAPSULE_TOP_CSS: f64 = 16.0;
+// The plate's corner comes from `theme::flyout_radius()` — a preset scales it,
+// so it cannot be a constant here.
 
 static FLYOUT_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
@@ -1146,11 +1272,6 @@ static FLYOUT_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIs
 /// panel has had time to take focus yet.
 #[cfg(windows)]
 static FLYOUT_SHOWN_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-/// When the guard last auto-hid it. The dock's own click steals focus a beat
-/// before the click handler runs, so without this the guard hides the panel and
-/// the very same click re-opens it.
-#[cfg(windows)]
-static FLYOUT_AUTOHIDE_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// Which panel the flyout is showing ("net", "tray", …).
 #[cfg(windows)]
 static FLYOUT_KIND: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1160,6 +1281,11 @@ static FLYOUT_KIND: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(Non
 /// when the page reports its measured size.
 #[cfg(windows)]
 static FLYOUT_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Screen origin (physical px) of the behind-snapshot grabbed for the current
+/// show. `fit_flyout_on_main` moves the window under that fixed bitmap, so it
+/// re-emits the page-side offset from here.
+#[cfg(windows)]
+static FLYOUT_BEHIND_ORIGIN: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
 /// The click-away guard sleeps 1.5 s while nothing is open, so a show has to be
 /// able to cut that sleep short — otherwise the first second and a half of a
 /// freshly opened panel is unwatched and its first click-away is swallowed.
@@ -1167,6 +1293,33 @@ static FLYOUT_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 static FLYOUT_GUARD_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(windows)]
 static FLYOUT_GUARD_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// Show/hide generation. A hide starts a fade timer that only the newest
+/// generation may act on, so a panel reopened during its own exit is never
+/// yanked off screen by the previous close.
+#[cfg(windows)]
+static FLYOUT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// How long the page's exit animation runs before the HWND is hidden. Kept in
+/// step with `--fly-exit` in flyout.css.
+const FLYOUT_EXIT_MS: u64 = crate::theme::FLYOUT_EXIT_MS as u64;
+/// Which height tween owns the window. A panel that measures again mid-flight
+/// (the tray's rows land after the plate is already up) must be able to take
+/// over from the tween still running.
+#[cfg(windows)]
+static FLYOUT_FIT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Length of the height tween. The plate's top edge is the only thing that
+/// moves, so this is a step-and-settle, not a scene: shorter than the CSS
+/// arrival (168ms) and long enough that a 200px difference reads as motion
+/// rather than as a snap.
+#[cfg(windows)]
+const FLYOUT_FIT_MS: u64 = 130;
+/// Height each fitted panel settled at when it was last open, in physical
+/// pixels. `place_flyout_raw` starts the next open at that height instead of the
+/// full 460px plate, so a panel that has always been 260px does not have to
+/// shrink back down in view every time it opens. Only the panels that size
+/// themselves are remembered; a menu's height belongs to its item list, not to
+/// the kind.
+#[cfg(windows)]
+static FLYOUT_FIT_H: std::sync::Mutex<Vec<(String, i32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Record that a surface is open, in the one order the guard can rely on.
 ///
@@ -1186,6 +1339,8 @@ fn mark_flyout_shown(kind: &str, menu: bool) {
     }
     FLYOUT_MENU.store(menu, AtomicOrdering::SeqCst);
     FLYOUT_OPEN.store(true, AtomicOrdering::SeqCst);
+    // Cancels any fade-out timer left by the panel this replaces.
+    FLYOUT_GEN.fetch_add(1, AtomicOrdering::SeqCst);
     {
         let _ = FLYOUT_SHOWN_AT
             .lock()
@@ -1224,7 +1379,27 @@ fn build_flyout(app: &AppHandle) -> Result<(), String> {
             // glass.
             windows::disable_blur_behind(h);
             windows::strip_window_frame(h);
+            // Before the first show, not on it: the shield has to be in place
+            // when tao's resize logic runs, otherwise the window can be visible
+            // with a live caption between "style changed" and "style sampled".
+            windows::install_nc_shield(h);
             windows::disable_window_rounding(&w);
+            // THE black corner. `make_webview_transparent` is called from
+            // `ensure_window` right after `build()`, which is too early: the
+            // WebView2 controller does not exist yet, `with_webview` never runs
+            // and the controller keeps its default (opaque) background. Every pixel the page
+            // leaves empty then paints BLACK — visible only in the four corner
+            // notches outside the plate's arc, measured at rgb(0,0,0) while the
+            // window behind the same corner was rgb(24,24,24). Re-asserting it
+            // here, after the webview is really up, is what fixes it.
+            windows::make_webview_transparent(&w);
+            // `disable_window_rounding` leaves DWM's own 1px frame colour alone,
+            // and a `resizable` window defaults to a dark one: on the FIRST show
+            // (nothing has repaired it yet) that read as black wedges in the
+            // corners, which is why only the first open of a session looked
+            // broken. Repairing at creation makes the first frame as clean as
+            // the tenth.
+            windows::repair_transparent_surface(&w);
             FLYOUT_HWND.store(h, AtomicOrdering::SeqCst);
         }
         windows::park_offscreen(&w);
@@ -1238,6 +1413,16 @@ pub fn prewarm_flyout(app: &AppHandle) {
         Ok(()) => crate::blog("flyout: prewarmed hidden"),
         Err(e) => crate::blog(&format!("flyout: prewarm failed ({e})")),
     }
+}
+
+/// Warm the flyout right now (from a worker thread): `build_flyout` must run on
+/// the main thread.
+pub fn prewarm_flyout_now() {
+    let Some(app) = current_app() else {
+        return;
+    };
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || prewarm_flyout(&a));
 }
 
 /// Warm the flyout once the desktop is already up and the user is not yet
@@ -1265,16 +1450,33 @@ pub fn open_flyout(kind: &str, ax: i32, ay: i32) {
 }
 
 fn open_flyout_on_main(app: &AppHandle, kind: &str, ax: i32, ay: i32) {
+    // True when the plate is already on screen and this is a key switch rather
+    // than a fresh arrival: the page keeps the (already settled) plate and only
+    // cross-fades its contents, so switching between net / mixer / tray does not
+    // replay the arrival as a blink.
+    let mut was_open = false;
     #[cfg(windows)]
     {
-        // The guard hid us a moment ago because this same click took focus away.
-        let since_autohide = FLYOUT_AUTOHIDE_AT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map(|t| t.elapsed())
-            .unwrap_or(std::time::Duration::from_secs(9));
-        if since_autohide < std::time::Duration::from_millis(450) {
-            return;
+        // Decide the toggle before `build_flyout`, which parks and hides the
+        // surface unconditionally. Same key on an open panel closes it; a
+        // different key falls through and switches the panel in place. The
+        // guard never hides for a tray-key press (see `tray_key_at_screen`),
+        // so the visibility read here is stable.
+        if let Some(w) = app.get_webview_window("flyout") {
+            if w.is_visible().unwrap_or(false) {
+                let same_kind = FLYOUT_KIND
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
+                    == Some(kind);
+                if same_kind {
+                    hide_flyout();
+                    return;
+                }
+                // Also the case where the previous panel is still fading out: it
+                // is visible but no longer "open", and it should arrive again.
+                was_open = FLYOUT_OPEN.load(AtomicOrdering::SeqCst);
+            }
         }
     }
     if let Err(e) = build_flyout(app) {
@@ -1285,10 +1487,6 @@ fn open_flyout_on_main(app: &AppHandle, kind: &str, ax: i32, ay: i32) {
         crate::blog("flyout: window missing after build");
         return;
     };
-    if w.is_visible().unwrap_or(false) {
-        hide_flyout();
-        return;
-    }
     #[cfg(windows)]
     {
         let Ok(hwnd) = w.hwnd() else {
@@ -1299,15 +1497,50 @@ fn open_flyout_on_main(app: &AppHandle, kind: &str, ax: i32, ay: i32) {
         FLYOUT_HWND.store(h, AtomicOrdering::SeqCst);
         // Raw Win32: Tauri window calls inside a run_on_main_thread closure
         // re-enter the event loop and deadlock it.
-        place_flyout_raw(h, ax, ay);
-        windows::apply_round_region(h, FLYOUT_RADIUS_CSS);
+        let placed = place_flyout_raw(h, ax, ay, kind);
         mark_flyout_shown(kind, false);
+        // Open first: the page drops the previous behind on open, so the fresh
+        // capture must land after it — and still before show, while hidden.
+        let event = if was_open { "flyout://swap" } else { "flyout://open" };
+        let _ = app.emit_to("flyout", event, kind.to_string());
+        // At least the full plate tall, not just the window: the panel opens at
+        // its learned size but can still grow (the mixer gains a stream, the IME
+        // list gains a row), and a backdrop grabbed for the short rect would
+        // leave the newly revealed top band without a wallpaper behind it.
+        if let Some(rect) = placed {
+            capture_flyout_behind_rect(app, h, rect, FLYOUT_H);
+        }
+        // Something on the way to visible re-applies tao's resizable frame:
+        // measured here as style `0x04cf0000` (WS_CAPTION|WS_THICKFRAME|…) set
+        // while still hidden, the window going visible WITH that caption at
+        // +31ms, and `repair_transparent_surface` only stripping it at +61ms.
+        // Two composited frames of a live "NexDesk" title bar is exactly what the
+        // user kept seeing. Strip on both sides of the show so DWM never gets a
+        // frame where the style still carries the caption.
+        windows::keep_frameless(h);
+        // Border colour and DWM rounding are re-asserted on the *visible* side
+        // too: the first show after a cold build used to reach the screen with
+        // the default dark frame in the corners ("第一次打开圆角发黑").
+        windows::repair_transparent_surface(&w);
         let _ = w.show();
+        // The controller only exists once the webview is really up; asking for
+        // a transparent surface again on the visible side closes the window
+        // between "controller created" and "first page frame", which otherwise
+        // showed as a black rectangle behind the plate for a frame.
+        windows::make_webview_transparent(&w);
+        windows::keep_frameless(h);
+        // The window just changed size for the new panel; make sure the WebView
+        // child took it, or the page keeps the previous viewport and the plate
+        // paints short (see `fit_webview_to_client`).
+        windows::fit_webview_to_client(h);
         let _ = w.set_focus();
+        // The plate was mounted with its arrival animation held on the start
+        // frame (a hidden WebView2 composites nothing). Now that the window is
+        // up, let it play.
+        let _ = app.emit_to("flyout", "flyout://reveal", "");
         windows::repair_transparent_surface(&w);
     }
     crate::blog(&format!("flyout: show {kind} @({ax},{ay})"));
-    let _ = app.emit_to("flyout", "flyout://open", kind.to_string());
     spawn_flyout_guard();
 }
 
@@ -1355,13 +1588,55 @@ fn open_menu_on_main(app: &AppHandle, who: &str, items_json: &str, x: i32, y: i3
         };
         let h = hwnd.0 as isize;
         FLYOUT_HWND.store(h, AtomicOrdering::SeqCst);
-        place_menu_raw(h, x, y);
-        windows::apply_round_region(h, FLYOUT_RADIUS_CSS);
+        place_menu_raw(h, x, y, menu_height_estimate(items_json));
         mark_flyout_shown("menu", true);
-        let _ = w.show();
-        let _ = w.set_focus();
-        windows::repair_transparent_surface(&w);
         let _ = app.emit_to("flyout", "flyout://open", "menu");
+        // The menu's own rect, not a read-back: same parked-window trap as the
+        // panels (see `capture_flyout_behind_rect`).
+        if let Some(client) = windows::client_rect_screen(h) {
+            capture_flyout_behind_rect(app, h, client, FLYOUT_H);
+        }
+        windows::keep_frameless(h);
+        // Border colour and DWM rounding are re-asserted on the *visible* side
+        // too: the first show after a cold build used to reach the screen with
+        // the default dark frame in the corners ("第一次打开圆角发黑").
+        windows::repair_transparent_surface(&w);
+        let _ = w.show();
+        // The controller only exists once the webview is really up; asking for
+        // a transparent surface again on the visible side closes the window
+        // between "controller created" and "first page frame", which otherwise
+        // showed as a black rectangle behind the plate for a frame.
+        windows::make_webview_transparent(&w);
+        windows::keep_frameless(h);
+        // The window just changed size for the new panel; make sure the WebView
+        // child took it, or the page keeps the previous viewport and the plate
+        // paints short (see `fit_webview_to_client`).
+        windows::fit_webview_to_client(h);
+        let _ = w.set_focus();
+        let _ = app.emit_to("flyout", "flyout://reveal", "");
+        windows::repair_transparent_surface(&w);
+        // The very first open of a session composites before the controller's
+        // transparent surface has settled: every earlier assertion runs while
+        // the controller / first frame are still coming up, so that one frame
+        // shows the host's opaque black. Re-assert on the main thread a beat
+        // later, once the controller is really up, so the surface repaints
+        // transparent instead of leaving a black slab behind the plate.
+        {
+            let app3 = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let app4 = app3.clone();
+                let _ = app3.run_on_main_thread(move || {
+                    let Some(w) = app4.get_webview_window("flyout") else {
+                        return;
+                    };
+                    if w.is_visible().unwrap_or(false) {
+                        windows::make_webview_transparent(&w);
+                        windows::repair_transparent_surface(&w);
+                    }
+                });
+            });
+        }
         let items = serde_json::from_str::<serde_json::Value>(items_json)
             .unwrap_or_else(|_| serde_json::json!([]));
         let _ = app.emit_to("flyout", "flyout://menu", serde_json::json!({ "who": who, "items": items }));
@@ -1376,7 +1651,7 @@ fn open_menu_on_main(app: &AppHandle, who: &str, items_json: &str, x: i32, y: i3
 /// Top-left of the menu just under the pointer, flipped inside the work area
 /// when it would hang off the right or bottom edge of that monitor.
 #[cfg(windows)]
-fn place_menu_raw(hwnd: isize, ax: i32, ay: i32) {
+fn place_menu_raw(hwnd: isize, ax: i32, ay: i32, est_css_h: f64) {
     #[repr(C)]
     struct RcW {
         l: i32,
@@ -1411,7 +1686,13 @@ fn place_menu_raw(hwnd: isize, ax: i32, ay: i32) {
     // has to know the rect it is placing. A menu that closed at 224px would
     // otherwise squeeze the next panel into it.
     let pw = (FLYOUT_MENU_W * scale).round() as i32;
-    let ph = rc.b - rc.t;
+    // NOT the window's current height: the flyout is reused, and before the
+    // page measures the new menu `GetWindowRect` still reports the panel that
+    // was up a moment ago (457px for the mixer). Feeding that into the flip-up
+    // is why a dock icon's menu sometimes appeared hundreds of pixels above the
+    // bar instead of sitting over the icon — the estimate is what the menu will
+    // actually measure, so "above the pointer" means "just above the pointer".
+    let ph = (est_css_h * scale).round() as i32;
     let pad = (4.0 * scale).round() as i32;
     // The pointer should land inside the first row, not on its edge.
     let mut x = ax - pad * 3;
@@ -1427,21 +1708,75 @@ fn place_menu_raw(hwnd: isize, ax: i32, ay: i32) {
     }
 }
 
+/// CSS height of a menu plate before the page has measured it: one 30px row per
+/// entry (29px row + 1px gap), 10px per hairline (1px line + its 4px margins +
+/// the gap), plus the plate's 12/10 padding. The page's own `flyout_fit` lands
+/// within a pixel or two of this, which is enough for the flip decision.
+fn menu_height_estimate(items_json: &str) -> f64 {
+    let items: Vec<serde_json::Value> = serde_json::from_str(items_json).unwrap_or_default();
+    let mut rows = 0.0f64;
+    let mut seps = 0.0f64;
+    for it in &items {
+        if it.get("id").and_then(|v| v.as_u64()).unwrap_or(0) == 0 {
+            seps += 1.0;
+        } else {
+            rows += 1.0;
+        }
+    }
+    22.0 + rows * 30.0 + seps * 10.0
+}
+
 /// Hide it, from any thread. Raw `ShowWindow`, like `hide_start_menu`: the
 /// caller is usually the page's own IPC thread or the guard.
+///
+/// The window now leaves with the page's own exit: the glass fades and drops
+/// 6px over `FLYOUT_EXIT_MS` and the HWND goes away after it. A hard
+/// `SW_HIDE` cut a fully opaque plate — the one surface in the app that had no
+/// departure at all. Every show bumps `FLYOUT_GEN`, so a panel reopened inside
+/// that window keeps its surface instead of being hidden by the timer.
 pub fn hide_flyout() {
     #[cfg(windows)]
     {
-        let h = FLYOUT_HWND.load(AtomicOrdering::SeqCst);
-        if h != 0 {
-            extern "system" {
-                fn ShowWindow(h: isize, cmd: i32) -> i32;
-            }
-            unsafe {
-                ShowWindow(h, 0); // SW_HIDE
-            }
+        let gen = FLYOUT_GEN.fetch_add(1, AtomicOrdering::SeqCst).wrapping_add(1);
+        if FLYOUT_HWND.load(AtomicOrdering::SeqCst) == 0 {
+            // Nothing has ever been built: nothing to fade.
+            return;
         }
         FLYOUT_OPEN.store(false, AtomicOrdering::SeqCst);
+        if let Some(app) = current_app() {
+            let _ = app.emit_to("flyout", "flyout://hide", "");
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(FLYOUT_EXIT_MS));
+            if FLYOUT_GEN.load(AtomicOrdering::SeqCst) != gen {
+                return;
+            }
+            hide_flyout_now();
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(app) = current_app() {
+            let _ = app.emit_to("flyout", "flyout://close", "");
+        }
+    }
+}
+
+/// Drop the surface immediately and tell the page to forget its backdrop.
+#[cfg(windows)]
+fn hide_flyout_now() {
+    let h = FLYOUT_HWND.load(AtomicOrdering::SeqCst);
+    if h != 0 {
+        extern "system" {
+            fn ShowWindow(h: isize, cmd: i32) -> i32;
+        }
+        unsafe {
+            ShowWindow(h, 0); // SW_HIDE
+        }
+    }
+    FLYOUT_OPEN.store(false, AtomicOrdering::SeqCst);
+    if let Ok(mut slot) = FLYOUT_BEHIND_ORIGIN.lock() {
+        *slot = None;
     }
     // The pages keep no timer of their own that survives a hide, except the
     // mixer's — it is reading live COM objects, and the window stays alive after
@@ -1471,16 +1806,36 @@ pub fn flyout_showing() -> bool {
 /// two-stream mixer: the panel is anchored to the key that opened it, so it is
 /// the bottom that must stay put while the top comes down. The width is not the
 /// page's business — `place_flyout_raw` / `place_menu_raw` set it on the show.
-pub fn fit_flyout(height_css: f64) {
+pub fn fit_flyout(height_css: f64, kind: Option<String>) {
     let Some(app) = current_app() else {
         return;
     };
-    let _ = app.run_on_main_thread(move || fit_flyout_on_main(height_css));
+    let _ = app.run_on_main_thread(move || fit_flyout_on_main(height_css, kind));
 }
 
-fn fit_flyout_on_main(height_css: f64) {
+fn fit_flyout_on_main(height_css: f64, kind: Option<String>) {
     #[cfg(windows)]
     {
+        // A request that names a panel the window is not showing is a stale
+        // measurement, not a size. Caught in the wild: `show tray` at 122px,
+        // then 3ms later `fit: want=460 cur=122` measured by the *previous*
+        // panel's code — the window grew to the full plate, and the 338px the
+        // page had never laid out stayed black (that is the "圆角发黑 /
+        // 样式不完整" cluster). The page names the kind now; anything that
+        // disagrees is dropped instead of resizing the window.
+        if let Some(k) = kind.as_deref() {
+            let showing = FLYOUT_KIND
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if showing.as_deref() != Some(k) {
+                crate::blog(&format!(
+                    "flyout fit: dropped stale {k}={height_css} (showing {:?})",
+                    showing
+                ));
+                return;
+            }
+        }
         #[repr(C)]
         struct RcW {
             l: i32,
@@ -1507,9 +1862,11 @@ fn fit_flyout_on_main(height_css: f64) {
         let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
         let want_h = (height_css * scale).round() as i32;
         let want_w = rc.r - rc.l;
-        if (want_h - (rc.b - rc.t)).abs() < 2 {
+        let cur_h = rc.b - rc.t;
+        if (want_h - cur_h).abs() < 2 {
             return;
         }
+        crate::blog(&format!("flyout fit: want={want_h} cur={cur_h}"));
         // A panel hangs from the key that opened it, so the bottom stays put and
         // the top comes down. A menu starts under the pointer and grows away
         // from it, so its top is the edge that must not move.
@@ -1525,21 +1882,261 @@ fn fit_flyout_on_main(height_css: f64) {
                 y = (wb - want_h).max(m.work_y);
             }
         }
-        unsafe {
-            SetWindowPos(h, 0, x, y, want_w, want_h, SWP_NOZORDER | SWP_NOACTIVATE);
+        // The height change is tweened instead of applied in one `SetWindowPos`:
+        // a panel that measures twice (the tray's rows land after the plate is
+        // already up) used to jump the top edge from 460 to its content and
+        // again on the second measure. Nothing is scaled on the page's side, so
+        // text stays crisp — only the window edge travels.
+        let start_bottom = rc.b;
+        let end_bottom = y + want_h;
+        // Remember the size this panel is settling on: the next open starts here.
+        if let Some(kind) = FLYOUT_KIND
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            remember_flyout_h(&kind, want_h);
         }
-        // The clip region was built from the old client rect and does not follow
-        // the window; re-cut it or the corners keep the previous height.
-        windows::apply_round_region(h, FLYOUT_RADIUS_CSS);
+        let gen = FLYOUT_FIT_GEN.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        // Distance-proportional steps: a 6px correction should not spend the
+        // whole budget, a 240px one should still glide.
+        let steps = ((want_h - cur_h).abs() / 8).clamp(3, 10) as u32;
+        let step_ms = (FLYOUT_FIT_MS / steps as u64).max(8);
+        std::thread::spawn(move || {
+            for i in 1..=steps {
+                if FLYOUT_FIT_GEN.load(AtomicOrdering::SeqCst) != gen {
+                    return;
+                }
+                // Ease-out cubic: most of the distance in the first third, the
+                // last pixels settled rather than snapped.
+                let t = i as f64 / steps as f64;
+                let e = 1.0 - (1.0 - t).powi(3);
+                let hh = (cur_h as f64 + (want_h - cur_h) as f64 * e).round() as i32;
+                let bb = (start_bottom as f64 + (end_bottom - start_bottom) as f64 * e).round() as i32;
+                unsafe {
+                    SetWindowPos(h, 0, x, bb - hh, want_w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                // The clip region was built from the old client rect and does
+                // not follow the window; without this every intermediate height
+                // shows square corners on the moving edge.
+                // NO window region here. It is 1-bit, so it cut the page's antialiased
+        // 18px arc into a stair-stepped edge and let the controller's black
+        // background show inside the notch; the per-pixel transparent WebView
+        // (now really transparent, see `build_flyout`) owns the silhouette.
+                // …and the WebView child has to follow the same step, or the
+                // page lags one size behind and the plate paints short.
+                windows::fit_webview_to_client(h);
+                // …and the same size change is when Windows re-runs the
+                // non-client calculation, which DWM answers with the caption it
+                // still has cached. Re-assert on every step, not just at the
+                // end: one step is enough to flash a "NexDesk" strip.
+                windows::keep_frameless(h);
+                // The backdrop is a fixed bitmap and is positioned relative to
+                // the client origin — which is the edge that just moved. Re-emit
+                // the offset on every step or the whole blurred desktop slides
+                // up with the plate and snaps back at the end.
+                let origin = *FLYOUT_BEHIND_ORIGIN.lock().unwrap_or_else(|e| e.into_inner());
+                if let (Some((bx, by)), Some((nx, ny, _, _))) =
+                    (origin, windows::client_rect_screen(h))
+                {
+                    if let Some(app) = current_app() {
+                        let _ = app.emit_to(
+                            "flyout",
+                            "flyout://behind-pos",
+                            serde_json::json!({ "x": bx - nx, "y": by - ny }),
+                        );
+                    }
+                }
+                if i < steps {
+                    std::thread::sleep(std::time::Duration::from_millis(step_ms));
+                }
+            }
+            // Windows re-runs the non-client calculation on every size change,
+            // and DWM answers it with the caption it still has cached — the
+            // "NexDesk" strip that used to flash along the top edge exactly at
+            // the moment the panel shrank.
+            windows::keep_frameless(h);
+            if let Ok(r) = unsafe {
+                let mut rc = RcW { l: 0, t: 0, r: 0, b: 0 };
+                GetWindowRect(h, &mut rc);
+                Ok::<i32, ()>(rc.b - rc.t)
+            } {
+                crate::blog(&format!("flyout fit settled h={r}"));
+            }
+        });
     }
     #[cfg(not(windows))]
     let _ = height_css;
 }
 
+/// The launchpad's liquid-glass trick, applied to the flyout: while the window
+/// is still hidden, grab the desktop behind it, blur it, and hand it to the
+/// page as the bottom glass layer. `backdrop-filter` cannot blur the desktop
+/// through a transparent WebView — the page's own backdrop is transparent —
+/// so without this the plate reads as flat smoked plastic.
+///
+/// Grab the desktop behind the rect the plate is *about to* occupy.
+///
+/// Deliberately not read back from the window: right after a prewarm the window
+/// can still be parked at (-32024,-32024) for a frame, and reading that rect
+/// produced a black snapshot — which the plate then drew as its own material
+/// (a flat black slab) and, worse, as the corner backdrop. The placed rect is
+/// known exactly, so use it.
+fn capture_flyout_behind_rect(
+    app: &AppHandle,
+    h: isize,
+    rect: (i32, i32, i32, i32),
+    min_h_css: f64,
+) {
+    extern "system" {
+        fn GetDpiForWindow(h: isize) -> u32;
+    }
+    let (cx, cy, cw, ch) = rect;
+    let dpi = unsafe { GetDpiForWindow(h) };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+    let margin = (24.0 * scale).ceil() as i32;
+    let ch = ch.max((min_h_css * scale).round() as i32);
+    let (sx, sy, sw, sh) = (cx - margin, cy - margin, cw + 2 * margin, ch + 2 * margin);
+    let Some((luma, jpg)) = windows::capture_screen_blurred(sx, sy, sw, sh, (14.0 * scale) as f32)
+    else {
+        crate::blog("flyout behind: capture failed");
+        return;
+    };
+    // A snapshot of nothing is worse than no snapshot: the page keeps its tint
+    // fallback, while a black frame paints the plate (and its corners) black.
+    if luma < 1.0 {
+        crate::blog(&format!(
+            "flyout behind: skipped black snapshot at ({sx},{sy}) {sw}x{sh}"
+        ));
+        return;
+    }
+    if let Ok(mut slot) = FLYOUT_BEHIND_ORIGIN.lock() {
+        *slot = Some((sx, sy));
+    }
+    // The corner backdrop needs the desktop as it really is, so it gets its own
+    // 1:1 crop with no blur and no downscale. It spans the *tallest* the plate
+    // can get, not the height it opens at: a self-sizing panel keeps its bottom
+    // edge and grows upward, and a crop cut to the opening height would leave
+    // the new top corners without a backdrop (a dark notch) the moment the
+    // measured height came in. Anchored at the bottom, so the extra is above
+    // the window and simply clipped until it is needed.
+    let edge = (4.0 * scale).ceil() as i32;
+    let (kx, ky, kw, kh) = (
+        cx - edge,
+        sy,
+        cw + 2 * edge,
+        sh,
+    );
+    let t0 = std::time::Instant::now();
+    let sharp = windows::capture_screen_sharp(kx, ky, kw, kh);
+    let sharp_ms = t0.elapsed().as_millis();
+    crate::blog(&format!(
+        "flyout behind: ({sx},{sy}) {sw}x{sh} luma={luma:.0} jpeg={}KB sharp={}KB in {sharp_ms}ms",
+        jpg.len() / 1024,
+        sharp.as_ref().map(|s| s.len() / 1024).unwrap_or(0)
+    ));
+    let sharp_json = match sharp {
+        Some(j) => serde_json::json!({
+            "x": kx - cx,
+            "y": ky - cy,
+            "w": kw,
+            "h": kh,
+            "url": format!("data:image/jpeg;base64,{}", base64_encode(&j)),
+        }),
+        None => serde_json::Value::Null,
+    };
+    let _ = app.emit_to(
+        "flyout",
+        "flyout://behind",
+        serde_json::json!({
+            "x": sx - cx,
+            "y": sy - cy,
+            "w": sw,
+            "h": sh,
+            "luma": luma,
+            "url": format!("data:image/jpeg;base64,{}", base64_encode(&jpg)),
+            "sharp": sharp_json,
+        }),
+    );
+}
+
+/// The settled height of a self-sizing panel, if it has been open before.
+#[cfg(windows)]
+fn cached_flyout_h(kind: &str) -> Option<i32> {
+    if !matches!(kind, "mixer" | "tray" | "ime") {
+        return None;
+    }
+    if let Some(h) = FLYOUT_FIT_H
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, h)| k == kind && *h > 0)
+        .map(|(_, h)| *h)
+    {
+        return Some(h);
+    }
+    // First open of this panel since launch: ask what it settled on last session
+    // and seed the in-memory map, so the very first plate is already the right
+    // height instead of growing into place once per boot.
+    let h = crate::config::load()
+        .flyout_heights
+        .iter()
+        .find(|(k, _)| k == kind)
+        .map(|(_, h)| *h as i32)
+        .filter(|h| *h > 0);
+    if let Some(hh) = h {
+        if let Ok(mut map) = FLYOUT_FIT_H.lock() {
+            map.push((kind.to_string(), hh));
+        }
+    }
+    h
+}
+
+/// Remember where a panel settled, so the next open starts there.
+#[cfg(windows)]
+fn remember_flyout_h(kind: &str, h: i32) {
+    if !matches!(kind, "mixer" | "tray" | "ime") || h <= 0 {
+        return;
+    }
+    let mut changed = false;
+    if let Ok(mut map) = FLYOUT_FIT_H.lock() {
+        match map.iter_mut().find(|(k, _)| k == kind) {
+            Some(slot) => {
+                changed = slot.1 != h;
+                slot.1 = h;
+            }
+            None => {
+                map.push((kind.to_string(), h));
+                changed = true;
+            }
+        }
+    }
+    // Only when it actually moved: a panel that settles at the same height every
+    // open must not rewrite the config file on every open. Off the UI thread —
+    // this runs inside the fit path, right after a window move.
+    if !changed {
+        return;
+    }
+    let kind = kind.to_string();
+    std::thread::spawn(move || {
+        let mut cfg = crate::config::load();
+        match cfg.flyout_heights.iter_mut().find(|(k, _)| k.as_str() == kind.as_str()) {
+            Some(slot) => {
+                if slot.1 == h as u32 {
+                    return;
+                }
+                slot.1 = h as u32;
+            }
+            None => cfg.flyout_heights.push((kind, h as u32)),
+        }
+        let _ = crate::config::save(&cfg);
+    });
+}
+
 /// Right-anchored above the clicked tray key, flipped below and clamped to the
 /// monitor's work area when the panel would run off the top.
 #[cfg(windows)]
-fn place_flyout_raw(hwnd: isize, ax: i32, ay: i32) {
+fn place_flyout_raw(hwnd: isize, ax: i32, ay: i32, kind: &str) -> Option<(i32, i32, i32, i32)> {
     #[repr(C)]
     struct RcW {
         l: i32,
@@ -1553,8 +2150,15 @@ fn place_flyout_raw(hwnd: isize, ax: i32, ay: i32) {
     }
     let mut rc = RcW { l: 0, t: 0, r: 0, b: 0 };
     if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
-        return;
+        return None;
     }
+    // A height tween started by the *previous* panel is still walking the window
+    // when the next key is pressed (the tray shrinking back to 150ms of grid
+    // while the pointer already sits on the network key). It has its own target
+    // and does not know the panel changed, so it drags the new plate down to the
+    // old panel's height for its remaining steps. Cancelling the generation here
+    // is what makes "the last panel's fit" stop at this show.
+    FLYOUT_FIT_GEN.fetch_add(1, AtomicOrdering::SeqCst);
     // The monitor the anchor is on, work area only — the taskbar is not a
     // place to put a panel. Unknown monitor (a hot unplug mid-click) falls
     // back to no clamping rather than a made-up rect.
@@ -1570,13 +2174,26 @@ fn place_flyout_raw(hwnd: isize, ax: i32, ay: i32) {
     };
     // Back to the panel width on every show: the last surface to close may have
     // been a 224px menu, and the page stretches to whatever the window is.
-    let pw = (FLYOUT_W * scale).round() as i32;
-    let ph = rc.b - rc.t;
+    let width_css = if kind == "tray" { FLYOUT_TRAY_W } else { FLYOUT_W };
+    let pw = (width_css * scale).round() as i32;
+    // Panel height on every show: the behind snapshot is grabbed at this rect,
+    // and fit only shrinks towards the fixed bottom edge afterwards. A panel that
+    // sized itself last time opens at that size, so the first frame the user sees
+    // is already the settled one; `FLYOUT_H` is only the cold-start guess.
+    let ph = cached_flyout_h(kind).unwrap_or_else(|| (FLYOUT_H * scale).round() as i32);
+    // `ay` is the DOCK WINDOW's top edge (`tray_key_anchor` returns the bar's
+    // own rect), and that window is taller than the glass inside it: measured
+    // 16px of transparent headroom at the top, reserved so a hovered icon can
+    // magnify upward. Measuring from the window put the plate 16px further off
+    // than the number said — the user read ~26px and asked for half. Anchoring
+    // to the capsule instead makes `gap` mean exactly what it says on screen.
+    let head = (DOCK_CAPSULE_TOP_CSS * scale).round() as i32;
     let gap = (10.0 * scale).round() as i32;
-    // Centred on the clicked key and sitting `gap` above the dock's top edge;
-    // a dock against the top of the screen gets the panel below it instead.
+    // Centred on the clicked key and floating `gap` above the dock's *capsule*;
+    // a dock against the top of the screen gets the panel below it instead,
+    // where the transparent headroom is at the bottom of that same window.
     let mut x = ax - pw / 2;
-    let mut y = ay - ph - gap;
+    let mut y = ay + head - ph - gap;
     if y < wt {
         y = ay + gap;
     }
@@ -1595,6 +2212,7 @@ fn place_flyout_raw(hwnd: isize, ax: i32, ay: i32) {
     unsafe {
         SetWindowPos(hwnd, -1, x, y, pw, ph, 0x0010); // HWND_TOPMOST
     }
+    Some((x, y, pw, ph))
 }
 
 /// Click-away for the flyout. The dock's window never takes focus, so the page's
@@ -1648,7 +2266,14 @@ fn spawn_flyout_guard() {
         if GetCursorPos(&mut p) == 0 || GetWindowRect(h, &mut r) == 0 {
             return false;
         }
-        p.x < r.l || p.x >= r.r || p.y < r.t || p.y >= r.b
+        let outside = p.x < r.l || p.x >= r.r || p.y < r.t || p.y >= r.b;
+        if !outside {
+            return false;
+        }
+        // A press on a dock tray key toggles/switches the panel through the
+        // dock's button-up handler. Hiding here would race that handler and
+        // swallow the click.
+        !crate::dock_native::tray_key_at_screen(p.x, p.y)
     }
     let _ = std::thread::Builder::new()
         .name("nexdesk-flyout-guard".into())
@@ -1703,10 +2328,6 @@ fn spawn_flyout_guard() {
                     continue;
                 }
                 if unsafe { click_outside(h) } {
-                    let _ = FLYOUT_AUTOHIDE_AT
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(std::time::Instant::now());
                     crate::blog("flyout: auto-hidden (click outside)");
                     hide_flyout();
                 }
@@ -1763,12 +2384,12 @@ pub fn ensure_settings(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let began = std::time::Instant::now();
-    let built = tauri::webview::WebviewWindowBuilder::new(
+    let mut builder = tauri::webview::WebviewWindowBuilder::new(
         app,
         "main",
         tauri::WebviewUrl::App("index.html".into()),
     )
-    .title("NexDesk")
+    .title("NexDesk 设置")
     .inner_size(980.0, 720.0)
     .min_inner_size(720.0, 520.0)
     .resizable(true)
@@ -1779,11 +2400,12 @@ pub fn ensure_settings(app: &AppHandle) -> Result<(), String> {
     // bar is drawn by the page now — a native one cannot be transparent.
     .decorations(false)
     .transparent(true)
-    // The settings app is part of the shell, not a document window: it must not
-    // take a taskbar slot. It was the one surface without this flag, which is
-    // why "NexDesk" appeared in the taskbar the moment settings was opened.
-    // `hide_from_taskbar` below is the durable half — see its note.
-    .skip_taskbar(true)
+    // A REAL window, unlike every desktop surface: it takes a taskbar slot and
+    // must stay in Alt+Tab / Task View. `skip_taskbar(true)` used to be here and
+    // it calls `ITaskbarList::DeleteTab`, which removes the window from BOTH
+    // lists — the "设置界面在任务栏没图标、Alt+Tab 也找不到" report. The
+    // process now carries its own AppUserModelID, so the button groups under
+    // NexDesk with the app icon instead of showing a stray "Tauri App".
     // The page paints a dark shell; without this the WebView's default white
     // surface is visible for the first frame (reported as a white flash when
     // settings is opened).
@@ -1794,13 +2416,17 @@ pub fn ensure_settings(app: &AppHandle) -> Result<(), String> {
     // asks for it, and when it is not, at least no half-drawn frame is ever
     // visible — `open_settings_panel` shows it when it is ready.
     .visible(false)
-    .shadow(false)
-    .build();
+    .shadow(false);
+    // Taskbar / Alt+Tab icons come from the window's own small icon; without
+    // this the shell falls back to the generic Tauri glyph.
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../../icons/icon.png")) {
+        builder = builder.icon(icon).map_err(|e| e.to_string())?;
+    }
+    let built = builder.build();
     match built {
         Ok(ref window) => {
             #[cfg(windows)]
             {
-                windows::hide_from_taskbar(window);
                 windows::remove_border(window);
                 windows::make_webview_transparent(window);
             }

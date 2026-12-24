@@ -12,7 +12,9 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { toneOfLuma } from "@nexdesk/shared";
 import { createRoot } from "react-dom/client";
 import "./glass.css";
+import { bootTheme } from "./theme-boot";
 import "./launchpad.css";
+import { matchesFilter, type BoxFilter } from "./boxes/model";
 
 void invoke("page_log", { msg: "launchpad module executed" }).catch(() => {});
 window.onerror = (m, src2, line) => {
@@ -24,7 +26,7 @@ window.onunhandledrejection = (e) => {
 
 type LauncherItem = { name: string; path: string; icon: string };
 type MenuApp = { name: string; path: string };
-type LaunchpadTab = { title: string; folder: string };
+type LaunchpadTab = { title: string; folder: string; filter?: string };
 type LaunchpadBox = {
   id: string;
   title: string;
@@ -39,6 +41,11 @@ type BoxEntry = {
   isDir: boolean;
   icon?: string;
 };
+/** Viewport rect of whatever was right-clicked. Menus hang off it at a fixed
+ *  offset instead of jumping to the pointer, so the same tile always opens its
+ *  menu in the same relative place. */
+type LpAnchor = { left: number; top: number; right: number; bottom: number };
+
 /** The desktop tiles Rust captures from under the launchpad's corners. */
 type CornerPayload = {
   /** Tile edge length in *device* pixels. */
@@ -60,6 +67,45 @@ type CornerPayload = {
 
 const PAGE_COLS = 7;
 const PAGE_SIZE = PAGE_COLS * 5;
+/// How many *installed* apps a search may add on top of the placed tiles.
+const INSTALLED_HITS = 21;
+
+/// Launcher-style match score, higher wins, `null` = no match.
+///
+/// The search used `includes()` on the lowercased name, which misses the two
+/// things people actually type in a launcher: the file stem instead of the
+/// display name ("photoshop" vs "Adobe Photoshop 2024") and a run of initials
+/// ("wps"). An exact/prefix/substring hit outranks a subsequence hit, and an
+/// earlier match outranks a later one.
+function matchScore(text: string, q: string): number | null {
+  if (!q) return null;
+  const t = text.toLowerCase();
+  if (t === q) return 100;
+  const at = t.indexOf(q);
+  if (at === 0) return 90;
+  if (at > 0) {
+    const prev = t.charAt(at - 1);
+    // A hit at a word/clause boundary reads as "the app starts here".
+    const boundary = prev === " " || prev === "-" || prev === "_" || prev === "(" || prev === ".";
+    return (boundary ? 78 : 60) - Math.min(at, 20);
+  }
+  // Subsequence: "wfy" finds "WinFY", "ps" finds "PhotoShop".
+  let i = 0;
+  for (let k = 0; k < t.length && i < q.length; k++) {
+    if (t.charAt(k) === q.charAt(i)) i++;
+  }
+  return i === q.length ? 30 : null;
+}
+
+/// Best score over the display name and the file stem.
+function itemScore(name: string, path: string, q: string): number | null {
+  const stem = basename(path).replace(/\.[^.]+$/, "");
+  const a = matchScore(name, q);
+  const b = matchScore(stem, q);
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.max(a, b);
+}
 
 function basename(path: string): string {
   const parts = path.split(/[\\/]/).filter(Boolean);
@@ -80,6 +126,11 @@ function parentOf(path: string): string {
   return idx > 0 ? path.slice(0, idx) : path;
 }
 
+function anchorOf(e: { currentTarget: Element }): LpAnchor {
+  const r = e.currentTarget.getBoundingClientRect();
+  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+}
+
 function hueOf(text: string): number {
   let h = 0;
   for (let i = 0; i < text.length; i += 1) h = (h * 31 + text.charCodeAt(i)) % 360;
@@ -90,24 +141,87 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+/** Extracted icons keyed by shortcut path, for the life of this window.
+ *
+ *  The backend already caches the PNG on disk, but the page still asked for it
+ *  again on every mount — one IPC per tile, resolved in submission order, which
+ *  is why the grid filled in icon by icon and looked like it had no cache at
+ *  all. `ICON_MISSING` remembers failed extractions so a `.url` the shell cannot
+ *  resolve is not retried on every keystroke.
+ */
+const ICON_CACHE = new Map<string, string>();
+const ICON_MISSING = new Set<string>();
+
+/** A tile that fell back to a letter is invisible to the native log — six
+ *  lines is enough to tell "backend returned nothing" from "the <img> could
+ *  not load what the backend returned". */
+let ICON_DIAG = 0;
+function iconDiag(msg: string) {
+  if (ICON_DIAG >= 6) return;
+  ICON_DIAG += 1;
+  void invoke("page_log", { msg }).catch(() => undefined);
+}
+
+/** Resolve a batch of icons once, eight at a time in the backend, and keep
+ *  them. Returns nothing — callers re-render off the `iconRev` counter. */
+async function prefetchIcons(paths: string[]): Promise<void> {  const need = Array.from(
+    new Set(paths.filter((p) => p && !ICON_CACHE.has(p) && !ICON_MISSING.has(p))),
+  );
+  if (need.length === 0) return;
+  for (const p of need) ICON_CACHE.set(p, ""); // in-flight marker: no duplicate batches
+  try {
+    const got = await invoke<string[]>("icons_for", { paths: need });
+    need.forEach((p, i) => {
+      const icon = got?.[i] ?? "";
+      if (icon) ICON_CACHE.set(p, icon);
+      else {
+        ICON_CACHE.delete(p);
+        ICON_MISSING.add(p);
+      }
+    });
+  } catch {
+    for (const p of need) ICON_CACHE.delete(p);
+  }
+}
+
 /** Extracted shell icon, with a letter tile when extraction failed. */
 function AppIcon({ item, size }: { item: LauncherItem; size: number }) {
-  const [retry, setRetry] = useState("");
+  const cached = ICON_CACHE.get(item.path) || "";
+  const [retry, setRetry] = useState(cached);
   const [broken, setBroken] = useState(false);
+  // Bumped when a tile has to re-extract: `dock-icons/` is pruned on every
+  // start, so a path that was valid when this page loaded can be gone by the
+  // time the <img> asks for it. Non-zero also means "already retried once".
+  const [bust, setBust] = useState(0);
 
   useEffect(() => {
-    setRetry("");
+    setRetry(ICON_CACHE.get(item.path) || "");
     setBroken(false);
+    setBust(0);
   }, [item.path]);
 
   useEffect(() => {
     if (item.icon || broken) return;
+    // `has`, not `get`: an in-flight batch parks an empty string here, and that
+    // must count as "someone is already fetching it" so the tile does not fire a
+    // duplicate single-path invoke behind the batch.
+    if (ICON_CACHE.has(item.path)) {
+      setRetry(ICON_CACHE.get(item.path) || "");
+      return;
+    }
+    if (ICON_MISSING.has(item.path)) return;
     let live = true;
     void invoke<string>("icon_for_lnk", { path: item.path })
       .then((p) => {
-        if (live && p) setRetry(p);
+        if (p) {
+          ICON_CACHE.set(item.path, p);
+          if (live) setRetry(p);
+        } else {
+          ICON_MISSING.add(item.path);
+          iconDiag(`icon: empty for ${item.name} @ ${item.path}`);
+        }
       })
-      .catch(() => undefined);
+      .catch((e) => iconDiag(`icon: invoke failed for ${item.name}: ${String(e)}`));
     return () => {
       live = false;
     };
@@ -117,10 +231,33 @@ function AppIcon({ item, size }: { item: LauncherItem; size: number }) {
   if (src && !broken) {
     return (
       <img
-        src={convertFileSrc(src)}
+        src={convertFileSrc(src) + (bust ? `?r=${bust}` : "")}
         alt=""
         draggable={false}
-        onError={() => setBroken(true)}
+        onError={() => {
+          iconDiag(`icon: img failed ${item.name} src=${src}`);
+          if (item.icon || bust >= 1) {
+            setBroken(true);
+            return;
+          }
+          // The PNG was evicted from the disk cache after this page cached the
+          // path, so the tile fell back to a letter for the whole session —
+          // "图标没缓存似的". Drop the dead path, ask for a fresh extraction and
+          // reload with a cache-buster (the 404 on the bare URL is cached).
+          ICON_CACHE.delete(item.path);
+          void invoke<string>("icon_for_lnk", { path: item.path })
+            .then((p) => {
+              if (!p) {
+                ICON_MISSING.add(item.path);
+                setBroken(true);
+                return;
+              }
+              ICON_CACHE.set(item.path, p);
+              setRetry(p);
+              setBust(1);
+            })
+            .catch(() => setBroken(true));
+        }}
         style={{ width: size, height: size, objectFit: "contain" }}
       />
     );
@@ -139,7 +276,7 @@ function AppIcon({ item, size }: { item: LauncherItem; size: number }) {
         justifyContent: "center",
         fontSize: Math.round(size * 0.42),
         fontWeight: 600,
-        boxShadow: "inset 0 1px 0 rgba(255,255,255,.28), 0 3px 8px rgba(0,0,0,.3)",
+        boxShadow: "inset 0 1px 0 rgba(var(--fg-rgb),.28), 0 3px 8px rgba(0,0,0,.3)",
       }}
     >
       {(item.name || "?").charAt(0).toUpperCase()}
@@ -159,11 +296,11 @@ function FolderGlyph({ size = 48 }: { size?: number }) {
       <path
         d="M6 14a4 4 0 0 1 4-4h9l4 4h15a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H10a4 4 0 0 1-4-4V14Z"
         fill="url(#lpFolder)"
-        stroke="rgba(255,255,255,.55)"
+        stroke="rgba(var(--fg-rgb),.55)"
         strokeWidth="1"
       />
       <path d="M10 22h28v14a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2V22Z" fill="rgba(9,16,30,.18)" />
-      <g fill="rgba(255,255,255,.9)">
+      <g fill="rgba(var(--fg-rgb),.9)">
         <rect x="15" y="26" width="5" height="5" rx="1.2" />
         <rect x="22" y="26" width="5" height="5" rx="1.2" />
         <rect x="29" y="26" width="5" height="5" rx="1.2" />
@@ -190,6 +327,55 @@ function glassRadius(): number {
   return Number.isFinite(n) && n > 0 ? n : 22;
 }
 
+// Remember the last folder tab the user picked per box, so reopening the
+// launchpad lands on it instead of the creation-time default (always "Game").
+const activeTabKey = (boxId: string) => `nexdesk.launchpad.activeTab.${boxId}`;
+
+function rememberTab(boxId: string | undefined, folder: string) {
+  if (!boxId || !folder) return;
+  try {
+    window.localStorage.setItem(activeTabKey(boxId), folder);
+  } catch {
+    /* localStorage disabled — fall back to the box default */
+  }
+}
+
+function seedTabFolder(box: LaunchpadBox): string {
+  try {
+    const saved = window.localStorage.getItem(activeTabKey(box.id)) || "";
+    // Only honour a saved tab that still exists on this box.
+    if (saved && (box.tabs ?? []).some((t) => t.folder === saved)) return saved;
+  } catch {
+    /* ignore */
+  }
+  return box.folder;
+}
+
+/** Windows path key: trailing separators and letter case are not meaningful,
+ *  and the tab strip must not lose its indicator because the stored folder
+ *  string differs by one of them ("看不出来选择到了谁"). */
+function pathKey(p: string): string {
+  return p.trim().replace(/[\\/]+$/, "").toLowerCase();
+}
+
+/** Whether a tab is the one on screen: its own folder, or a folder inside it
+ *  (walking into a subfolder keeps the parent tab lit instead of clearing
+ *  every highlight). */
+function tabIsActive(boxPath: string, tabFolder: string): boolean {
+  const a = pathKey(boxPath || "");
+  const b = pathKey(tabFolder || "");
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b + "\\");
+}
+
+/** The kind filter of the tab the launchpad is standing on. A desktop box tab
+ *  carries the same `filter` its wallpaper twin uses, so the launchpad shows
+ *  exactly what the box on the desktop shows instead of the whole folder. */
+function tabFilterOf(box: LaunchpadBox | null, folder: string): BoxFilter {
+  const f = (box?.tabs ?? []).find((t) => t.folder === folder)?.filter;
+  return (f || "") as BoxFilter;
+}
+
 export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]>([]);
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
@@ -198,25 +384,25 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerApps, setPickerApps] = useState<MenuApp[]>([]);
   const [pickerQuery, setPickerQuery] = useState("");
-  const [ctx, setCtx] = useState<{ x: number; y: number; path: string } | null>(null);
+  /// Keyboard cursor over the search results (index into `shown`).
+  const [hit, setHit] = useState(0);
+  const [ctx, setCtx] = useState<{ anchor: LpAnchor; path: string } | null>(null);
   const [dragFrom, setDragFrom] = useState<number | null>(null);
   const [dragOver, setDragOver] = useState<number | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [boxes, setBoxes] = useState<LaunchpadBox[]>([]);
   const [openBox, setOpenBox] = useState<LaunchpadBox | null>(null);
   const [boxPath, setBoxPath] = useState("");
+  const [boxTabFilter, setBoxTabFilter] = useState<BoxFilter>("");
   const [boxStack, setBoxStack] = useState<string[]>([]);
   const [boxTrail, setBoxTrail] = useState<LaunchpadBox[]>([]);
   const [boxEntries, setBoxEntries] = useState<BoxEntry[]>([]);
   const [boxPage, setBoxPage] = useState(0);
   const [boxAddOpen, setBoxAddOpen] = useState(false);
-  const [boxCtx, setBoxCtx] = useState<{ x: number; y: number; box: LaunchpadBox } | null>(
-    null,
-  );
+  const [boxCtx, setBoxCtx] = useState<{ anchor: LpAnchor; box: LaunchpadBox } | null>(null);
   const [corners, setCorners] = useState<CornerPayload | null>(null);
   const [entryCtx, setEntryCtx] = useState<{
-    x: number;
-    y: number;
+    anchor: LpAnchor;
     entry: BoxEntry;
     box: LaunchpadBox;
   } | null>(null);
@@ -249,6 +435,15 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       toast(String(e));
     }
   }, [toast]);
+
+  // Showing the window fires `start-refresh` *and* a focus change in the same
+  // frame; both used to re-list the launchpad and every app icon, so the first
+  // paint paid for the whole read twice. One debounced read covers both.
+  const reloadTimer = useRef(0);
+  const reloadSoon = useCallback(() => {
+    window.clearTimeout(reloadTimer.current);
+    reloadTimer.current = window.setTimeout(() => void reload(), 90);
+  }, [reload]);
 
   // The four desktop tiles under the launchpad's rounded corners.
   //
@@ -287,36 +482,91 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
   // Rust captures the corner tiles in *device* pixels; the page lays them out
   // in CSS pixels, so everything is divided by this.
   const dpr = window.devicePixelRatio || 1;
+  const homeSearch = openBox ? "" : search;
   const filtered = useMemo(() => {
-    if (!search) return items;
+    if (!homeSearch) return items;
     return items.filter(
       (it) =>
-        it.name.toLowerCase().includes(search) ||
-        it.path.toLowerCase().includes(search),
+        it.name.toLowerCase().includes(homeSearch) ||
+        it.path.toLowerCase().includes(homeSearch),
     );
-  }, [items, search]);
+  }, [items, homeSearch]);
   const visibleBoxes = useMemo(() => {
     const roots = boxes.filter((b) => !b.parentId);
-    if (!search) return roots;
-    return roots.filter((b) => b.title.toLowerCase().includes(search));
-  }, [boxes, search]);
+    if (!homeSearch) return roots;
+    return roots.filter((b) => b.title.toLowerCase().includes(homeSearch));
+  }, [boxes, homeSearch]);
+
+  // A launcher search should reach every installed app, not only the handful
+  // that were dragged in here. The list is walked by the shell once, on the
+  // first keystroke, and never while the box is idle on screen.
+  const [allApps, setAllApps] = useState<MenuApp[] | null>(null);
+  // Bumped once the batch icon pass lands, so the grid re-renders and the tiles
+  // read `ICON_CACHE` instead of waiting for their own single-tile invoke.
+  const [iconRev, setIconRev] = useState(0);
+  useEffect(() => {
+    if (!homeSearch || allApps) return;
+    let live = true;
+    invoke<MenuApp[]>("start_menu_apps")
+      .then((r) => {
+        if (!live) return;
+        const list = Array.isArray(r) ? r : [];
+        setAllApps(list);
+        // Warm the icons before the grid needs them: one batched call beats
+        // ~200 single invokes, and the tiles come up complete instead of
+        // filling in one by one.
+        void prefetchIcons(list.map((a) => a.path)).then(() => live && setIconRev((n) => n + 1));
+      })
+      .catch(() => {
+        if (live) setAllApps([]);
+      });
+    return () => {
+      live = false;
+    };
+  }, [allApps, homeSearch]);
+
+  /// What the grid shows: the placed items in order, or — while searching —
+  /// those items plus installed apps that were never placed here, best match
+  /// first so Enter picks the likeliest one.
+  const shown = useMemo(() => {
+    if (!homeSearch) return filtered;
+    const placed = filtered
+      .map((it) => ({ it, s: itemScore(it.name, it.path, homeSearch) ?? 1 }))
+      .sort((a, b) => b.s - a.s)
+      .map((p) => p.it);
+    const seen = new Set(placed.map((it) => it.path.toLowerCase()));
+    const extra = (allApps ?? [])
+      .map((a) => ({ a, s: itemScore(a.name, a.path, homeSearch) }))
+      .filter((x) => x.s !== null && !seen.has(x.a.path.toLowerCase()))
+      .sort((x, y) => (y.s as number) - (x.s as number))
+      .slice(0, INSTALLED_HITS)
+      .map((x) => ({ name: x.a.name, path: x.a.path, icon: "" }));
+    return [...placed, ...extra];
+  }, [allApps, filtered, homeSearch]);
+
   const childBoxes = useMemo(() => {
     if (!openBox) return [];
     return boxes.filter((b) => b.parentId === openBox.id);
   }, [boxes, openBox]);
 
-  const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const pages = Math.max(1, Math.ceil(shown.length / PAGE_SIZE));
   const safePage = Math.min(page, pages - 1);
-  const pageItems = filtered.slice(safePage * PAGE_SIZE, safePage * PAGE_SIZE + PAGE_SIZE);
   const offset = search ? 0 : safePage * PAGE_SIZE;
+  // A new query starts the cursor at the best hit again.
+  useEffect(() => {
+    setHit(0);
+  }, [homeSearch]);
   const boxFiltered = useMemo(() => {
-    if (!search) return boxEntries;
-    return boxEntries.filter(
+    const byKind = boxTabFilter
+      ? boxEntries.filter((e) => matchesFilter(e as never, boxTabFilter))
+      : boxEntries;
+    if (!search) return byKind;
+    return byKind.filter(
       (e) =>
         e.name.toLowerCase().includes(search) ||
         e.path.toLowerCase().includes(search),
     );
-  }, [boxEntries, search]);
+  }, [boxEntries, boxTabFilter, search]);
   const boxPages = Math.max(1, Math.ceil(boxFiltered.length / PAGE_SIZE));
   const safeBoxPage = Math.min(boxPage, boxPages - 1);
   const boxPageItems = boxFiltered.slice(
@@ -344,16 +594,16 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
 
   // macOS-style entrance: the window is prewarmed and only toggled visible, so
   // a CSS `animation` on the panel would run once at warm-up and never again.
-  // Re-arm the class on every show (forcing a reflow so the animation restarts)
-  // and let the cascade in launchpad.css do the staggering.
+  // 重复显示事件沿用正在播放的入场，不为重播强制读取布局。
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const enterTimer = useRef(0);
   const playEnter = useCallback(() => {
     const el = rootRef.current;
-    if (!el) return;
-    el.classList.remove("lp-in");
-    void el.offsetWidth;
+    if (!el || el.classList.contains("lp-in") || document.documentElement.dataset.motion === "off" ||
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    window.clearTimeout(enterTimer.current);
     el.classList.add("lp-in");
-    window.setTimeout(() => el.classList.remove("lp-in"), 620);
+    enterTimer.current = window.setTimeout(() => el.classList.remove("lp-in"), 620);
   }, []);
 
   // The dock's start button asks for a fresh view every time it shows us.
@@ -370,13 +620,13 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       setBoxTrail([]);
       setEntryCtx(null);
       setPickerOpen(false);
-      void reload();
+      reloadSoon();
       window.setTimeout(() => inputRef.current?.focus(), 80);
     });
     return () => {
       void un.then((f) => f());
     };
-  }, [reload, playEnter]);
+  }, [reloadSoon, playEnter]);
 
   // The window is prewarmed and hidden; refresh + refocus whenever it comes
   // back, including the first GPU paint after a cold warm-up.
@@ -384,14 +634,14 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
     const focus = () => window.setTimeout(() => inputRef.current?.focus(), 60);
     const onVis = () => {
       if (document.visibilityState === "visible") {
-        void reload();
+        reloadSoon();
         focus();
       }
     };
     document.addEventListener("visibilitychange", onVis);
     const un = getCurrentWebviewWindow().onFocusChanged(({ payload }) => {
       if (payload) {
-        void reload();
+        reloadSoon();
         focus();
       }
     });
@@ -399,7 +649,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       document.removeEventListener("visibilitychange", onVis);
       void un.then((f) => f());
     };
-  }, [reload]);
+  }, [reloadSoon]);
 
   const addPaths = useCallback(
     async (paths: string[]) => {
@@ -587,7 +837,8 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
     [toast],
   );
 
-  const loadBoxEntries = useCallback(async (path: string) => {
+  const loadBoxEntries = useCallback(async (path: string, filter: BoxFilter = "") => {
+    setBoxTabFilter(filter);
     try {
       const r = await invoke<{ items: BoxEntry[] }>("folder_list", { path });
       setBoxEntries(r.items || []);
@@ -604,10 +855,12 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       setBoxStack([]);
       setBoxTrail([]);
       if (box.folder) {
-        setBoxPath(box.folder);
-        await loadBoxEntries(box.folder);
+        const seed = seedTabFolder(box);
+        setBoxPath(seed);
+        await loadBoxEntries(seed, tabFilterOf(box, seed));
       } else {
         setBoxPath("");
+        setBoxTabFilter("");
         setBoxEntries(entriesFromItems(box.items));
       }
     },
@@ -622,10 +875,12 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       setBoxStack([]);
       setBoxTrail((prev) => (parent ? [...prev, parent] : prev));
       if (box.folder) {
-        setBoxPath(box.folder);
-        await loadBoxEntries(box.folder);
+        const seed = seedTabFolder(box);
+        setBoxPath(seed);
+        await loadBoxEntries(seed, tabFilterOf(box, seed));
       } else {
         setBoxPath("");
+        setBoxTabFilter("");
         setBoxEntries(entriesFromItems(box.items));
       }
     },
@@ -638,17 +893,21 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       const parent = boxStack[boxStack.length - 1];
       setBoxStack(next);
       setBoxPath(parent);
-      await loadBoxEntries(parent);
+      await loadBoxEntries(parent, tabFilterOf(openBox, parent));
       return;
     }
     const parent = boxTrail[boxTrail.length - 1];
     if (!parent) return;
     setBoxTrail(boxTrail.slice(0, -1));
     setOpenBox(parent);
-    setBoxPath(parent.folder);
-    if (parent.folder) await loadBoxEntries(parent.folder);
-    else setBoxEntries(entriesFromItems(parent.items));
-  }, [boxStack, boxTrail, loadBoxEntries]);
+    const seed = seedTabFolder(parent);
+    setBoxPath(seed);
+    if (parent.folder) await loadBoxEntries(seed, tabFilterOf(parent, seed));
+    else {
+      setBoxTabFilter("");
+      setBoxEntries(entriesFromItems(parent.items));
+    }
+  }, [boxStack, boxTrail, loadBoxEntries, openBox]);
 
   // The launchpad *is* the open box. Keep one active whenever boxes exist so
   // there is no tile/empty page between the user and the box contents.
@@ -803,7 +1062,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
         if (openBox?.id === r.box.id) {
           setBoxPath(folder);
           setBoxStack([]);
-          await loadBoxEntries(folder);
+          await loadBoxEntries(folder, tabFilterOf(r.box, folder));
         }
         toast(`已添加标签页「${basename(folder)}」`);
       } catch (e) {
@@ -842,8 +1101,11 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
         if (openBox?.id === r.box.id) {
           setBoxStack([]);
           setBoxPath(r.box.folder);
-          if (r.box.folder) await loadBoxEntries(r.box.folder);
-          else setBoxEntries(entriesFromItems(r.box.items));
+          if (r.box.folder) await loadBoxEntries(r.box.folder, tabFilterOf(r.box, r.box.folder));
+          else {
+            setBoxTabFilter("");
+            setBoxEntries(entriesFromItems(r.box.items));
+          }
         }
       } catch (e) {
         toast(String(e));
@@ -984,12 +1246,13 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
     (dir: number) => {
       const tabs = openBox?.tabs ?? [];
       if (tabs.length < 2) return false;
-      const cur = tabs.findIndex((t) => t.folder === boxPath);
+      const cur = tabs.findIndex((t) => tabIsActive(boxPath, t.folder));
       const from = cur < 0 ? 0 : cur;
       const next = (from + dir + tabs.length) % tabs.length;
       setBoxStack([]);
       setBoxPath(tabs[next].folder);
-      void loadBoxEntries(tabs[next].folder);
+      rememberTab(openBox?.id, tabs[next].folder);
+      void loadBoxEntries(tabs[next].folder, tabFilterOf(openBox, tabs[next].folder));
       return true;
     },
     [boxPath, loadBoxEntries, openBox],
@@ -1072,16 +1335,44 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
         closeWindow();
         return;
       }
-      if (typing) return;
+      // Launcher keys while the caret is in the search box: ↓/↑ walk the hits
+      // (crossing pages as needed) and Enter launches the highlighted one, so
+      // "type, ↓, Enter" works without touching the mouse.
+      if (
+        !openBox &&
+        homeSearch &&
+        (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter")
+      ) {
+        if (e.key === "Enter") {
+          const pick = shown[Math.min(hit, Math.max(0, shown.length - 1))];
+          if (pick) {
+            e.preventDefault();
+            openItem(pick);
+          }
+          return;
+        }
+        e.preventDefault();
+        const n = shown.length;
+        if (n > 0) {
+          const next = e.key === "ArrowDown" ? (hit + 1) % n : (hit - 1 + n) % n;
+          setHit(next);
+          setPage(Math.floor(next / PAGE_SIZE));
+        }
+        return;
+      }
       // Tab / Shift+Tab walk the open box's folder tabs ("App | Work | Game"),
-      // the strip the user otherwise clicks. Only swallowed when a multi-tab
-      // box is open, so Tab still moves focus everywhere else.
+      // the strip the user otherwise clicks. This has to come *before* the
+      // `typing` bail-out: the search field takes focus when the launchpad
+      // opens, so the first Tab used to escape the field and land on the
+      // "＋添加" button instead of switching tabs. Only swallowed when a
+      // multi-tab box is open, so Tab still moves focus everywhere else.
       if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
         if (cycleBoxTab(e.shiftKey ? -1 : 1)) {
           e.preventDefault();
           return;
         }
       }
+      if (typing) return;
       if (e.key === "ArrowRight" || e.key === "PageDown") {
         e.preventDefault();
         if (openBox) flipBoxPage(1);
@@ -1097,10 +1388,12 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [addOpen, boxAddOpen, boxCtx, closeWindow, ctx, cycleBoxTab, flipBoxPage, flipPage, openBox, pickerOpen]);
+  }, [addOpen, boxAddOpen, boxCtx, closeWindow, ctx, cycleBoxTab, flipBoxPage, flipPage, hit, homeSearch, openBox, openItem, pickerOpen, shown]);
 
   useEffect(() => {
     return () => {
+      window.clearTimeout(enterTimer.current);
+      window.clearTimeout(reloadTimer.current);
       if (statusTimer.current !== null) window.clearTimeout(statusTimer.current);
     };
   }, []);
@@ -1193,7 +1486,8 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
             }}
           />
         ) : null}
-        {!openBox ? <div className="lp-glass" /> : null}
+        {!openBox && <>
+        <div className="lp-glass" />
         <header className="lp-head">
           <div className="lp-search">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -1270,7 +1564,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
                     e.stopPropagation();
                     setAddOpen(false);
                     setCtx(null);
-                    setBoxCtx({ x: e.clientX, y: e.clientY, box });
+                    setBoxCtx({ anchor: anchorOf(e), box });
                   }}
                   onDragOver={(e) => {
                     if (dragFrom === null || box.folder) return;
@@ -1306,7 +1600,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
               ))}
             </div>
           )}
-          {filtered.length === 0 && boxes.length === 0 ? (
+          {shown.length === 0 && boxes.length === 0 ? (
             <div className="lp-empty">
               <div className="dots">
                 {Array.from({ length: 9 }).map((_, i) => (
@@ -1334,12 +1628,22 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
               )}
             </div>
           ) : (
-            <div className="lp-grid">
-              {pageItems.map((it, i) => {
+            <div
+              className="lp-grid"
+              // Re-keyed per (tab, page, mode): the page turn plays once on the
+              // grid instead of thirty separate tile entrances, and the tab
+              // strip, the search field and the pager below stay put.
+              key={`${boxTabFilter}|${safePage}|${search ? "s" : "n"}`}
+              data-icon-rev={iconRev}
+            >
+              {shown.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE).map((it, i) => {
                 const index = offset + i;
                 const classes = ["lp-tile"];
                 if (dragFrom === index) classes.push("dragging");
                 if (dragOver === index && dragFrom !== null && dragFrom !== index) classes.push("over");
+                // The keyboard cursor of a launcher search: ↓/↑ move it, Enter
+                // launches it (see the key handler).
+                if (search && safePage * PAGE_SIZE + i === hit) classes.push("sel");
                 return (
                   <button
                     key={it.path}
@@ -1380,7 +1684,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
                       e.preventDefault();
                       e.stopPropagation();
                       setAddOpen(false);
-                      setCtx({ x: e.clientX, y: e.clientY, path: it.path });
+                      setCtx({ anchor: anchorOf(e), path: it.path });
                     }}
                   >
                     <span className="lp-ico">
@@ -1441,7 +1745,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
 
         <footer className="lp-foot">
           <span className="lp-note">
-            {search ? `找到 ${filtered.length} 项` : "拖动图标可排序 · 拖到两侧可翻页 · 拖入文件可添加"}
+            {search ? `找到 ${shown.length} 项` : "拖动图标可排序 · 拖到两侧可翻页 · 拖入文件可添加"}
           </span>
           <div className="lp-pager">
             <button
@@ -1464,6 +1768,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
           </div>
           <span className="lp-count">{items.length} 个应用</span>
         </footer>
+        </>}
       </div>
 
       {pickerOpen && (
@@ -1652,12 +1957,14 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
                 {openBox.tabs?.map((tab) => (
                   <button
                     key={tab.folder}
-                    className={boxPath === tab.folder ? "lp-boxtab on" : "lp-boxtab"}
+                    className={tabIsActive(boxPath, tab.folder) ? "lp-boxtab on" : "lp-boxtab"}
+                    aria-current={tabIsActive(boxPath, tab.folder) ? "page" : undefined}
                     title={`${tab.folder}\n右键删除标签页`}
                     onClick={() => {
                       setBoxStack([]);
                       setBoxPath(tab.folder);
-                      void loadBoxEntries(tab.folder);
+                      rememberTab(openBox.id, tab.folder);
+                      void loadBoxEntries(tab.folder, tabFilterOf(openBox, tab.folder));
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -1691,7 +1998,7 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
                       e.preventDefault();
                       e.stopPropagation();
                       setEntryCtx(null);
-                      setBoxCtx({ x: e.clientX, y: e.clientY, box: child });
+                      setBoxCtx({ anchor: anchorOf(e), box: child });
                     }}
                   >
                     <FolderGlyph size={38} />
@@ -1731,11 +2038,13 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (!entry.isDir) return;
+                      // Every tile gets the menu — the folder-only branch
+                      // meant right-clicking an app did nothing at all, which
+                      // is exactly what "图标右键怎么没有菜单" reports. The row
+                      // set differs by kind further down.
                       setBoxCtx(null);
                       setEntryCtx({
-                        x: e.clientX,
-                        y: e.clientY,
+                        anchor: anchorOf(e),
                         entry,
                         box: openBox,
                       });
@@ -1791,162 +2100,112 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
       )}
 
       {entryCtx && (
-        <div
-          ref={entryCtxRef}
-          className="lp-ctx"
-          style={{
-            left: Math.min(entryCtx.x, window.innerWidth - 224),
-            top: Math.min(entryCtx.y, window.innerHeight - 220),
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <button
-            onClick={() => {
-              const entry = entryCtx.entry;
-              setEntryCtx(null);
-              setBoxStack((prev) => [...prev, boxPath]);
-              setBoxPath(entry.path);
-              void loadBoxEntries(entry.path);
-            }}
-          >
-            打开文件夹
-          </button>
-          <button
-            onClick={() => {
-              const entry = entryCtx.entry;
-              setEntryCtx(null);
-              void addTabToBox(entryCtx.box, entry.path);
-            }}
-          >
-            作为标签页打开
-          </button>
-          <button
-            onClick={() => {
-              const entry = entryCtx.entry;
-              setEntryCtx(null);
-              void createChildBox(entryCtx.box, entry.path, entry.name);
-            }}
-          >
-            转为盒子
-          </button>
-          <div className="sep" />
-          <button
-            onClick={() => {
-              const entry = entryCtx.entry;
-              setEntryCtx(null);
-              void invoke("shell_reveal", { path: entry.path }).catch(() => undefined);
-            }}
-          >
-            打开文件位置
-          </button>
-          <button
-            onClick={() => {
-              const entry = entryCtx.entry;
-              setEntryCtx(null);
-              void pinToDock(entry.path, entry.name);
-            }}
-          >
-            添加到 Dock
-          </button>
-        </div>
+        <LpMenu
+          anchor={entryCtx.anchor}
+          path={entryCtx.entry.path}
+          innerRef={entryCtxRef}
+          onClose={() => setEntryCtx(null)}
+          loadingHint={entryCtx.entry.isDir ? "正在读取文件夹菜单…" : "正在读取菜单…"}
+          extra={
+            entryCtx.entry.isDir
+              ? [
+                  {
+                    label: "在启动台打开文件夹",
+                    run: () => {
+                      const entry = entryCtx.entry;
+                      setBoxStack((prev) => [...prev, boxPath]);
+                      setBoxPath(entry.path);
+                      void loadBoxEntries(entry.path);
+                    },
+                  },
+                  { sep: true },
+                  {
+                    label: "作为标签页打开",
+                    run: () => void addTabToBox(entryCtx.box, entryCtx.entry.path),
+                  },
+                  {
+                    label: "转为盒子",
+                    run: () => void createChildBox(entryCtx.box, entryCtx.entry.path, entryCtx.entry.name),
+                  },
+                  { sep: true },
+                  {
+                    label: "添加到 Dock",
+                    run: () => void pinToDock(entryCtx.entry.path, entryCtx.entry.name),
+                  },
+                ]
+              : [
+                  {
+                    label: "打开",
+                    run: () => {
+                      const entry = entryCtx.entry;
+                      void getCurrentWebviewWindow().hide();
+                      void invoke("shell_open", { path: entry.path }).catch(() => undefined);
+                    },
+                  },
+                  { sep: true },
+                  {
+                    label: "添加到 Dock",
+                    run: () => void pinToDock(entryCtx.entry.path, entryCtx.entry.name),
+                  },
+                  {
+                    label: "用所在文件夹创建映射盒子",
+                    run: () => void createMappedBox(parentOf(entryCtx.entry.path)),
+                  },
+                ]
+          }
+        />
       )}
 
       {ctx && (
-        <div
-          ref={ctxRef}
-          className="lp-ctx"
-          style={{
-            left: Math.min(ctx.x, window.innerWidth - 212),
-            top: Math.min(ctx.y, window.innerHeight - 224),
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <button
-            onClick={() => {
-              const it = items.find((i) => i.path === ctx.path);
-              if (it) openItem(it);
-            }}
-          >
-            打开
-          </button>
-          <button
-            onClick={() => {
-              const it = items.find((i) => i.path === ctx.path);
-              setCtx(null);
-              if (!it) return;
-              void invoke("shell_reveal", { path: it.path }).catch(() => undefined);
-            }}
-          >
-            打开文件位置
-          </button>
-          <button
-            onClick={() => {
-              const it = items.find((i) => i.path === ctx.path);
-              setCtx(null);
-              if (!it) return;
-              void createMappedBox(parentOf(it.path));
-            }}
-          >
-            用所在文件夹创建映射盒子
-          </button>
-          <button
-            onClick={() => {
-              const it = items.find((i) => i.path === ctx.path);
-              setCtx(null);
-              if (it) void pinToDock(it.path, it.name);
-            }}
-          >
-            添加到 Dock
-          </button>
-          <div className="sep" />
-          <button
-            className="danger"
-            onClick={() => {
-              const idx = items.findIndex((i) => i.path === ctx.path);
-              if (idx >= 0) void removeAt(idx);
-              else setCtx(null);
-            }}
-          >
-            从启动台移除
-          </button>
-        </div>
+        <LpMenu
+          anchor={ctx.anchor}
+          path={ctx.path}
+          innerRef={ctxRef}
+          onClose={() => setCtx(null)}
+          extra={[
+            {
+              label: "用所在文件夹创建映射盒子",
+              run: () => {
+                const it = items.find((i) => i.path === ctx.path);
+                if (it) void createMappedBox(parentOf(it.path));
+              },
+            },
+            {
+              label: "添加到 Dock",
+              run: () => {
+                const it = items.find((i) => i.path === ctx.path);
+                if (it) void pinToDock(it.path, it.name);
+              },
+            },
+            { sep: true },
+            {
+              label: "从启动台移除",
+              danger: true,
+              run: () => {
+                const idx = items.findIndex((i) => i.path === ctx.path);
+                if (idx >= 0) void removeAt(idx);
+              },
+            },
+          ]}
+        />
       )}
 
       {boxCtx && (
-        <div
-          ref={boxCtxRef}
-          className="lp-ctx"
-          style={{
-            left: Math.min(boxCtx.x, window.innerWidth - 212),
-            top: Math.min(boxCtx.y, window.innerHeight - 150),
-          }}
-          onContextMenu={(e) => e.preventDefault()}
-        >
-          <button onClick={() => void openBoxView(boxCtx.box)}>打开盒子</button>
-          <button
-            onClick={() => {
-              const box = boxCtx.box;
-              setBoxCtx(null);
-              void pickTabForBox(box);
-            }}
-          >
-            添加标签页…
-          </button>
-          <button
-            onClick={() => {
-              const box = boxCtx.box;
-              setBoxCtx(null);
-              void createChildBox(box);
-            }}
-          >
-            新建子盒子…
-          </button>
-          <button onClick={() => void renameBox(boxCtx.box)}>重命名</button>
-          <div className="sep" />
-          <button className="danger" onClick={() => void removeBox(boxCtx.box)}>
-            删除盒子
-          </button>
-        </div>
+        <LpMenu
+          anchor={boxCtx.anchor}
+          path={boxCtx.box.folder || undefined}
+          innerRef={boxCtxRef}
+          onClose={() => setBoxCtx(null)}
+          loadingHint="正在读取盒子菜单…"
+          extra={[
+            { label: "在启动台打开盒子", run: () => void openBoxView(boxCtx.box) },
+            { sep: true },
+            { label: "添加标签页…", run: () => void pickTabForBox(boxCtx.box) },
+            { label: "新建子盒子…", run: () => void createChildBox(boxCtx.box) },
+            { label: "重命名盒子", run: () => void renameBox(boxCtx.box) },
+            { label: "删除盒子", danger: true, run: () => void removeBox(boxCtx.box) },
+          ]}
+        />
       )}
 
       {dropActive && <div className="lp-drop">松开以添加到启动台</div>}
@@ -1955,5 +2214,157 @@ export function Launchpad() {  const [items, setItems] = useState<LauncherItem[]
   );
 }
 
+/// One entry of the tree `shell_context_verbs` returns.
+type NativeVerb = {
+  offset: number;
+  verb: string;
+  label: string;
+  separator: boolean;
+  disabled: boolean;
+  children: NativeVerb[];
+};
+
+type LpMenuEntry = { label: string; run: () => void; danger?: boolean } | { sep: true };
+
+/// The launchpad's right-click menu, backed by the *real* Windows shell menu.
+///
+/// The hand-written list ("打开 / 打开文件位置 / 添加到 Dock …") was the whole
+/// menu before, so every Explorer verb — 打开方式, 发送到, 属性, 7-Zip, 复制/剪切,
+/// any shell extension — simply did not exist here, and the entries that did
+/// exist were in a different order with different wording than every other
+/// Windows menu. Now the native `IContextMenu` tree is rendered as-is (labels
+/// come from the OS, already localised), and the launchpad's own commands follow
+/// below a separator. Verbs are invoked through the shell, so dialogs and
+/// extensions behave exactly as in Explorer.
+function LpMenu({
+  anchor,
+  path,
+  innerRef,
+  onClose,
+  extra,
+  loadingHint,
+}: {
+  anchor: LpAnchor;
+  path?: string;
+  innerRef: { current: HTMLDivElement | null };
+  onClose: () => void;
+  extra: LpMenuEntry[];
+  loadingHint?: string;
+}) {
+  const [verbs, setVerbs] = useState<NativeVerb[] | null>(null);
+  const [sub, setSub] = useState<number | null>(null);
+  // Which side the submenu opens on. Decided per row from the plate's own rect:
+  // a submenu always to the right would be cut off whenever the tile sits near
+  // the window's right edge.
+  const [subLeft, setSubLeft] = useState(false);
+
+  useEffect(() => {
+    setSub(null);
+    setVerbs(path ? null : []);
+    if (!path) return;
+    let alive = true;
+    invoke<NativeVerb[]>("shell_context_verbs", { path })
+      .then((v) => {
+        if (alive) setVerbs(v ?? []);
+      })
+      .catch(() => {
+        if (alive) setVerbs([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [path]);
+
+  const runVerb = (v: NativeVerb) => {
+    onClose();
+    if (!path) return;
+    void invoke("shell_invoke_verb", { path, offset: v.offset, verb: v.verb }).catch(() => undefined);
+  };
+
+  // Hangs off the clicked tile at a fixed offset — `right + 8`, top aligned
+  // with the tile — instead of following the pointer. A menu that opened at the
+  // cursor landed a few pixels differently every time and could straddle the
+  // tile it belonged to; the dock's menus read as "attached" for exactly this
+  // reason, and this is the same rule.
+  const MENU_W = 226;
+  const rows = (verbs?.length ?? 4) + extra.length;
+  const estH = Math.min(rows * 34 + 26, 460);
+  let left = anchor.right + 8;
+  if (left + MENU_W > window.innerWidth - 8) left = anchor.left - MENU_W - 8;
+  left = Math.max(8, Math.min(left, window.innerWidth - MENU_W - 8));
+  const top = Math.max(8, Math.min(anchor.top - 6, window.innerHeight - estH - 8));
+
+  return (
+    <div
+      className="lp-ctx"
+      ref={innerRef}
+      style={{ left, top }}
+      onContextMenu={(e) => e.preventDefault()}
+    >
+      {verbs === null && (
+        <div className="lp-ctx__group">{loadingHint ?? "正在读取系统菜单…"}</div>
+      )}
+      {verbs?.map((v, i) => {
+        if (v.separator) return <div className="sep" key={i} />;
+        const kids = v.children.length > 0;
+        return (
+          <div
+            key={i}
+            className="lp-ctx__row"
+            onMouseEnter={(ev) => {
+              if (!kids) return;
+              const r = ev.currentTarget.getBoundingClientRect();
+              setSubLeft(r.right + 200 > window.innerWidth - 8);
+              setSub(i);
+            }}
+            onMouseLeave={() => {
+              if (kids) setSub((s) => (s === i ? null : s));
+            }}
+          >
+            <button
+              disabled={v.disabled}
+              onClick={() => (kids ? setSub(sub === i ? null : i) : runVerb(v))}
+            >
+              {v.label}
+              {kids && <span className="lp-ctx__chev">›</span>}
+            </button>
+            {kids && sub === i && (
+              <div className={"lp-ctx__sub" + (subLeft ? " lp-ctx__sub--left" : "")}>
+                {v.children.map((c, j) =>
+                  c.separator ? (
+                    <div className="sep" key={j} />
+                  ) : (
+                    <button key={j} disabled={c.disabled} onClick={() => runVerb(c)}>
+                      {c.label}
+                    </button>
+                  ),
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {verbs && verbs.length > 0 && <div className="sep" />}
+      {extra.map((e, i) =>
+        "sep" in e ? (
+          <div className="sep" key={`s${i}`} />
+        ) : (
+          <button
+            key={`x${i}`}
+            className={e.danger ? "danger" : undefined}
+            onClick={() => {
+              onClose();
+              e.run();
+            }}
+          >
+            {e.label}
+          </button>
+        ),
+      )}
+    </div>
+  );
+}
+
 const root = document.getElementById("root");
 if (root) createRoot(root).render(<Launchpad />);
+bootTheme();

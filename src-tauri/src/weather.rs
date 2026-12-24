@@ -223,7 +223,116 @@ pub async fn fetch_current(lat: f64, lon: f64) -> Result<WeatherSnapshotDto, Str
             }
         }
     }
-    Err(last_err)
+    // Open-Meteo is unreachable for some networks (measured on this machine:
+    // connect simply hangs while other hosts answer in milliseconds), which left
+    // the widget on "还没有天气读数" forever. wttr.in answers on those networks,
+    // at the cost of a much coarser (WW-style) condition code.
+    match fetch_wttr(lat, lon).await {
+        Ok(snap) => Ok(snap),
+        Err(e) => Err(format!("{last_err}；备用源 wttr.in 也失败: {e}")),
+    }
+}
+
+/// Fallback reading. wttr.in speaks WW codes and text, so the numbers are
+/// mapped back onto the WMO codes the rest of the app already understands.
+async fn fetch_wttr(lat: f64, lon: f64) -> Result<WeatherSnapshotDto, String> {
+    #[derive(Deserialize)]
+    struct Current {
+        #[serde(rename = "temp_C")]
+        temp_c: String,
+        #[serde(rename = "weatherCode")]
+        code: String,
+        #[serde(rename = "windspeedKmph")]
+        wind_kmph: String,
+        #[serde(rename = "winddirDegree")]
+        wind_deg: String,
+        #[serde(rename = "precipMM")]
+        precip_mm: String,
+        #[serde(rename = "cloudcover")]
+        cloud: String,
+    }
+    #[derive(Deserialize)]
+    struct Root {
+        current_condition: Vec<Current>,
+    }
+
+    let url = format!("https://wttr.in/{lat:.4},{lon:.4}?format=j1");
+    let resp = http_client()
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("wttr.in 请求失败: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("wttr.in HTTP {}", resp.status()));
+    }
+    let body: Root = resp
+        .json()
+        .await
+        .map_err(|e| format!("wttr.in 解析失败: {e}"))?;
+    let cur = body
+        .current_condition
+        .first()
+        .ok_or_else(|| "wttr.in 没有当前读数".to_string())?;
+
+    let ww: i32 = cur.code.trim().parse().unwrap_or(113);
+    let code = ww_to_wmo(ww);
+    let temperature_c: f64 = cur.temp_c.trim().parse().unwrap_or(0.0);
+    let wind_speed_kmh: f64 = cur.wind_kmph.trim().parse().unwrap_or(0.0);
+    let wind_direction_deg: f64 = cur.wind_deg.trim().parse().unwrap_or(0.0);
+    let precipitation_mm: f64 = cur.precip_mm.trim().parse().unwrap_or(0.0);
+    let cloud_cover: f64 = cur.cloud.trim().parse().unwrap_or(0.0);
+    let fx = fx_from_wmo(code).to_string();
+    let snowfall_cm = if matches!(code, 71 | 73 | 75 | 77 | 85 | 86) {
+        precipitation_mm * 0.7
+    } else {
+        0.0
+    };
+    let rain_mm = if snowfall_cm > 0.0 { 0.0 } else { precipitation_mm };
+    let intensity = compute_intensity(precipitation_mm, rain_mm, snowfall_cm, code, &fx);
+    // wttr.in does not report day/night; six-to-six is close enough for the
+    // sun/moon glyph on a clock-sized panel.
+    let hour = chrono::Local::now().format("%H").to_string();
+    let hour: u32 = hour.parse().unwrap_or(12);
+    let is_day = (6..18).contains(&hour);
+
+    Ok(WeatherSnapshotDto {
+        latitude: lat,
+        longitude: lon,
+        timezone: "auto".to_string(),
+        temperature_c,
+        weather_code: code,
+        wind_speed_kmh,
+        wind_direction_deg,
+        precipitation_mm,
+        rain_mm,
+        snowfall_cm,
+        cloud_cover,
+        is_day,
+        fx,
+        intensity,
+        fetched_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// WW (wttr.in) → WMO, coarse but honest: every bucket lands on a code that
+/// `condition_zh` and `fx_from_wmo` already know.
+fn ww_to_wmo(ww: i32) -> i32 {
+    match ww {
+        113 => 0,
+        116 => 2,
+        119 | 122 => 3,
+        143 | 248 | 260 => 45,
+        176 | 263 | 266 | 293 | 296 | 353 => 61,
+        299 | 302 | 356 => 63,
+        305 | 308 | 359 => 65,
+        179 | 323 | 326 | 368 => 71,
+        227 | 230 | 329 | 332 | 335 | 338 | 371 | 392 | 395 => 73,
+        182 | 185 | 281 | 284 | 311 | 314 | 362 | 365 | 374 | 377 => 63,
+        350 => 77,
+        200 | 386 | 389 => 95,
+        _ => 2,
+    }
 }
 
 #[cfg(test)]

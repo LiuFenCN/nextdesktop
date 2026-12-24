@@ -10,7 +10,7 @@
 
 ## 决策
 
-1. **主仓许可**：MIT。
+1. **主仓许可**：AGPL-3.0-only（与作者其他开源项目保持一致）。
 2. **可直接引入**：MIT / Apache-2.0 / BSD / Unlicense 等宽松许可依赖。
 3. **只读参考、不拷贝源码**：GPL-3.0 / AGPL 项目（如 Lively、komorebi、latte-dock）。
    - 可以阅读其公开架构与文档思路
