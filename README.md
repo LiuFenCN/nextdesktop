@@ -3,6 +3,10 @@
 桌面美化引擎：壁纸 + 天气特效 + **程序壁纸（3D 角色）** + **桌面盒子(DeskBox 式)** + **桌面小组件(Rainmeter 式)** + Dock。
 当前实现面向 Windows（raw Win32/Shell FFI）；Linux/macOS 仅有窗口层回退，尚未实现。
 
+**项目主页**：https://liufencn.github.io/nextdesktop/  
+**发布短片**：https://www.bilibili.com/video/BV1XXSxziEbC/  
+**下载安装**：https://github.com/LiuFenCN/nextdesktop/releases/tag/v0.1.0
+
 ## 技术栈
 
 - Tauri 2 + Rust(raw Win32/Shell FFI,零 windows-crate 依赖)
