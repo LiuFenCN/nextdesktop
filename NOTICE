@@ -1,0 +1,15 @@
+NextDesktop
+===========
+
+Copyright (c) 2026 LiuFenCN (六六)
+Repository: https://github.com/LiuFenCN/nextdesktop
+Contact: 792818521@qq.com
+
+Required Notice: Copyright (c) 2026 LiuFenCN (六六). Repository: https://github.com/LiuFenCN/nextdesktop. Contact: 792818521@qq.com.
+
+License: LiuFenCN NonCommercial Attribution License 1.0 (PolyForm Noncommercial 1.0.0 + Additional Attribution Terms). See LICENSE.
+Commercial licensing: contact 792818521@qq.com.
+Third-party components
+----------------------
+- Rust crates, npm packages, and other third-party dependencies remain under their own licenses.
+- Third-party character models, textures, and motion assets used by program wallpaper are not included in this repository and remain the property of their respective rights holders.

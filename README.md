@@ -145,8 +145,10 @@ platform/boxes_layer.rs — WH_MOUSE_LL 钩子唤醒,盒内↔盒外切换 WS_EX
 wry set_ignore_cursor_events — 只有点击进盒子的鼠标到达 WebView
 ```
 
-## 开源许可
+## 授权许可
 
-- 本项目以 **GNU Affero General Public License v3.0（AGPL-3.0-only）** 授权，全文见 [LICENSE](LICENSE)，中文要点导读见 [LICENSE.zh-CN.md](LICENSE.zh-CN.md)。
+- 本项目以 **LiuFenCN NonCommercial Attribution License 1.0**（基于 PolyForm Noncommercial 1.0.0 + Additional Attribution Terms）授权，全文见 [LICENSE](LICENSE)，中文导读见 [LICENSE.zh-CN.md](LICENSE.zh-CN.md)，商业授权说明见 [COMMERCIAL.md](COMMERCIAL.md)。非商业用途免费；分发副本及产品界面 / 关于页须展示仓库、作者和联系方式；商业用途需事先取得书面授权。
+- 仓库：<https://github.com/LiuFenCN/nextdesktop> · 作者：LiuFenCN（六六） · 联系：792818521@qq.com
+- 2026-12-30 之前已发布的版本仍按原 GNU AGPL-3.0 授权，详见 [LICENSE-CHANGE.md](LICENSE-CHANGE.md)。
 - 优先使用 MIT / Apache-2.0 等宽松许可依赖；GPL 项目（DeskBox、Lively 等）只作架构参考，不直接拷贝进主仓。
 - 程序壁纸使用的第三方角色模型、贴图与动作资源不包含在本仓库中，其版权归原权利方所有；请勿将抓取脚本用于商业分发。
