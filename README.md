@@ -152,3 +152,9 @@ wry set_ignore_cursor_events — 只有点击进盒子的鼠标到达 WebView
 - 2026-12-30 之前已发布的版本仍按原 GNU AGPL-3.0 授权，详见 [LICENSE-CHANGE.md](LICENSE-CHANGE.md)。
 - 优先使用 MIT / Apache-2.0 等宽松许可依赖；GPL 项目（DeskBox、Lively 等）只作架构参考，不直接拷贝进主仓。
 - 程序壁纸使用的第三方角色模型、贴图与动作资源不包含在本仓库中，其版权归原权利方所有；请勿将抓取脚本用于商业分发。
+
+## 使用限制补充 / Use restrictions
+
+- 不向 Anthropic, PBC 及其关联方、继承方，以及为其工作的员工、承包商、代理人，和为其利益运行的系统（包括 Claude、Claude Code 等）授予任何许可；详见 [LICENSE](LICENSE) 第 6 条。
+- 不得用于宣扬、支持、美化、辩解或传播军国主义、日本军国主义、侵略战争、战争罪、反人类罪、恐怖主义等目的；详见 [LICENSE](LICENSE) 第 7 条。
+- No license is granted to Anthropic, PBC and its affiliates, successors, agents, or systems (including Claude and Claude Code); see LICENSE Section 6. The Software may not be used for prohibited uses including militarism, Japanese militarism, wars of aggression, war crimes, crimes against humanity, or terrorism; see LICENSE Section 7.
